@@ -108,6 +108,17 @@ pub struct PeerSnapshot {
     pub driven_by: bool,
     pub kbd_out: bool,
     pub last_error: String,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisconnectedPeer {
+    pub id: String,
+    pub name: String,
+    pub addr: String,
+    pub source: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,6 +188,8 @@ pub struct AppSnapshot {
     pub audio_target: String,
     #[serde(default)]
     pub audio_last_target: String,
+    #[serde(default)]
+    pub disconnected_peers: Vec<DisconnectedPeer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +243,14 @@ pub enum UiCmd {
     SetCanvas { nodes: BTreeMap<String, NodePos> },
     SetCanvasNode { id: String, x: i32, y: i32, scale: f64 },
     SetAudioTarget { target: String },
+    SetPeerPause { id: String, paused: bool },
+    ReconnectPeer {
+        #[serde(default)]
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        addr: Option<String>,
+    },
+    ForgetDisconnectedPeer { id: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -611,8 +632,9 @@ pub fn build_snapshot_with(
             st.peers.values().find(|rt| {
                 rt.id != local_id
                     && !used_live.contains(&rt.id)
-                    && !rt.addr.trim().is_empty()
-                    && canonical_peer_addr(&rt.addr, cfg.port) == target_canon
+                    && ((!rt.addr.trim().is_empty() && canonical_peer_addr(&rt.addr, cfg.port) == target_canon)
+                        || (!rt.dial_addr.trim().is_empty()
+                            && canonical_peer_addr(&rt.dial_addr, cfg.port) == target_canon))
             })
         } else {
             None
@@ -735,6 +757,7 @@ pub fn build_snapshot_with(
         if (!local_id.is_empty() && rid == local_id)
             || used_live.contains(rid)
             || raw.iter().any(|r| r.id == *rid)
+            || cfg.is_peer_blocked(rid, None, cfg.port)
         {
             continue;
         }
@@ -799,6 +822,7 @@ pub fn build_snapshot_with(
         if (!local_id.is_empty() && cid == local_id)
             || used_cache.contains(cid)
             || raw.iter().any(|r| r.id == *cid)
+            || cfg.is_peer_blocked(cid, None, cfg.port)
         {
             continue;
         }
@@ -893,6 +917,7 @@ pub fn build_snapshot_with(
             let driving = st.driving_id.as_deref() == Some(r.id.as_str());
             let driven_by = st.driven_by.as_deref() == Some(r.id.as_str());
             let kbd_out = st.kbd_out_id.as_deref() == Some(r.id.as_str());
+            let paused = cfg.is_peer_paused(&r.id, &r.config_addr);
             PeerSnapshot {
                 id: r.id,
                 num: r.num,
@@ -913,6 +938,7 @@ pub fn build_snapshot_with(
                 driven_by,
                 kbd_out,
                 last_error: r.last_error,
+                paused,
             }
         })
         .collect();
@@ -1000,6 +1026,38 @@ pub fn build_snapshot_with(
         }
     };
 
+    let disconnected_peers: Vec<DisconnectedPeer> = cfg
+        .blocked_peers
+        .iter()
+        .filter(|bp| !bp.hidden)
+        .filter_map(|bp| {
+            let id = bp.effective_id();
+            if id.is_empty() || peers.iter().any(|p| p.id == id) {
+                return None;
+            }
+            let addr = if !bp.config_addr.trim().is_empty() {
+                bp.config_addr.trim().to_string()
+            } else {
+                bp.addr.trim().to_string()
+            };
+            let name = if !bp.name.trim().is_empty() {
+                bp.name.trim().to_string()
+            } else if !addr.is_empty() && addr != crate::net::CABLE_ADDR {
+                addr.rsplit_once(':').map_or(addr.as_str(), |(h, _)| h).to_string()
+            } else {
+                "对方电脑".into()
+            };
+            let source = if !bp.source.trim().is_empty() {
+                bp.source.trim().to_string()
+            } else if !bp.config_addr.trim().is_empty() {
+                "configured".into()
+            } else {
+                "discovered".into()
+            };
+            Some(DisconnectedPeer { id, name, addr, source })
+        })
+        .collect();
+
     AppSnapshot {
         daemon_running: true,
         app_version: crate::update::VERSION.into(),
@@ -1057,6 +1115,7 @@ pub fn build_snapshot_with(
         peers,
         audio_target,
         audio_last_target,
+        disconnected_peers,
     }
 }
 
@@ -1745,9 +1804,11 @@ mod tests {
                 driven_by: false,
                 kbd_out: false,
                 last_error: String::new(),
+                paused: false,
             }],
             audio_target: "0123456789abcdef".into(),
             audio_last_target: "0123456789abcdef".into(),
+            disconnected_peers: Vec::new(),
         }
     }
 
@@ -1890,6 +1951,7 @@ mod tests {
             "driven_by",
             "kbd_out",
             "last_error",
+            "paused",
         ];
         assert_eq!(peer0.len(), expected_peer_keys.len());
         for key in expected_peer_keys {
@@ -1925,6 +1987,18 @@ mod tests {
             (
                 r#"{"cmd":"set_audio_target","target":"all"}"#,
                 UiCmd::SetAudioTarget { target: "all".into() },
+            ),
+            (
+                r#"{"cmd":"set_peer_pause","id":"cccc3333dddd4444","paused":true}"#,
+                UiCmd::SetPeerPause { id: "cccc3333dddd4444".into(), paused: true },
+            ),
+            (
+                r#"{"cmd":"reconnect_peer","id":"cccc3333dddd4444","addr":"192.168.1.20"}"#,
+                UiCmd::ReconnectPeer { id: "cccc3333dddd4444".into(), addr: Some("192.168.1.20".into()) },
+            ),
+            (
+                r#"{"cmd":"forget_disconnected_peer","id":"cccc3333dddd4444"}"#,
+                UiCmd::ForgetDisconnectedPeer { id: "cccc3333dddd4444".into() },
             ),
         ];
         for (raw, expected) in cases {
@@ -1963,6 +2037,7 @@ mod tests {
                 sid: 1,
                 name: "LeftLive".into(),
                 addr: "192.168.1.10:47900".into(),
+                dial_addr: "192.168.1.10:47900".into(),
                 connected: true,
                 client: true,
                 via_usb: false,
@@ -1982,6 +2057,7 @@ mod tests {
                 sid: 2,
                 name: "RightGossip".into(),
                 addr: "192.168.1.30:47900".into(),
+                dial_addr: "192.168.1.30:47900".into(),
                 connected: true,
                 client: false,
                 via_usb: false,

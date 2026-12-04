@@ -57,8 +57,10 @@ pub enum ToInput {
     GoHome { node_id: Option<String> },
     /// 本机正在被控制 / 控制结束（附带当前控制者 node_id）。
     Driven { active: bool, node_id: Option<String> },
-    /// 托盘“暂停共享”。
+    /// 托盘“暂停共享”（全部暂停）。
     Pause(bool),
+    /// 单台对端指定暂停/继续（仅锁止该对端跨屏与键盘跟随）。
+    PeerPause { node_id: String, paused: bool },
     Quit,
 }
 
@@ -132,6 +134,10 @@ pub enum Out {
     CancelClipSend,
     /// 断开指定对端（如用户删除了对端配置）。
     DisconnectPeer { node_id: String },
+    /// 重新连接之前手动断开的对端（注入已知地址并立即唤醒拨号器）。
+    ReconnectPeer { node_id: String, addrs: Vec<String> },
+    /// 暂停状态变化：立即唤醒音频控制线程，并在指定对端被单机暂停时踢出其正在注入本机的键鼠。
+    NotifyPauseChanged { evicted_node: Option<String> },
     /// 立即唤醒拨号器（新增对端或配置变更）。
     WakeDialer,
 }
@@ -583,6 +589,8 @@ pub struct PeerRuntime {
     pub sid: u64,
     pub name: String,
     pub addr: String,
+    /// 对端可回拨监听地址（`ip:listen_port` 或 `"USB 线"`），供缓存与手动断开后一键重连使用。
+    pub dial_addr: String,
     pub connected: bool,
     pub client: bool,
     pub via_usb: bool,

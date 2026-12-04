@@ -298,6 +298,12 @@ fn merge_reloaded_cfg(old: &Config, reloaded: &mut Config) {
             reloaded.canvas.nodes.entry(k.clone()).or_insert(*v);
         }
     }
+    for (k, &old_rev) in &old.paused_peer_revs {
+        if reloaded.peer_pause_rev(k) < old_rev {
+            let was_paused = old.paused_peers.contains(k);
+            reloaded.set_peer_paused(k, "", was_paused, old_rev);
+        }
+    }
 }
 
 /// 计算旧版 `UiCmd::SetPeerAddr` 清除或替换主对端后需要主动断开的旧对端 `node_id` 列表。
@@ -1069,7 +1075,10 @@ impl State {
             self.incoming_files(from_id, from_name, summary);
             return;
         }
-        let accepted = accept_incoming(m, &self.hub.cfg().clipboard, self.hub.status().paused);
+        let cfg = self.hub.cfg();
+        let st = self.hub.status();
+        let accepted = accept_incoming(m, &cfg.clipboard, st.paused);
+        let accepted = accepted.filter(|(from_id, _, _)| !cfg.is_peer_paused(from_id, ""));
         if let Some((ref from_id, _, _)) = accepted
             && self.race_wins(from_id)
         {
@@ -1203,13 +1212,15 @@ impl State {
 
     /// 对方复制了文件（摘要）：开着同步就去拉完整清单。
     fn incoming_files(&mut self, from_id: String, from_name: String, s: crate::files::Summary) {
-        let c = self.hub.cfg().clipboard;
-        if c.enabled && c.files && !self.hub.status().paused && self.race_wins(&from_id) {
+        let cfg = self.hub.cfg();
+        let c = &cfg.clipboard;
+        let peer_paused = self.hub.status().paused || cfg.is_peer_paused(&from_id, "");
+        if c.enabled && c.files && !peer_paused && self.race_wins(&from_id) {
             log!("剪贴板并发复制冲突（文件）：按 node_id 决胜保留本机内容（对方={from_id}）");
             return;
         }
         self.drop_pending();
-        if !c.enabled || !c.files || self.hub.status().paused {
+        if !c.enabled || !c.files || peer_paused {
             log!("对方复制的文件没接收（暂停或关闭了同步）");
             sync(|x| x.forget());
             self.hub.send(Msg::ClipForget);
@@ -1337,9 +1348,7 @@ impl State {
         use crate::panel::Cmd;
         match c {
             Cmd::Pause(on) => {
-                self.items.pause.set_checked(on);
-                self.hub.to_input(ToInput::Pause(on));
-                self.hub.set_status(|s| s.paused = on);
+                self.apply_global_pause(on);
             }
             Cmd::Mouse(on) => {
                 let k = self.hub.cfg().share.keyboard;
@@ -1448,6 +1457,52 @@ impl State {
         cfg.layout.rev = cfg.layout.rev.max(cfg.canvas.rev);
     }
 
+    /// 统一处理全局「暂停 / 继续」总闸：
+    /// - 立即通知 `input` 与 `audio-ctl`；
+    /// - 当点击「继续」（`on == false`）且当前所有在线对端均处于单机暂停态（例如单对端模式下点了行内暂停后从顶栏恢复），
+    ///   一并清除单机暂停并向对端同步恢复，避免出现「点了顶栏继续却仍因单机暂停跨不过去」的状态死角。
+    fn apply_global_pause(&mut self, on: bool) {
+        self.items.pause.set_checked(on);
+        self.hub.to_input(ToInput::Pause(on));
+        self.hub.set_status(|s| s.paused = on);
+        self.hub.to_net(Out::NotifyPauseChanged { evicted_node: None });
+        if !on {
+            let st = self.hub.status();
+            let cur = self.hub.cfg();
+            let online_ids: Vec<String> = st.peers.values().filter(|p| p.connected).map(|p| p.id.clone()).collect();
+            let should_clear_single = !cur.paused_peers.is_empty()
+                && ((online_ids.is_empty() && cur.peers.len() <= 1)
+                    || (!online_ids.is_empty() && online_ids.iter().all(|id| cur.is_peer_paused(id, ""))));
+            if should_clear_single {
+                let mut cleared: Vec<(String, u64)> = Vec::new();
+                if let Ok(mut g) = self.hub.cfg.write() {
+                    let keys: Vec<String> = g.paused_peers.iter().cloned().collect();
+                    g.paused_peers.clear();
+                    for k in keys {
+                        let rev = config::next_rev(g.peer_pause_rev(&k));
+                        g.paused_peer_revs.insert(k.clone(), rev);
+                        cleared.push((k, rev));
+                    }
+                }
+                let c2 = self.hub.cfg();
+                let revs = c2.paused_peer_revs.clone();
+                self.persist_cfg(&c2, "IPC 清除单机暂停失败", move |d| {
+                    d.paused_peers.clear();
+                    for (k, v) in &revs {
+                        d.paused_peer_revs.insert(k.clone(), *v);
+                    }
+                });
+                for (id, rev) in cleared {
+                    self.hub.to_input(ToInput::PeerPause { node_id: id.clone(), paused: false });
+                    if !id.starts_with("addr:") {
+                        self.hub.send_to(id, Msg::PeerPause { paused: false, rev });
+                    }
+                }
+                self.hub.to_net(Out::NotifyPauseChanged { evicted_node: None });
+            }
+        }
+    }
+
     fn handle_ipc_cmd(
         &mut self,
         cmd: crate::ipc::UiCmd,
@@ -1458,9 +1513,7 @@ impl State {
         let res: Result<(), String> = match cmd {
             UiCmd::GetSnapshot => Ok(()),
             UiCmd::SetPause { paused } => {
-                self.items.pause.set_checked(paused);
-                self.hub.to_input(ToInput::Pause(paused));
-                self.hub.set_status(|s| s.paused = paused);
+                self.apply_global_pause(paused);
                 Ok(())
             }
             UiCmd::SetShare { mouse, keyboard } => {
@@ -1849,6 +1902,10 @@ impl State {
                                         && !entry.last_addr.trim().is_empty()
                                         && crate::ipc::canonical_peer_addr(&entry.last_addr, port) == target_canon
                                 });
+                                g.unblock_peer("", &valid, port);
+                                if let Some((cid, _)) = matched {
+                                    g.unblock_peer(cid, &valid, port);
+                                }
                                 if g.peers.is_empty() {
                                     g.peers.push(config::PeerCfg {
                                         addr: valid.clone(),
@@ -1902,10 +1959,12 @@ impl State {
                             }
                         }
                         if changed {
+                            let saved_blocked = self.hub.cfg().blocked_peers;
                             let c = self.hub.cfg();
                             self.persist_cfg(&c, "IPC 保存对方地址失败", |d| {
                                 d.peer = saved_peer;
                                 d.peers = saved_peers;
+                                d.blocked_peers = saved_blocked;
                                 d.migrate_peers();
                             });
                             self.hub.to_net(Out::WakeDialer);
@@ -1944,6 +2003,10 @@ impl State {
                                             && !entry.last_addr.trim().is_empty()
                                             && crate::ipc::canonical_peer_addr(&entry.last_addr, port) == target_canon
                                     });
+                                    g.unblock_peer("", &valid, port);
+                                    if let Some((cid, _)) = matched {
+                                        g.unblock_peer(cid, &valid, port);
+                                    }
                                     g.peers.push(config::PeerCfg {
                                         addr: valid,
                                         node_id: matched.map(|(cid, _)| cid.clone()).unwrap_or_default(),
@@ -1957,10 +2020,12 @@ impl State {
                             if let Some(e) = err_msg {
                                 Err(e.into())
                             } else {
+                                let saved_blocked = self.hub.cfg().blocked_peers;
                                 let c = self.hub.cfg();
                                 self.persist_cfg(&c, "IPC 添加对方失败", |d| {
                                     d.peer = saved_peer;
                                     d.peers = saved_peers;
+                                    d.blocked_peers = saved_blocked;
                                     d.migrate_peers();
                                 });
                                 self.hub.to_net(Out::WakeDialer);
@@ -1986,52 +2051,130 @@ impl State {
                     let addr_canon = crate::ipc::canonical_peer_addr(addr_trim, port);
                     let synth_canon = crate::ipc::canonical_peer_addr(synth_addr, port);
 
-                    // 同时匹配活跃会话里按地址对应到的 node_id
+                    // 收集被断开设备的完整元信息（真实 node_id、名称、配置地址、可回拨地址、来源），写入静音名单阻止自动重连
+                    let mut real_node_id = if !id_trim.is_empty() && !id_trim.starts_with("addr:") {
+                        crate::proto::sanitize_node_id(id_trim)
+                    } else {
+                        String::new()
+                    };
+                    let mut meta_name = String::new();
+                    let mut meta_cfg_addr = addr_trim.to_string();
+                    let mut meta_dial_addr = String::new();
+                    let mut meta_source = String::new();
+
                     let st_before = self.hub.status();
                     for (rid, rt) in &st_before.peers {
                         let rt_canon = crate::ipc::canonical_peer_addr(&rt.addr, port);
+                        let dial_canon = crate::ipc::canonical_peer_addr(&rt.dial_addr, port);
                         if rid == id_trim
-                            || (!addr_canon.is_empty() && rt_canon == addr_canon)
-                            || (!synth_canon.is_empty() && rt_canon == synth_canon)
+                            || (!addr_canon.is_empty() && (rt_canon == addr_canon || dial_canon == addr_canon))
+                            || (!synth_canon.is_empty() && (rt_canon == synth_canon || dial_canon == synth_canon))
                         {
                             removed_ids.insert(rid.clone());
+                            if real_node_id.is_empty() {
+                                real_node_id = crate::proto::sanitize_node_id(rid);
+                            }
+                            if meta_name.is_empty() && !rt.name.trim().is_empty() {
+                                meta_name = rt.name.trim().to_string();
+                            }
+                            if meta_dial_addr.is_empty() {
+                                meta_dial_addr = if !rt.dial_addr.trim().is_empty() {
+                                    rt.dial_addr.trim().to_string()
+                                } else {
+                                    rt.addr.trim().to_string()
+                                };
+                            }
+                            if meta_source.is_empty() && !rt.source.trim().is_empty() {
+                                meta_source = rt.source.trim().to_string();
+                            }
                         }
                     }
 
-                    let mut canvas_changed = false;
+                    let cache_before = config::load_peers_cache();
+                    for (cid, entry) in &cache_before {
+                        let e_canon = crate::ipc::canonical_peer_addr(&entry.last_addr, port);
+                        if removed_ids.contains(cid)
+                            || (!addr_canon.is_empty() && !e_canon.is_empty() && e_canon == addr_canon)
+                            || (!synth_canon.is_empty() && !e_canon.is_empty() && e_canon == synth_canon)
+                        {
+                            removed_ids.insert(cid.clone());
+                            if real_node_id.is_empty() {
+                                real_node_id = crate::proto::sanitize_node_id(cid);
+                            }
+                            if meta_name.is_empty() && !entry.name.trim().is_empty() {
+                                meta_name = entry.name.trim().to_string();
+                            }
+                            if meta_dial_addr.is_empty() && !entry.last_addr.trim().is_empty() {
+                                meta_dial_addr = entry.last_addr.trim().to_string();
+                            }
+                        }
+                    }
+
                     let mut audio_changed = false;
                     let mut saved_peer = String::new();
                     let mut saved_peers = Vec::new();
-                    let mut saved_canvas = None;
+                    let mut saved_paused = std::collections::BTreeSet::new();
+                    let mut saved_blocked = Vec::new();
+                    let mut saved_canvas_nodes = BTreeMap::new();
                     let mut saved_audio = None;
                     if let Ok(mut g) = self.hub.cfg.write() {
                         g.peers.retain(|p| {
                             let p_canon = crate::ipc::canonical_peer_addr(&p.addr, port);
                             let match_id = !id_trim.is_empty()
                                 && ((!p.node_id.is_empty() && p.node_id == id_trim)
-                                    || (p.node_id.is_empty() && format!("addr:{}", p.addr) == id_trim));
+                                    || (p.node_id.is_empty() && format!("addr:{}", p.addr) == id_trim))
+                                || (!real_node_id.is_empty() && p.node_id == real_node_id);
                             let match_addr = !addr_canon.is_empty() && !p_canon.is_empty() && p_canon == addr_canon;
                             let match_synth = !synth_canon.is_empty() && !p_canon.is_empty() && p_canon == synth_canon;
                             let remove = match_id || match_addr || match_synth;
                             if remove {
                                 if !p.node_id.is_empty() {
                                     removed_ids.insert(p.node_id.clone());
+                                    if real_node_id.is_empty() {
+                                        real_node_id = p.node_id.clone();
+                                    }
                                 }
                                 if !p.addr.is_empty() {
                                     removed_ids.insert(format!("addr:{}", p.addr));
+                                    if meta_cfg_addr.is_empty() {
+                                        meta_cfg_addr = p.addr.trim().to_string();
+                                    }
+                                }
+                                if meta_name.is_empty() && !p.name.trim().is_empty() {
+                                    meta_name = p.name.trim().to_string();
+                                }
+                                if meta_source.is_empty() {
+                                    meta_source = "configured".into();
                                 }
                             }
                             !remove
                         });
-                        g.migrate_peers();
+                        if meta_cfg_addr.is_empty() && !synth_addr.is_empty() {
+                            meta_cfg_addr = synth_addr.to_string();
+                        }
+                        if meta_dial_addr.is_empty() && !meta_cfg_addr.is_empty() {
+                            meta_dial_addr = meta_cfg_addr.clone();
+                        }
+                        if meta_source.is_empty() {
+                            meta_source = if !meta_cfg_addr.is_empty() { "configured".into() } else { "discovered".into() };
+                        }
                         for rid in &removed_ids {
-                            if rid != &g.node_id && g.canvas.nodes.remove(rid).is_some() {
-                                canvas_changed = true;
-                            }
+                            g.paused_peers.remove(rid);
+                            g.canvas.nodes.remove(rid);
                         }
-                        if canvas_changed {
-                            g.canvas.rev = config::next_rev(g.canvas.rev);
+                        // 记录进静音名单（不广播删改多机共享 Canvas，避免集群内其余仍相连节点回推 3 机画布）
+                        if !real_node_id.is_empty() || !meta_cfg_addr.is_empty() || !meta_dial_addr.is_empty() {
+                            g.unblock_peer(&real_node_id, &meta_cfg_addr, port);
+                            g.blocked_peers.push(config::BlockedPeer {
+                                node_id: real_node_id.clone(),
+                                name: meta_name,
+                                config_addr: meta_cfg_addr,
+                                addr: meta_dial_addr,
+                                source: meta_source,
+                                hidden: false,
+                            });
                         }
+                        g.migrate_peers();
                         if removed_ids.contains(g.audio.target.trim()) {
                             let nid = g.node_id.clone();
                             g.audio.set_target("off", &nid);
@@ -2045,7 +2188,9 @@ impl State {
                         }
                         saved_peer = g.peer.clone();
                         saved_peers = g.peers.clone();
-                        saved_canvas = Some(g.canvas.clone());
+                        saved_paused = g.paused_peers.clone();
+                        saved_blocked = g.blocked_peers.clone();
+                        saved_canvas_nodes = g.canvas.nodes.clone();
                         saved_audio = Some(g.audio.clone());
                     }
 
@@ -2069,13 +2214,8 @@ impl State {
                         }
                         st.refresh_summary(None);
                     }
-                    let cache_before = config::load_peers_cache();
-                    for (cid, entry) in &cache_before {
-                        let e_canon = crate::ipc::canonical_peer_addr(&entry.last_addr, port);
-                        if removed_ids.contains(cid)
-                            || (!addr_canon.is_empty() && !e_canon.is_empty() && e_canon == addr_canon)
-                            || (!synth_canon.is_empty() && !e_canon.is_empty() && e_canon == synth_canon)
-                        {
+                    for cid in cache_before.keys() {
+                        if removed_ids.contains(cid) {
                             config::remove_peer_cache_entry(cid);
                         }
                     }
@@ -2084,18 +2224,15 @@ impl State {
                     self.persist_cfg(&c, "IPC 删除对方失败", |d| {
                         d.peer = saved_peer;
                         d.peers = saved_peers;
-                        if let Some(cv) = saved_canvas {
-                            d.canvas = cv;
-                        }
+                        d.paused_peers = saved_paused;
+                        d.blocked_peers = saved_blocked;
+                        d.canvas.nodes = saved_canvas_nodes;
                         if let Some(au) = saved_audio {
                             d.audio = au;
                         }
                         d.migrate_peers();
                     });
                     self.hub.to_input(ToInput::Config(Box::new(c.clone())));
-                    if canvas_changed {
-                        self.hub.broadcast(crate::net::canvas_msg(&c));
-                    }
                     if audio_changed {
                         self.hub.broadcast(Msg::AudioRoute {
                             target: c.audio.target.clone(),
@@ -2107,7 +2244,168 @@ impl State {
                             self.hub.to_net(Out::DisconnectPeer { node_id: rid });
                         }
                     }
-                    self.hub.to_net(Out::WakeDialer);
+                    Ok(())
+                }
+            }
+            UiCmd::SetPeerPause { id, paused } => {
+                let id_trim = id.trim();
+                if id_trim.is_empty() {
+                    Err("缺少目标标识".into())
+                } else {
+                    let mut cfg_addr = String::new();
+                    let mut real_id = id_trim.to_string();
+                    let mut rev = 0u64;
+                    let mut saved_paused = std::collections::BTreeSet::new();
+                    let mut saved_revs = BTreeMap::new();
+                    if let Ok(mut g) = self.hub.cfg.write() {
+                        if let Some(p) = g.peers.iter().find(|p| {
+                            (!p.node_id.is_empty() && p.node_id == id_trim)
+                                || format!("addr:{}", p.addr) == id_trim
+                        }) {
+                            cfg_addr = p.addr.clone();
+                            if !p.node_id.is_empty() {
+                                real_id = p.node_id.clone();
+                            }
+                        }
+                        rev = config::next_rev(g.peer_pause_rev(&real_id));
+                        g.set_peer_paused(&real_id, &cfg_addr, paused, rev);
+                        saved_paused = g.paused_peers.clone();
+                        saved_revs = g.paused_peer_revs.clone();
+                    }
+                    let c = self.hub.cfg();
+                    self.persist_cfg(&c, "IPC 保存单机暂停失败", move |d| {
+                        d.paused_peers = saved_paused;
+                        d.paused_peer_revs = saved_revs;
+                    });
+                    self.hub.to_input(ToInput::PeerPause { node_id: real_id.clone(), paused });
+                    self.hub.to_net(Out::NotifyPauseChanged {
+                        evicted_node: paused.then(|| real_id.clone()),
+                    });
+                    if !real_id.starts_with("addr:") {
+                        self.hub.send_to(real_id, Msg::PeerPause { paused, rev });
+                    }
+                    // 单对端场景下若之前通过顶栏开启了全局暂停，点击行内「继续」同步解除全局暂停
+                    if !paused && self.hub.status().paused && self.hub.status().peers.len() <= 1 && c.peers.len() <= 1 {
+                        self.items.pause.set_checked(false);
+                        self.hub.to_input(ToInput::Pause(false));
+                        self.hub.set_status(|s| s.paused = false);
+                        self.hub.to_net(Out::NotifyPauseChanged { evicted_node: None });
+                    }
+                    Ok(())
+                }
+            }
+            UiCmd::ReconnectPeer { id, addr } => {
+                let id_trim = id.trim();
+                let addr_trim = addr.as_deref().map(str::trim).unwrap_or("");
+                if id_trim.is_empty() && addr_trim.is_empty() {
+                    Err("缺少目标标识".into())
+                } else {
+                    let mut saved_peer = String::new();
+                    let mut saved_peers = Vec::new();
+                    let mut saved_blocked = Vec::new();
+                    let mut reconn_nid = String::new();
+                    let mut reconn_name = String::new();
+                    let mut reconn_dial = String::new();
+                    let mut added_to_cfg = false;
+
+                    if let Ok(mut g) = self.hub.cfg.write() {
+                        let port = g.port;
+                        let removed = g.unblock_peer(id_trim, addr_trim, port);
+                        if let Some(bp) = removed {
+                            reconn_nid = bp.node_id;
+                            reconn_name = bp.name;
+                            let cfg_a = bp.config_addr.trim().to_string();
+                            reconn_dial = if !bp.addr.trim().is_empty() {
+                                bp.addr.trim().to_string()
+                            } else {
+                                cfg_a.clone()
+                            };
+                            if !cfg_a.is_empty() && g.peers.len() < proto::MAX_PEERS {
+                                g.peers.push(config::PeerCfg {
+                                    addr: cfg_a,
+                                    node_id: reconn_nid.clone(),
+                                    name: reconn_name.clone(),
+                                });
+                                added_to_cfg = true;
+                            }
+                        } else if !addr_trim.is_empty() && addr_trim != crate::net::CABLE_ADDR && g.peers.len() < proto::MAX_PEERS {
+                            reconn_nid = if id_trim.starts_with("addr:") {
+                                String::new()
+                            } else {
+                                crate::proto::sanitize_node_id(id_trim)
+                            };
+                            reconn_dial = addr_trim.to_string();
+                            g.peers.push(config::PeerCfg {
+                                addr: addr_trim.to_string(),
+                                node_id: reconn_nid.clone(),
+                                name: String::new(),
+                            });
+                            added_to_cfg = true;
+                        } else {
+                            reconn_nid = crate::proto::sanitize_node_id(id_trim);
+                        }
+                        g.migrate_peers();
+                        saved_peer = g.peer.clone();
+                        saved_peers = g.peers.clone();
+                        saved_blocked = g.blocked_peers.clone();
+                    }
+
+                    // 对于「已发现 / 连入 / USB」设备（无固定 config_addr），先回填一条缓存记录使其立刻回到连接列表
+                    if !added_to_cfg && !reconn_nid.is_empty() {
+                        config::save_peer_cache_entry(
+                            &reconn_nid,
+                            config::CachedPeer {
+                                name: reconn_name,
+                                monitors: Vec::new(),
+                                dpis: Vec::new(),
+                                last_addr: reconn_dial.clone(),
+                            },
+                        );
+                    }
+
+                    let c = self.hub.cfg();
+                    self.persist_cfg(&c, "IPC 重连对方失败", |d| {
+                        d.peer = saved_peer;
+                        d.peers = saved_peers;
+                        d.blocked_peers = saved_blocked;
+                        d.migrate_peers();
+                    });
+                    let mut addrs = Vec::new();
+                    if !reconn_dial.is_empty() {
+                        addrs.push(reconn_dial);
+                    }
+                    self.hub.to_net(Out::ReconnectPeer { node_id: reconn_nid, addrs });
+                    Ok(())
+                }
+            }
+            UiCmd::ForgetDisconnectedPeer { id } => {
+                let id_trim = id.trim();
+                if id_trim.is_empty() {
+                    Err("缺少目标标识".into())
+                } else {
+                    let mut saved_blocked = Vec::new();
+                    if let Ok(mut g) = self.hub.cfg.write() {
+                        let clean_nid = crate::proto::sanitize_node_id(id_trim);
+                        g.blocked_peers.retain_mut(|bp| {
+                            let matched = bp.effective_id() == id_trim
+                                || (!clean_nid.is_empty() && bp.node_id == clean_nid);
+                            if !matched {
+                                return true;
+                            }
+                            if !bp.node_id.is_empty() {
+                                // 对拥有真实 node_id 的局域网设备置 hidden=true：隐藏收纳条但保留后台拦截，防止清除瞬间又被自动连回
+                                bp.hidden = true;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        saved_blocked = g.blocked_peers.clone();
+                    }
+                    let c = self.hub.cfg();
+                    self.persist_cfg(&c, "IPC 清除断开记录失败", |d| {
+                        d.blocked_peers = saved_blocked;
+                    });
                     Ok(())
                 }
             }
@@ -2131,9 +2429,15 @@ impl State {
                 let fresh = config::new_key_hex();
                 if let Ok(mut g) = self.hub.cfg.write() {
                     g.key = fresh.clone();
+                    g.blocked_peers.clear();
+                    g.paused_peers.clear();
                 }
                 let c = self.hub.cfg();
-                self.persist_cfg(&c, "IPC 换新密钥失败", |d| d.key = fresh);
+                self.persist_cfg(&c, "IPC 换新密钥失败", |d| {
+                    d.key = fresh;
+                    d.blocked_peers.clear();
+                    d.paused_peers.clear();
+                });
                 Ok(())
             }
             UiCmd::SetAutostart { enabled } => {
@@ -2202,8 +2506,7 @@ impl State {
             open_settings();
         } else if id == it.pause.id() {
             let on = it.pause.is_checked();
-            self.hub.to_input(ToInput::Pause(on));
-            self.hub.set_status(|s| s.paused = on);
+            self.apply_global_pause(on);
         } else if id == it.follow.id() {
             let on = it.follow.is_checked();
             self.save_follow(on);
@@ -2414,7 +2717,12 @@ impl State {
         }
         let c = self.hub.cfg();
         let st = self.hub.status();
-        if !c.clipboard.enabled || !st.connected || st.paused {
+        let has_unpaused_peer = st.peers.is_empty()
+            || st
+                .peers
+                .values()
+                .any(|p| p.connected && !c.is_peer_paused(&p.id, ""));
+        if !c.clipboard.enabled || !st.connected || st.paused || !has_unpaused_peer {
             // 不同步，但要记下本机有了别的内容
             self.retry = None;
             self.last_seq = Some(seq);

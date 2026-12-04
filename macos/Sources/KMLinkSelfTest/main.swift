@@ -112,6 +112,7 @@ runTest("protocol_rust_wire_format") {
         .peers(peers: [PeerGossip(nodeId: "aabbccdd11223344", name: "WinB", addrs: ["192.168.1.20:47900"])]),
         .canvas(rev: 777, nodes: ["a": NodePos(x: 0, y: 0, scale: 1.0), "b": NodePos(x: 1920, y: -40, scale: 0.75)]),
         .audioRoute(target: "all", rev: 888),
+        .peerPause(paused: true, rev: 999),
     ]
     for m in msgs {
         let encoded = FrameCodec.encodeMsg(m)
@@ -170,8 +171,18 @@ runTest("multi_pc_protocol_rust_wire_compat") {
         check(false, "decode Rust AudioRoute JSON")
     }
 
+    // Exact Rust PeerPause JSON + CAP_PEER_PAUSE
+    check((KMProto.caps & KMProto.capPeerPause) == KMProto.capPeerPause, "CAPS includes CAP_PEER_PAUSE (64)")
+    let rustPeerPause = #"{"type":"PeerPause","paused":true,"rev":777888}"#
+    var fPeerPause = Data([KMProto.frameMsg]); fPeerPause.append(Data(rustPeerPause.utf8))
+    if case let .msg(.peerPause(paused, rev)) = FrameCodec.decode(fPeerPause) {
+        check(paused == true && rev == 777888, "decode Rust PeerPause")
+    } else {
+        check(false, "decode Rust PeerPause JSON")
+    }
+
     // Verify Swift encoder produces exact Rust serde keys
-    check(KMProto.appVersion == "0.2.0-mac", "appVersion bumped to 0.2.0-mac")
+    check(KMProto.appVersion == "0.2.1-mac", "appVersion bumped to 0.2.1-mac")
     let encodedHello = FrameCodec.encodeMsg(.hello(
         ver: 2, name: "Mac", monitors: [KMRect(l: 0, t: 0, r: 1512, b: 982)],
         udpPort: 47900, id: 7, dpis: [96], caps: KMProto.caps, num: 1, app: KMProto.appVersion,
@@ -205,8 +216,14 @@ runTest("config_multi_pc_migration_and_cache") {
     check(cfg.audio.target == "all" && cfg.audio.lastTarget == "all", "migrated audio.mode=both -> target=all")
 
     // Reload and verify node_id was persisted identically
+    var mutableCfg = cfg
+    mutableCfg.setPeerPaused(id: "1122334455667788", paused: true, rev: 12345)
+    mutableCfg.blockedPeers = [BlockedPeer(nodeId: "9988776655443322", name: "WinB", addr: "192.168.1.99:47900", source: "discovered", hidden: false)]
+    try? mutableCfg.save(to: cfgURL)
     let (reloaded, _) = KMConfig.loadOrCreate(at: cfgURL)
     check(reloaded.nodeId == cfg.nodeId, "persisted node_id stable across reloads")
+    check(reloaded.isPeerPaused("1122334455667788") && reloaded.peerPauseRev("1122334455667788") == 12345, "persisted pausedPeers roundtrip")
+    check(reloaded.isPeerBlocked(nodeId: "9988776655443322") && !reloaded.isPeerBlocked(nodeId: "1122334455667788"), "persisted blockedPeers roundtrip")
 
     // Verify peers.json cache roundtrip
     let cacheURL = tmpDir.appendingPathComponent("peers.json")

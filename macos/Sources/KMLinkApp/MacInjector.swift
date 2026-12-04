@@ -10,6 +10,7 @@ final class MacInjector: @unchecked Sendable {
     private static let maxHeldKeys = 64
 
     var isPaused: (@Sendable () -> Bool)?
+    var isPeerPaused: (@Sendable (String) -> Bool)?
     var currentInputConfig: (@Sendable () -> InputConfig)?
     /// (isDriven, driverNodeId, epoch)
     var onDrivenChanged: (@Sendable (Bool, String?, UInt32) -> Void)?
@@ -131,8 +132,43 @@ final class MacInjector: @unchecked Sendable {
         if hadKbd { onKbdInChanged?(false, nil, 0) }
     }
 
+    func evictPeer(nodeId: String) {
+        var clearedActive = false
+        var clearedKbd = false
+        var yieldEp: UInt32?
+
+        cond.lock()
+        let matchActive = active && activeNodeId == nodeId
+        let matchKbd = kbdEpoch != nil && kbdNodeId == nodeId
+        if matchActive || matchKbd {
+            releaseLocked()
+        }
+        if matchActive {
+            yieldEp = epoch
+            active = false
+            activeSid = nil
+            activeNodeId = nil
+            playout.reset()
+            clearedActive = true
+        }
+        if matchKbd {
+            if yieldEp == nil { yieldEp = kbdEpoch }
+            kbdEpoch = nil
+            kbdSid = nil
+            kbdNodeId = nil
+            clearedKbd = true
+        }
+        cond.unlock()
+
+        if clearedActive { onDrivenChanged?(false, nil, 0) }
+        if clearedKbd { onKbdInChanged?(false, nil, 0) }
+        if let ep = yieldEp {
+            onYieldRequested?(nodeId, ep)
+        }
+    }
+
     func enter(nodeId: String, sid targetSid: UInt64, epoch newEpoch: UInt32, x: Int32, y: Int32, prev: UInt32 = 0) {
-        let paused = isPaused?() ?? false
+        let paused = (isPaused?() ?? false) || (isPeerPaused?(nodeId) ?? false)
         var yieldPeers: [(String, UInt32)] = []
         var clearedKbd = false
 
@@ -218,7 +254,7 @@ final class MacInjector: @unchecked Sendable {
     }
 
     func kbdEnter(nodeId: String, sid targetSid: UInt64, epoch newEpoch: UInt32, prev: UInt32) {
-        let paused = isPaused?() ?? false
+        let paused = (isPaused?() ?? false) || (isPeerPaused?(nodeId) ?? false)
         var yieldPeers: [(String, UInt32)] = []
         var clearedActive = false
 

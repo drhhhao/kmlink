@@ -4,11 +4,11 @@
 //! （使用与后台完全一致的跨进程互斥量 `Local\kmlink-config` 和原子替换）。
 
 use crate::ipc_client::{
-    AnchorRect, AppSnapshot, CanvasSnapshot, CmdReply, LayoutState, MonitorInfo, NodePos, PeerSnapshot, UiCmd,
-    UpdateInfo, wide,
+    AnchorRect, AppSnapshot, CanvasSnapshot, CmdReply, DisconnectedPeer, LayoutState, MonitorInfo, NodePos,
+    PeerSnapshot, UiCmd, UpdateInfo, wide,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -455,6 +455,41 @@ struct PeerCfg {
     name: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct BlockedPeer {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    node_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    config_addr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    addr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    source: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hidden: bool,
+}
+
+impl BlockedPeer {
+    fn effective_id(&self) -> String {
+        let nid = self.node_id.trim();
+        if !nid.is_empty() {
+            return nid.to_string();
+        }
+        let ca = self.config_addr.trim();
+        if !ca.is_empty() {
+            return format!("addr:{ca}");
+        }
+        let a = self.addr.trim();
+        if !a.is_empty() {
+            return format!("addr:{a}");
+        }
+        String::new()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct CanvasCfg {
@@ -472,13 +507,19 @@ struct Config {
     key: String,
     autostart: bool,
     num: u8,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    paused_peers: BTreeSet<String>,
     layout: LayoutCfg,
     input: InputCfg,
     clipboard: ClipCfg,
     audio: AudioCfg,
     share: ShareCfg,
     canvas: CanvasCfg,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    paused_peer_revs: BTreeMap<String, u64>,
     peers: Vec<PeerCfg>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocked_peers: Vec<BlockedPeer>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -550,13 +591,16 @@ impl Default for Config {
             key: new_key_hex(),
             autostart: false,
             num: 0,
+            paused_peers: BTreeSet::new(),
             layout: LayoutCfg::default(),
             input: InputCfg::default(),
             clipboard: ClipCfg::default(),
             audio: AudioCfg::default(),
             share: ShareCfg::default(),
             canvas: CanvasCfg::default(),
+            paused_peer_revs: BTreeMap::new(),
             peers: Vec::new(),
+            blocked_peers: Vec::new(),
         }
     }
 }
@@ -1482,6 +1526,8 @@ fn resolve_offline_peers(
             } else {
                 "对方电脑".into()
             };
+            let paused = cfg.paused_peers.contains(&r.id)
+                || (!r.config_addr.is_empty() && cfg.paused_peers.contains(&format!("addr:{}", r.config_addr)));
             PeerSnapshot {
                 id: r.id,
                 num: r.num,
@@ -1502,6 +1548,7 @@ fn resolve_offline_peers(
                 driven_by: false,
                 kbd_out: false,
                 last_error: String::new(),
+                paused,
             }
         })
         .collect();
@@ -1615,6 +1662,38 @@ fn build_offline_snapshot_with_cfg(
         }
     };
 
+    let disconnected_peers: Vec<DisconnectedPeer> = cfg
+        .blocked_peers
+        .iter()
+        .filter(|bp| !bp.hidden)
+        .filter_map(|bp| {
+            let id = bp.effective_id();
+            if id.is_empty() || resolved.peers.iter().any(|p| p.id == id) {
+                return None;
+            }
+            let addr = if !bp.config_addr.trim().is_empty() {
+                bp.config_addr.trim().to_string()
+            } else {
+                bp.addr.trim().to_string()
+            };
+            let name = if !bp.name.trim().is_empty() {
+                bp.name.trim().to_string()
+            } else if !addr.is_empty() && addr != "USB 线" {
+                addr.rsplit_once(':').map_or(addr.as_str(), |(h, _)| h).to_string()
+            } else {
+                "对方电脑".into()
+            };
+            let source = if !bp.source.trim().is_empty() {
+                bp.source.trim().to_string()
+            } else if !bp.config_addr.trim().is_empty() {
+                "configured".into()
+            } else {
+                "discovered".into()
+            };
+            Some(DisconnectedPeer { id, name, addr, source })
+        })
+        .collect();
+
     AppSnapshot {
         daemon_running: is_daemon_running,
         app_version: APP_VERSION.into(),
@@ -1666,6 +1745,7 @@ fn build_offline_snapshot_with_cfg(
         peers: resolved.peers,
         audio_target,
         audio_last_target,
+        disconnected_peers,
     }
 }
 
@@ -1958,6 +2038,13 @@ fn handle_offline_cmd_in(
                             && !entry.last_addr.trim().is_empty()
                             && canonical_addr(&entry.last_addr, c.port) == target_canon
                     });
+                    c.blocked_peers.retain(|bp| {
+                        let same_addr = !val.is_empty()
+                            && (canonical_addr(&bp.config_addr, c.port) == target_canon
+                                || canonical_addr(&bp.addr, c.port) == target_canon);
+                        let same_nid = matched.is_some_and(|(cid, _)| !bp.node_id.is_empty() && &bp.node_id == cid);
+                        !(same_addr || same_nid)
+                    });
                     if c.peers.is_empty() {
                         c.peers.push(PeerCfg {
                             addr: val.clone(),
@@ -2002,6 +2089,12 @@ fn handle_offline_cmd_in(
                         && !entry.last_addr.trim().is_empty()
                         && canonical_addr(&entry.last_addr, c.port) == target_canon
                 });
+                c.blocked_peers.retain(|bp| {
+                    let same_addr = canonical_addr(&bp.config_addr, c.port) == target_canon
+                        || canonical_addr(&bp.addr, c.port) == target_canon;
+                    let same_nid = matched.is_some_and(|(cid, _)| !bp.node_id.is_empty() && &bp.node_id == cid);
+                    !(same_addr || same_nid)
+                });
                 c.peers.push(PeerCfg {
                     addr: val,
                     node_id: matched.map(|(cid, _)| cid.clone()).unwrap_or_default(),
@@ -2024,40 +2117,98 @@ fn handle_offline_cmd_in(
                 removed_ids.insert(id_trim.to_string());
             }
             let synth_addr = id_trim.strip_prefix("addr:").unwrap_or("");
-            let mut port_used = DEFAULT_PORT;
+            let mut cache = load_peers_cache_in(dir);
+            let mut real_node_id = if !id_trim.is_empty() && !id_trim.starts_with("addr:") {
+                id_trim.to_string()
+            } else {
+                String::new()
+            };
+            let mut meta_name = String::new();
+            let mut meta_cfg_addr = addr_trim.to_string();
+            let mut meta_dial_addr = String::new();
+            let mut meta_source = String::new();
 
             let cfg = update_config_in(dir, use_lock, |c| {
-                port_used = c.port;
                 let addr_canon = canonical_addr(addr_trim, c.port);
                 let synth_canon = canonical_addr(synth_addr, c.port);
 
+                for (cid, entry) in &cache {
+                    let e_canon = canonical_addr(&entry.last_addr, c.port);
+                    if removed_ids.contains(cid)
+                        || (!addr_canon.is_empty() && !e_canon.is_empty() && e_canon == addr_canon)
+                        || (!synth_canon.is_empty() && !e_canon.is_empty() && e_canon == synth_canon)
+                    {
+                        removed_ids.insert(cid.clone());
+                        if real_node_id.is_empty() {
+                            real_node_id = cid.clone();
+                        }
+                        if meta_name.is_empty() && !entry.name.trim().is_empty() {
+                            meta_name = entry.name.trim().to_string();
+                        }
+                        if meta_dial_addr.is_empty() && !entry.last_addr.trim().is_empty() {
+                            meta_dial_addr = entry.last_addr.trim().to_string();
+                        }
+                    }
+                }
+
                 c.peers.retain(|p| {
                     let p_canon = canonical_addr(&p.addr, c.port);
-                    let match_id = !id_trim.is_empty()
+                    let match_id = (!id_trim.is_empty()
                         && ((!p.node_id.is_empty() && p.node_id == id_trim)
-                            || (p.node_id.is_empty() && format!("addr:{}", p.addr) == id_trim));
+                            || (p.node_id.is_empty() && format!("addr:{}", p.addr) == id_trim)))
+                        || (!real_node_id.is_empty() && p.node_id == real_node_id);
                     let match_addr = !addr_canon.is_empty() && !p_canon.is_empty() && p_canon == addr_canon;
                     let match_synth = !synth_canon.is_empty() && !p_canon.is_empty() && p_canon == synth_canon;
                     let remove = match_id || match_addr || match_synth;
                     if remove {
                         if !p.node_id.is_empty() {
                             removed_ids.insert(p.node_id.clone());
+                            if real_node_id.is_empty() {
+                                real_node_id = p.node_id.clone();
+                            }
                         }
                         if !p.addr.is_empty() {
                             removed_ids.insert(format!("addr:{}", p.addr));
+                            if meta_cfg_addr.is_empty() {
+                                meta_cfg_addr = p.addr.trim().to_string();
+                            }
+                        }
+                        if meta_name.is_empty() && !p.name.trim().is_empty() {
+                            meta_name = p.name.trim().to_string();
+                        }
+                        if meta_source.is_empty() {
+                            meta_source = "configured".into();
                         }
                     }
                     !remove
                 });
-
-                let mut canvas_changed = false;
-                for rid in &removed_ids {
-                    if rid != &c.node_id && c.canvas.nodes.remove(rid).is_some() {
-                        canvas_changed = true;
-                    }
+                if meta_cfg_addr.is_empty() && !synth_addr.is_empty() {
+                    meta_cfg_addr = synth_addr.to_string();
                 }
-                if canvas_changed {
-                    c.canvas.rev = next_rev(c.canvas.rev);
+                if meta_dial_addr.is_empty() && !meta_cfg_addr.is_empty() {
+                    meta_dial_addr = meta_cfg_addr.clone();
+                }
+                if meta_source.is_empty() {
+                    meta_source = if !meta_cfg_addr.is_empty() { "configured".into() } else { "discovered".into() };
+                }
+                for rid in &removed_ids {
+                    c.paused_peers.remove(rid);
+                    c.canvas.nodes.remove(rid);
+                }
+                if !real_node_id.is_empty() || !meta_cfg_addr.is_empty() || !meta_dial_addr.is_empty() {
+                    c.blocked_peers.retain(|bp| {
+                        let match_nid = !real_node_id.is_empty() && bp.node_id == real_node_id;
+                        let match_ca = !meta_cfg_addr.is_empty() && bp.config_addr.eq_ignore_ascii_case(&meta_cfg_addr);
+                        !(match_nid || match_ca)
+                    });
+                    c.blocked_peers.push(BlockedPeer {
+                        node_id: real_node_id.clone(),
+                        name: meta_name.clone(),
+                        config_addr: meta_cfg_addr.clone(),
+                        addr: meta_dial_addr.clone(),
+                        source: meta_source.clone(),
+                        hidden: false,
+                    });
                 }
 
                 if removed_ids.contains(c.audio.target.trim()) {
@@ -2073,23 +2224,105 @@ fn handle_offline_cmd_in(
             });
 
             // 同步清理 peers.json 中的对应缓存条目
-            let mut cache = load_peers_cache_in(dir);
             if !cache.is_empty() {
-                let addr_canon = canonical_addr(addr_trim, port_used);
-                let synth_canon = canonical_addr(synth_addr, port_used);
                 let before = cache.len();
-                cache.retain(|cid, entry| {
-                    let e_canon = canonical_addr(&entry.last_addr, port_used);
-                    let match_id = removed_ids.contains(cid);
-                    let match_addr = !addr_canon.is_empty() && !e_canon.is_empty() && e_canon == addr_canon;
-                    let match_synth = !synth_canon.is_empty() && !e_canon.is_empty() && e_canon == synth_canon;
-                    !(match_id || match_addr || match_synth)
-                });
+                cache.retain(|cid, _| !removed_ids.contains(cid));
                 if cache.len() != before {
                     let _ = save_peers_cache_in(dir, &cache);
                 }
             }
 
+            CmdReply::ok(snap_from(cfg))
+        }
+        UiCmd::SetPeerPause { id, paused } => {
+            let id_trim = id.trim();
+            if id_trim.is_empty() {
+                return CmdReply::err("缺少目标标识");
+            }
+            let id_owned = id_trim.to_string();
+            let cfg = update_config_in(dir, use_lock, |c| {
+                let mut key = id_owned.clone();
+                if let Some(p) = c.peers.iter().find(|p| {
+                    (!p.node_id.is_empty() && p.node_id == id_owned) || format!("addr:{}", p.addr) == id_owned
+                }) && !p.node_id.is_empty()
+                {
+                    key = p.node_id.clone();
+                }
+                let prev_rev = c.paused_peer_revs.get(&key).copied().unwrap_or(0);
+                let rev = next_rev(prev_rev);
+                if paused {
+                    c.paused_peers.insert(key.clone());
+                } else {
+                    c.paused_peers.remove(&key);
+                    c.paused_peers.remove(&id_owned);
+                }
+                c.paused_peer_revs.insert(key, rev);
+            });
+            CmdReply::ok(snap_from(cfg))
+        }
+        UiCmd::ReconnectPeer { id, addr } => {
+            let id_trim = id.trim();
+            let addr_trim = addr.as_deref().map(str::trim).unwrap_or("");
+            if id_trim.is_empty() && addr_trim.is_empty() {
+                return CmdReply::err("缺少目标标识");
+            }
+            let id_owned = id_trim.to_string();
+            let addr_owned = addr_trim.to_string();
+            let cfg = update_config_in(dir, use_lock, |c| {
+                let mut found: Option<BlockedPeer> = None;
+                c.blocked_peers.retain(|bp| {
+                    let m = (!id_owned.is_empty()
+                        && (bp.effective_id() == id_owned || (!bp.node_id.is_empty() && bp.node_id == id_owned)))
+                        || (!addr_owned.is_empty()
+                            && (bp.config_addr.eq_ignore_ascii_case(&addr_owned)
+                                || bp.addr.eq_ignore_ascii_case(&addr_owned)));
+                    if m {
+                        if found.is_none() {
+                            found = Some(bp.clone());
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if let Some(bp) = found {
+                    if !bp.config_addr.trim().is_empty() && c.peers.len() < MAX_PEERS {
+                        c.peers.push(PeerCfg {
+                            addr: bp.config_addr,
+                            node_id: bp.node_id,
+                            name: bp.name,
+                        });
+                    }
+                } else if !addr_owned.is_empty() && addr_owned != "USB 线" && c.peers.len() < MAX_PEERS {
+                    c.peers.push(PeerCfg {
+                        addr: addr_owned,
+                        node_id: if id_owned.starts_with("addr:") { String::new() } else { id_owned },
+                        name: String::new(),
+                    });
+                }
+            });
+            CmdReply::ok(snap_from(cfg))
+        }
+        UiCmd::ForgetDisconnectedPeer { id } => {
+            let id_trim = id.trim();
+            if id_trim.is_empty() {
+                return CmdReply::err("缺少目标标识");
+            }
+            let id_owned = id_trim.to_string();
+            let cfg = update_config_in(dir, use_lock, |c| {
+                c.blocked_peers.retain_mut(|bp| {
+                    let matched = bp.effective_id() == id_owned || (!bp.node_id.is_empty() && bp.node_id == id_owned);
+                    if !matched {
+                        return true;
+                    }
+                    if !bp.node_id.is_empty() {
+                        bp.hidden = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            });
             CmdReply::ok(snap_from(cfg))
         }
         UiCmd::SetKey { key } => {
@@ -2103,7 +2336,11 @@ fn handle_offline_cmd_in(
         }
         UiCmd::RotateKey => {
             let fresh = new_key_hex();
-            let cfg = update_config_in(dir, use_lock, |c| c.key = fresh);
+            let cfg = update_config_in(dir, use_lock, |c| {
+                c.key = fresh;
+                c.blocked_peers.clear();
+                c.paused_peers.clear();
+            });
             CmdReply::ok(snap_from(cfg))
         }
         UiCmd::SetAutostart { enabled } => {
@@ -2495,5 +2732,19 @@ key = "{key}"
         }
         let r9 = run(UiCmd::AddPeer { addr: "192.168.2.9".into() });
         assert!(!r9.ok, "9th peer must be rejected");
+
+        // 8. 单机暂停、手动断开恢复条与隐藏记录
+        let pause_res = run(UiCmd::SetPeerPause {
+            id: "addr:192.168.2.1".into(),
+            paused: true,
+        });
+        assert!(pause_res.ok);
+        assert!(pause_res.snapshot.unwrap().peers.iter().any(|p| p.config_addr == "192.168.2.1" && p.paused));
+        assert!(sa_after_rm.disconnected_peers.iter().any(|d| d.id == "cccccccccccccccc"));
+        let forget_res = run(UiCmd::ForgetDisconnectedPeer {
+            id: "cccccccccccccccc".into(),
+        });
+        assert!(forget_res.ok);
+        assert!(!forget_res.snapshot.unwrap().disconnected_peers.iter().any(|d| d.id == "cccccccccccccccc"));
     }
 }

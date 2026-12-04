@@ -1,11 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { AppSnapshot, PeerSnapshot, PeerSource, UiCmd } from "../types/kmlink";
-import { MAX_PEERS, getConnectedCount, normalizePeers, padNodeNum, shortKey } from "../lib/geom";
+import type { AppSnapshot, DisconnectedPeer, PeerSnapshot, PeerSource, UiCmd } from "../types/kmlink";
+import { MAX_PEERS, getPauseSummary, padNodeNum, shortKey } from "../lib/geom";
 import { copyText } from "../lib/api";
 import {
   CheckIcon,
   ConnIcon,
   CopyIcon,
+  PauseIcon,
+  PlayIcon,
   PlusIcon,
   RefreshIcon,
   ShieldIcon,
@@ -171,6 +173,33 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
     });
   };
 
+  const handleTogglePeerPause = async (peer: PeerSnapshot, nextPaused: boolean) => {
+    if (!nextPaused && snap.paused && normalizePeersCount <= 1) {
+      await onCmd({ cmd: "set_pause", paused: false });
+      if (peer.paused) {
+        await onCmd({ cmd: "set_peer_pause", id: peer.id, paused: false });
+      }
+      return;
+    }
+    await onCmd({ cmd: "set_peer_pause", id: peer.id, paused: nextPaused });
+  };
+
+  const handleReconnectPeer = async (dp: DisconnectedPeer) => {
+    await onCmd({
+      cmd: "reconnect_peer",
+      id: dp.id,
+      addr: dp.addr || undefined,
+    });
+  };
+
+  const handleForgetDisconnectedPeer = async (dp: DisconnectedPeer) => {
+    await onCmd({
+      cmd: "forget_disconnected_peer",
+      id: dp.id,
+      addr: dp.addr || undefined,
+    });
+  };
+
   const commitPort = async () => {
     portFocusedRef.current = false;
     if (portCancelRef.current) {
@@ -234,10 +263,12 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
   };
 
   const supportsMulti = Boolean(snap.supports_multi);
-  const peers = normalizePeers(snap);
-  const connPeers = peers.filter((p) => p.connected);
-  const connCount = getConnectedCount(snap);
-  const anyConnected = connCount > 0 || snap.connected;
+  const summary = getPauseSummary(snap);
+  const { peers, connPeers, connCount, anyConnected, pausedConnCount, allConnPeersPaused, effectivePaused, partialPaused } =
+    summary;
+  const normalizePeersCount = peers.length;
+  const disconnectedPeers = snap.disconnected_peers ?? [];
+  const hasBlocked = disconnectedPeers.length > 0;
   const anyUsb = connPeers.length > 0 ? connPeers.some((p) => p.via_usb) : snap.via_usb;
   const isMultiStrip = peers.length >= 2;
   const primaryPeer = peers[0];
@@ -245,6 +276,7 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
   const primaryIp = snap.local_ips[0] || "未检测到";
   const singlePeerConnected = primaryPeer ? primaryPeer.connected : false;
   const singlePeerUsb = primaryPeer ? primaryPeer.via_usb : false;
+  const singlePeerPaused = singlePeerConnected && Boolean(snap.paused || primaryPeer?.paused);
   const singlePeerInfo = primaryPeer
     ? peerAddrDisplay(primaryPeer)
     : { text: "下方添加对方 IP", isErr: false };
@@ -253,25 +285,20 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
     ? connErrShort
       ? "err"
       : "off"
-    : snap.paused
+    : singlePeerPaused
       ? "pause"
       : singlePeerUsb
         ? "usb"
         : "";
   const chText = !singlePeerConnected
     ? connErrShort || "等待连接"
-    : snap.paused
+    : singlePeerPaused
       ? "已暂停"
       : singlePeerUsb
         ? "USB 线直连"
         : "局域网直连";
 
-  const multiDotCls = !anyConnected ? "off" : snap.paused ? "pause" : anyUsb ? "usb" : "on";
-  const multiSummary = !anyConnected
-    ? `等待连接 · ${peers.length} 台对端`
-    : snap.paused
-      ? `已暂停 · ${connCount} 台在线`
-      : `已连 ${connCount} / ${peers.length} 台`;
+  const multiDotCls = !anyConnected ? "off" : effectivePaused ? "pause" : anyUsb ? "usb" : "on";
 
   const localNumStr = padNodeNum(snap.local_num);
   const peerNumStr = padNodeNum(primaryPeer?.num ?? snap.peer_num);
@@ -285,7 +312,22 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
           <div className="topo-multi-head">
             <div className="topo-multi-st">
               <span className={`dot ${multiDotCls}`} />
-              <span>{multiSummary}</span>
+              {!anyConnected ? (
+                <span>{`等待连接 · ${peers.length} 台对端`}</span>
+              ) : snap.paused ? (
+                <span>{`全部暂停 · ${connCount} 台在线`}</span>
+              ) : allConnPeersPaused ? (
+                <span>
+                  已暂停 · <span className="st-amber">{`${pausedConnCount} 台暂停`}</span>
+                </span>
+              ) : partialPaused ? (
+                <span>
+                  {`已连 ${connCount} 台 · `}
+                  <span className="st-amber">{`${pausedConnCount} 台暂停`}</span>
+                </span>
+              ) : (
+                <span>{`已连 ${connCount} / ${peers.length} 台`}</span>
+              )}
             </div>
             <div className="bridge-enc">
               <span className="enc-dot">
@@ -311,17 +353,21 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
 
             {peers.map((peer) => {
               const addrInfo = peerAddrDisplay(peer);
+              const peerPaused = peer.connected && Boolean(snap.paused || peer.paused);
               return (
                 <div
                   key={peer.id || peer.config_addr}
-                  className={`topo-chip ${peer.via_usb ? "usb" : ""} ${!peer.connected ? "off" : ""}`}
+                  className={`topo-chip ${peerPaused ? "paused" : peer.via_usb ? "usb" : ""} ${!peer.connected ? "off" : ""}`}
                 >
                   <div className="topo-chip-top">
                     <span className="mon-num">{padNodeNum(peer.num)}</span>
                     {!peer.connected ? (
                       <span className="mon-badge off">离线</span>
-                    ) : snap.paused ? (
-                      <span className="mon-badge pause">暂停</span>
+                    ) : peerPaused ? (
+                      <span className="mon-badge pause">
+                        <span className="dot pause" />
+                        <span>已暂停</span>
+                      </span>
                     ) : peer.via_usb ? (
                       <span className="mon-badge usb">
                         <UsbIcon size={10} />
@@ -366,7 +412,13 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
             <div className="bridge-line-wrap">
               <div className={`bridge-line ${chCls}`} />
               <div className={`bridge-orb ${chCls}`}>
-                {singlePeerUsb ? <UsbIcon size={15} /> : <ConnIcon size={15} />}
+                {singlePeerPaused ? (
+                  <PauseIcon size={14} />
+                ) : singlePeerUsb ? (
+                  <UsbIcon size={15} />
+                ) : (
+                  <ConnIcon size={15} />
+                )}
               </div>
             </div>
             <div
@@ -383,13 +435,18 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
             </div>
           </div>
 
-          <div className={`node-plate ${singlePeerUsb ? "usb" : ""} ${!singlePeerConnected ? "off" : ""}`}>
+          <div
+            className={`node-plate ${singlePeerPaused ? "paused" : singlePeerUsb ? "usb" : ""} ${!singlePeerConnected ? "off" : ""}`}
+          >
             <div className="mon-top">
               <span className="mon-num">{peerNumStr}</span>
               {!singlePeerConnected ? (
                 <span className="mon-badge off">离线</span>
-              ) : snap.paused ? (
-                <span className="mon-badge pause">已暂停</span>
+              ) : singlePeerPaused ? (
+                <span className="mon-badge pause">
+                  <span className="dot pause" />
+                  <span>已暂停</span>
+                </span>
               ) : singlePeerUsb ? (
                 <span className="mon-badge usb">
                   <UsbIcon size={10} />
@@ -513,10 +570,12 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
             </div>
 
             {peers.length > 0 && (
-              <div className="peer-list" role="list" aria-label="已联机电脑列表">
+              <div className={`peer-list ${hasBlocked ? "has-blocked" : ""}`} role="list" aria-label="已联机电脑列表">
                 {peers.map((peer) => {
                   const addrInfo = peerAddrDisplay(peer);
                   const sourceLabel = peerSourceLabel(peer.source);
+                  const isPeerPaused = peer.connected && Boolean(snap.paused || peer.paused);
+                  const globalLocksRow = snap.paused && peers.length >= 2;
                   return (
                     <div key={peer.id || peer.config_addr} className="peer-row" role="listitem">
                       <div className="peer-row-l">
@@ -539,8 +598,11 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
                       <div className="peer-row-r">
                         {!peer.connected ? (
                           <span className="mon-badge off">离线</span>
-                        ) : snap.paused ? (
-                          <span className="mon-badge pause">已暂停</span>
+                        ) : isPeerPaused ? (
+                          <span className="mon-badge pause">
+                            <span className="dot pause" />
+                            <span>已暂停</span>
+                          </span>
                         ) : peer.via_usb ? (
                           <span className="mon-badge usb">
                             <UsbIcon size={11} />
@@ -552,11 +614,46 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
                             <span>在线</span>
                           </span>
                         )}
+                        {peer.connected &&
+                          (globalLocksRow ? (
+                            <button
+                              type="button"
+                              className="ed-btn xs"
+                              disabled
+                              title="已开启全部暂停，请点右上角全部继续"
+                              aria-label={`${peer.name} 已随全部暂停`}
+                            >
+                              <PauseIcon size={10} />
+                              <span>暂停</span>
+                            </button>
+                          ) : isPeerPaused ? (
+                            <button
+                              type="button"
+                              className="ed-btn xs pause-active"
+                              title={`恢复与 ${peer.name} 共享`}
+                              aria-label={`继续 ${peer.name}`}
+                              onClick={() => void handleTogglePeerPause(peer, false)}
+                            >
+                              <PlayIcon size={10} />
+                              <span>继续</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="ed-btn xs subtle"
+                              title={`暂停与 ${peer.name} 共享`}
+                              aria-label={`暂停 ${peer.name}`}
+                              onClick={() => void handleTogglePeerPause(peer, true)}
+                            >
+                              <PauseIcon size={10} />
+                              <span>暂停</span>
+                            </button>
+                          ))}
                         <button
                           type="button"
                           className="ed-btn icon-only peer-rm-btn"
-                          title="移除此电脑"
-                          aria-label={`移除 ${peer.name}`}
+                          title="断开且不自动重连"
+                          aria-label={`断开 ${peer.name}`}
                           onClick={() => void handleRemovePeer(peer)}
                         >
                           <WinCloseIcon size={12} />
@@ -565,6 +662,49 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {hasBlocked && (
+              <div className="blocked-wrap" role="region" aria-label="已手动断开的设备">
+                <div className="blocked-box">
+                  {disconnectedPeers.map((dp) => (
+                    <div key={dp.id || dp.addr} className="blocked-row">
+                      <div className="blocked-l">
+                        <span className="dot off" />
+                        <span
+                          className="blocked-name"
+                          title={dp.addr ? `${dp.name} (${stripPort(dp.addr)})` : dp.name}
+                        >
+                          {dp.name}
+                        </span>
+                        <span className="peer-tag muted">已断开</span>
+                        <span className="blocked-note">不自动重连</span>
+                      </div>
+                      <div className="blocked-r">
+                        <button
+                          type="button"
+                          className="ed-btn reconn-btn"
+                          title={dp.addr ? `重新连接 ${stripPort(dp.addr)}` : `允许 ${dp.name} 重新连入`}
+                          aria-label={`重连 ${dp.name}`}
+                          onClick={() => void handleReconnectPeer(dp)}
+                        >
+                          <RefreshIcon size={11} />
+                          <span>重连</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ed-btn icon-only blocked-clear-btn"
+                          title="隐藏此条记录"
+                          aria-label={`清除 ${dp.name} 记录`}
+                          onClick={() => void handleForgetDisconnectedPeer(dp)}
+                        >
+                          <WinCloseIcon size={11} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </>

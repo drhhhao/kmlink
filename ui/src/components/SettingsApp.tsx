@@ -11,6 +11,7 @@ import {
   windowReady,
 } from "../lib/api";
 import { parsePageStrict, resolveInitialPage } from "../lib/page";
+import { getPauseSummary } from "../lib/geom";
 import { Sidebar } from "./Sidebar";
 import { Topbar } from "./Topbar";
 import { SpacePage } from "./SpacePage";
@@ -143,6 +144,24 @@ export const SettingsApp: React.FC = () => {
     return null;
   }
 
+  const handleToggleGlobalPause = async () => {
+    const summary = getPauseSummary(snap);
+    if (summary.effectivePaused) {
+      if (snap.paused) {
+        await handleCmd({ cmd: "set_pause", paused: false });
+      }
+      if (!snap.paused || !summary.isMulti) {
+        for (const p of summary.connPeers) {
+          if (p.paused) {
+            await handleCmd({ cmd: "set_peer_pause", id: p.id, paused: false });
+          }
+        }
+      }
+    } else {
+      await handleCmd({ cmd: "set_pause", paused: true });
+    }
+  };
+
   return (
     <div className="app-window">
       <Sidebar page={page} onSelect={setPage} snap={snap} platform={platform} />
@@ -151,7 +170,7 @@ export const SettingsApp: React.FC = () => {
           page={page}
           snap={snap}
           platform={platform}
-          onTogglePause={() => void handleCmd({ cmd: "set_pause", paused: !snap.paused })}
+          onTogglePause={() => void handleToggleGlobalPause()}
           onRequestAccessibility={() => void handleCmd({ cmd: "request_accessibility" })}
         />
         <div className="content">

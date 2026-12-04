@@ -1,7 +1,7 @@
 import React from "react";
 import type { AppSnapshot, PageId, PlatformKind } from "../types/kmlink";
 import { BrandIcon, BrandWordmark, ConnIcon, GearIcon, LogIcon, ShareIcon, SpaceIcon } from "../lib/icons";
-import { getConnectedCount, normalizePeers, padNodeNum } from "../lib/geom";
+import { getPauseSummary, padNodeNum } from "../lib/geom";
 import { startWindowDrag } from "../lib/api";
 
 interface SidebarProps {
@@ -19,36 +19,53 @@ const BASE_NAV_ITEMS: Array<{ id: PageId; label: string; icon: React.ReactNode }
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({ page, onSelect, snap, platform }) => {
-  const peers = normalizePeers(snap);
-  const connPeers = peers.filter((p) => p.connected);
-  const connCount = getConnectedCount(snap);
-  const anyConnected = connCount > 0 || snap.connected;
+  const summary = getPauseSummary(snap);
+  const {
+    peers,
+    connPeers,
+    connCount,
+    anyConnected,
+    isMulti,
+    pausedConnCount,
+    activeConnCount,
+    allConnPeersPaused,
+    effectivePaused,
+    partialPaused,
+  } = summary;
   const anyUsb = connPeers.length > 0 ? connPeers.some((p) => p.via_usb) : snap.via_usb;
 
   const needsPerm = snap.accessibility_granted === false;
-  const dotCls = needsPerm ? "warn" : !anyConnected ? "off" : snap.paused ? "pause" : anyUsb ? "usb" : "on";
+  const dotCls = needsPerm ? "warn" : !anyConnected ? "off" : effectivePaused ? "pause" : anyUsb ? "usb" : "on";
   const footTitle = needsPerm
     ? "需辅助功能"
     : !snap.daemon_running
       ? "后台未运行"
       : !anyConnected
         ? "等待连接"
-        : snap.paused
-          ? "已暂停"
-          : connCount >= 2
-            ? `已连 ${connCount} 台`
-            : anyUsb
-              ? "USB 线直连"
-              : "已连接";
+        : snap.paused && isMulti
+          ? "全部暂停"
+          : effectivePaused
+            ? "已暂停"
+            : connCount >= 2
+              ? `已连 ${connCount} 台`
+              : anyUsb
+                ? "USB 线直连"
+                : "已连接";
   const footSub = needsPerm
     ? "未获键鼠控制权限"
     : !anyConnected
       ? peers.length >= 2
         ? `共 ${peers.length} 台待连`
         : "寻找对方中"
-      : connCount >= 2
-        ? connPeers.map((p) => p.name).join(" · ")
-        : `${snap.local_name} ↔ ${connPeers[0]?.name || snap.peer_name}`;
+      : snap.paused && isMulti
+        ? `${connCount} 台已暂停共享`
+        : partialPaused
+          ? `${activeConnCount} 台共享 · ${pausedConnCount} 台暂停`
+          : !snap.paused && allConnPeersPaused && isMulti
+            ? `${pausedConnCount} 台已单独暂停`
+            : connCount >= 2
+              ? connPeers.map((p) => p.name).join(" · ")
+              : `${snap.local_name} ↔ ${connPeers[0]?.name || snap.peer_name}`;
   const localNum = padNodeNum(snap.local_num);
 
   const navItems = snap.supports_logs_tab

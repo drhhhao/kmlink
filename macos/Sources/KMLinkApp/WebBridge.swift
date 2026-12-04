@@ -45,7 +45,15 @@ private struct WirePeerSnapshot: Encodable {
     let driving: Bool
     let driven_by: Bool
     let kbd_out: Bool
+    let paused: Bool
     let last_error: String
+}
+
+private struct WireDisconnectedPeer: Encodable {
+    let id: String
+    let name: String
+    let addr: String
+    let source: String
 }
 
 private struct WireUpdateInfo: Encodable {
@@ -151,6 +159,7 @@ private struct WireAppSnapshot: Encodable {
     let supports_multi: Bool
     let canvas: WireCanvasSnapshot
     let peers: [WirePeerSnapshot]
+    let disconnected_peers: [WireDisconnectedPeer]
     let audio_target: String
     let audio_last_target: String
 }
@@ -534,6 +543,16 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             }
             return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
 
+        case "set_peer_pause":
+            let id = (cmd["id"] as? String) ?? ""
+            guard let p = Self.jsonBool(cmd["paused"]) else {
+                return WireCmdReply(ok: false, error: "参数无效", snapshot: nil)
+            }
+            if let err = controller.setPeerPause(id: id, paused: p) {
+                return WireCmdReply(ok: false, error: err, snapshot: nil)
+            }
+            return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
+
         case "set_share":
             let m = Self.jsonBool(cmd["mouse"])
             let k = Self.jsonBool(cmd["keyboard"])
@@ -694,6 +713,22 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             controller.removePeer(id: id, addr: addr)
             return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
 
+        case "reconnect_peer":
+            let id = (cmd["id"] as? String) ?? ""
+            let addr = cmd["addr"] as? String
+            if let err = controller.reconnectPeer(id: id, addr: addr) {
+                return WireCmdReply(ok: false, error: err, snapshot: nil)
+            }
+            return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
+
+        case "forget_disconnected_peer":
+            let id = (cmd["id"] as? String) ?? ""
+            let addr = cmd["addr"] as? String
+            if let err = controller.forgetDisconnectedPeer(id: id, addr: addr) {
+                return WireCmdReply(ok: false, error: err, snapshot: nil)
+            }
+            return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
+
         case "set_port":
             guard let p = Self.jsonInt(cmd["port"]), p >= 1, p <= 65535 else {
                 return WireCmdReply(ok: false, error: "端口须为 1～65535", snapshot: nil)
@@ -809,8 +844,13 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                 driving: rec.driving,
                 driven_by: rec.drivenBy,
                 kbd_out: rec.kbdOut,
+                paused: rec.paused,
                 last_error: rec.lastError
             )
+        }
+
+        let wireDisconnectedPeers: [WireDisconnectedPeer] = controller.buildDisconnectedPeers().map {
+            WireDisconnectedPeer(id: $0.id, name: $0.name, addr: $0.addr, source: $0.source)
         }
 
         let primaryWire = wirePeers.first(where: \.connected) ?? wirePeers.first
@@ -935,6 +975,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             supports_multi: true,
             canvas: WireCanvasSnapshot(rev: cfg.canvas.rev, local_pos: localPos),
             peers: wirePeers,
+            disconnected_peers: wireDisconnectedPeers,
             audio_target: audioTarget,
             audio_last_target: audioLastTarget
         )

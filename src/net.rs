@@ -16,8 +16,8 @@ use crate::geom::{Desk, Layout, NodePos};
 use crate::hub::{Hub, Out, PeerRuntime, Piece, StreamRx, ToDesktop, ToInput};
 use crate::inject::Injector;
 use crate::proto::{
-    self, CAP_FILES, CAP_KBD, CAP_MULTI, CAP_SHARE, CAP_UPDATE, Frame, MAGIC, MAGIC_V1, MAX_PEERS, Msg, PeerGossip,
-    PROTO_VERSION, UdpMsg,
+    self, CAP_FILES, CAP_KBD, CAP_MULTI, CAP_PEER_PAUSE, CAP_SHARE, CAP_UPDATE, Frame, MAGIC, MAGIC_V1, MAX_PEERS, Msg,
+    PeerGossip, PROTO_VERSION, UdpMsg,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -1388,6 +1388,26 @@ impl Net {
         let is_configured = dial_source == "configured"
             || cfg.peers.iter().any(|p| p.node_id == node_id || peer_literal_ip(&p.addr) == Some(ip))
             || peer_literal_ip(&cfg.peer) == Some(ip);
+        if is_configured {
+            // 用户显式在配置中添加了该地址：若此前曾被加入静音名单，自动解封
+            let unblocked = {
+                let mut c = self.hub.cfg.write().unwrap_or_else(|e| e.into_inner());
+                let p = c.port;
+                c.unblock_peer(&node_id, dialed.unwrap_or(""), p).is_some()
+            };
+            if unblocked && self.opts.persist {
+                let c2 = self.hub.cfg();
+                let nid2 = node_id.clone();
+                let d_addr = dialed.unwrap_or("").to_string();
+                let _ = config::update(&c2, move |d| {
+                    let p = d.port;
+                    d.unblock_peer(&nid2, &d_addr, p);
+                });
+            }
+        } else if cfg.is_peer_blocked(&node_id, Some(ip), cfg.port) {
+            self.log_ip(ip, "blocked", format!("已拦截手动断开设备 {ip}({node_id}) 的自动重连"), false);
+            return None;
+        }
         let source = if is_configured {
             "configured"
         } else if dial_source == "discovered" || lock(&self.discovered).contains_key(&node_id) {
@@ -1627,11 +1647,19 @@ impl Net {
                 let desk = Desk::new(monitors.clone());
                 *lock(&sess.peer_desk) = desk.clone();
                 let addr_str = if sess.cable { CABLE_ADDR.to_string() } else { sess.peer.to_string() };
+                let eff_listen = sess.listen_port.load(Ordering::Acquire);
+                let dial_addr = if sess.cable {
+                    CABLE_ADDR.to_string()
+                } else if eff_listen > 0 {
+                    SocketAddr::new(sess.peer.ip(), eff_listen).to_string()
+                } else {
+                    sess.peer.to_string()
+                };
                 if self.opts.persist {
                     if caps & CAP_MULTI == 0 && lock(&self.sessions).len() <= 1 {
                         self.settle_num(num, sess.peer_id);
                     }
-                    st.desk = Some((sess.node_id.clone(), name.clone(), desk.clone(), dpis.clone(), addr_str.clone()));
+                    st.desk = Some((sess.node_id.clone(), name.clone(), desk.clone(), dpis.clone(), dial_addr.clone()));
                 }
                 {
                     let mut u = lock(&sess.udp_peer);
@@ -1643,13 +1671,14 @@ impl Net {
                 let app = proto::sanitize_name(app);
                 // 确保本机画布包含本机和该对端的默认落位（不自增 rev，允许远端更高 rev 覆盖）
                 self.ensure_canvas_entry(sess, &desk);
-                // 若该对端对应 config.peers 中尚未绑定 node_id 的条目，回填 node_id 与 name
+                // 若该对端对应 config.peers 中尚未绑定 node_id 的条目，回填 node_id 与 name；同时迁移 addr:<ip> 单机暂停标记
                 self.bind_configured_peer_meta(sess, &name);
                 let rt = PeerRuntime {
                     id: sess.node_id.clone(),
                     sid: sess.id,
                     name: name.clone(),
                     addr: addr_str,
+                    dial_addr,
                     connected: true,
                     via_usb: sess.cable,
                     source: sess.source.clone(),
@@ -1670,17 +1699,28 @@ impl Net {
                     }
                     s.refresh_summary(None);
                 });
+                let cur_cfg = self.hub.cfg();
+                let peer_paused = cur_cfg.is_peer_paused(&sess.node_id, &sess.dialed_addr);
+                let pause_rev = cur_cfg.peer_pause_rev(&sess.node_id);
                 if let Some(a) = &self.opts.audio {
                     let g = lock(&self.sessions);
                     if g.get(&sess.node_id).is_some_and(|c| c.id == sess.id) {
                         a.session_up(sess.id, &sess.node_id, caps, sess.peer_id, &name);
+                        if peer_paused {
+                            a.notify_pause_changed();
+                        }
                     }
                 }
                 self.hub.to_input(ToInput::PeerUp { node_id: sess.node_id.clone(), name, desk, caps });
+                if peer_paused {
+                    self.hub.to_input(ToInput::PeerPause { node_id: sess.node_id.clone(), paused: true });
+                }
+                if caps & CAP_PEER_PAUSE != 0 && (peer_paused || pause_rev > 0) {
+                    sess.enqueue_msg(Msg::PeerPause { paused: peer_paused, rev: pause_rev });
+                }
                 if caps & CAP_MULTI != 0 {
-                    let cfg = self.hub.cfg();
-                    if cfg.canvas.rev > 0 || !cfg.canvas.nodes.is_empty() {
-                        sess.enqueue_msg(canvas_msg(&cfg));
+                    if cur_cfg.canvas.rev > 0 || !cur_cfg.canvas.nodes.is_empty() {
+                        sess.enqueue_msg(canvas_msg(&cur_cfg));
                     }
                     self.broadcast_peers_gossip();
                 }
@@ -1709,15 +1749,21 @@ impl Net {
             Msg::ClipForget => self.hub.to_desktop(ToDesktop::PeerForget),
             Msg::ClipNote { kind, detail } => {
                 let status = self.hub.status();
-                if self.hub.cfg().clipboard.enabled && !status.paused {
+                let cfg = self.hub.cfg();
+                if cfg.clipboard.enabled && !status.paused && !cfg.is_peer_paused(&sess.node_id, &sess.dialed_addr) {
                     use crate::island::{DETAIL_MAX, Kind, Note, clean};
                     let n = Note { who: sess.name(), kind: Kind::from_code(kind), detail: clean(&detail, DETAIL_MAX), ok: false };
                     self.hub.to_desktop(ToDesktop::Note(n));
                 }
             }
             Msg::ClipText { text } => {
-                let c = self.hub.cfg().clipboard;
-                if c.enabled && text.len() <= c.max_text_kb as usize * 1024 {
+                let cfg = self.hub.cfg();
+                let c = &cfg.clipboard;
+                if c.enabled
+                    && !self.hub.status().paused
+                    && !cfg.is_peer_paused(&sess.node_id, &sess.dialed_addr)
+                    && text.len() <= c.max_text_kb as usize * 1024
+                {
                     self.hub.to_desktop(ToDesktop::ClipText {
                         from_id: sess.node_id.clone(),
                         from_name: sess.name(),
@@ -1727,18 +1773,26 @@ impl Net {
                     self.clip_lost(sess);
                 }
             }
-            Msg::ClipStart { id, format, raw_len } => match clip_limit(&self.hub.cfg().clipboard, format) {
-                Some(max) => {
-                    if let Err(e) = st.clip.start(id, format, raw_len, max) {
-                        crate::log!("忽略对方的剪贴板数据（格式 {format}，{raw_len} 字节，{e}）");
+            Msg::ClipStart { id, format, raw_len } => {
+                let cfg = self.hub.cfg();
+                if self.hub.status().paused || cfg.is_peer_paused(&sess.node_id, &sess.dialed_addr) {
+                    st.clip.reset();
+                    self.clip_lost(sess);
+                    return;
+                }
+                match clip_limit(&cfg.clipboard, format) {
+                    Some(max) => {
+                        if let Err(e) = st.clip.start(id, format, raw_len, max) {
+                            crate::log!("忽略对方的剪贴板数据（格式 {format}，{raw_len} 字节，{e}）");
+                            self.clip_lost(sess);
+                        }
+                    }
+                    None => {
+                        st.clip.reset();
                         self.clip_lost(sess);
                     }
                 }
-                None => {
-                    st.clip.reset();
-                    self.clip_lost(sess);
-                }
-            },
+            }
             Msg::Ping { t } => sess.enqueue_msg(Msg::Pong { t }),
             Msg::Rename { name } => self.hub.to_desktop(ToDesktop::Rename(name)),
             Msg::KbdTip => self.hub.to_desktop(ToDesktop::KbdTipGone),
@@ -1762,6 +1816,11 @@ impl Net {
             }
             Msg::Pong { .. } => {}
             Msg::ClipFiles { mid, count, bytes, tops, dirs, top, digest } => {
+                let cfg = self.hub.cfg();
+                if self.hub.status().paused || cfg.is_peer_paused(&sess.node_id, &sess.dialed_addr) {
+                    self.clip_lost(sess);
+                    return;
+                }
                 let summary =
                     crate::files::Summary { mid, count, bytes, tops, dirs, top: proto::sanitize_name(top), digest };
                 self.hub.to_desktop(ToDesktop::ClipFiles {
@@ -1771,7 +1830,57 @@ impl Net {
                 });
             }
             Msg::FileDial => crate::files::dial_asked(&sess.node_id, sess.id),
+            Msg::PeerPause { paused, rev } => self.apply_peer_pause(sess, paused, rev),
         }
+    }
+
+    fn apply_peer_pause(&self, sess: &Session, paused: bool, rev: u64) {
+        if rev > config::now_ms().saturating_add(MAX_REV_AHEAD) {
+            crate::log!("忽略对端 {} 不合理的单机暂停版本 {rev}", sess.node_id);
+            return;
+        }
+        let (adopted, reply, new_cfg) = {
+            let mut c = self.hub.cfg.write().unwrap_or_else(|e| e.into_inner());
+            let cur_paused = c.is_peer_paused(&sess.node_id, &sess.dialed_addr);
+            let cur_rev = c.peer_pause_rev(&sess.node_id);
+            let my_nid = c.node_id.as_str();
+            let win = rev > cur_rev
+                || (rev == cur_rev
+                    && cur_paused != paused
+                    && ((!my_nid.is_empty() && !sess.node_id.is_empty() && my_nid < sess.node_id.as_str())
+                        || (sess.peer_id != 0 && self.opts.id < sess.peer_id)));
+            if !win {
+                let rep = (cur_paused != paused).then_some(Msg::PeerPause { paused: cur_paused, rev: cur_rev });
+                (false, rep, None)
+            } else {
+                c.set_peer_paused(&sess.node_id, &sess.dialed_addr, paused, rev);
+                (true, None, Some(c.clone()))
+            }
+        };
+        if !adopted {
+            if let Some(m) = reply {
+                sess.enqueue_msg(m);
+            }
+            return;
+        }
+        let Some(cfg) = new_cfg else { return };
+        crate::log!("采用对端 {} 的单机暂停状态：{}（rev {rev}）", sess.node_id, if paused { "已暂停" } else { "已继续" });
+        if self.opts.persist {
+            let nid = sess.node_id.clone();
+            let _ = config::update(&cfg, move |d| {
+                if d.peer_pause_rev(&nid) <= rev {
+                    d.set_peer_paused(&nid, "", paused, rev);
+                }
+            });
+        }
+        if paused {
+            self.injector.evict_peer(&sess.node_id);
+        }
+        self.hub.to_input(ToInput::PeerPause { node_id: sess.node_id.clone(), paused });
+        if let Some(a) = &self.opts.audio {
+            a.notify_pause_changed();
+        }
+        self.hub.to_desktop(ToDesktop::Status);
     }
 
     fn bind_configured_peer_meta(&self, sess: &Session, name: &str) {
@@ -1792,12 +1901,24 @@ impl Net {
                     hit = true;
                 }
             }
+            if !sess.dialed_addr.is_empty() {
+                let addr_key = format!("addr:{}", sess.dialed_addr);
+                if c.paused_peers.remove(&addr_key) {
+                    c.paused_peers.insert(sess.node_id.clone());
+                    if let Some(r) = c.paused_peer_revs.remove(&addr_key) {
+                        c.paused_peer_revs.insert(sess.node_id.clone(), r);
+                    }
+                    hit = true;
+                }
+            }
             hit.then(|| c.clone())
         };
         if let Some(cfg) = updated
             && self.opts.persist
         {
             let peers = cfg.peers.clone();
+            let paused_peers = cfg.paused_peers.clone();
+            let paused_revs = cfg.paused_peer_revs.clone();
             let _ = config::update(&cfg, move |d| {
                 for p in &mut d.peers {
                     if let Some(src) = peers.iter().find(|x| x.addr.trim() == p.addr.trim()) {
@@ -1809,6 +1930,8 @@ impl Net {
                         }
                     }
                 }
+                d.paused_peers = paused_peers;
+                d.paused_peer_revs = paused_revs;
             });
         }
     }
@@ -1866,7 +1989,7 @@ impl Net {
             disc.retain(|_, d| now.saturating_duration_since(d.last_seen) < GOSSIP_TTL);
             for p in peers.into_iter().take(MAX_DISCOVERED) {
                 let nid = proto::sanitize_node_id(&p.node_id);
-                if nid.is_empty() || nid == my_id {
+                if nid.is_empty() || nid == my_id || cfg.is_peer_blocked(&nid, None, my_port) {
                     continue;
                 }
                 let mut addrs: Vec<String> = Vec::new();
@@ -2309,16 +2432,21 @@ impl Net {
             }
             let sessions = self.all_sessions();
             let has_cable = sessions.iter().any(|s| s.cable);
-            // 1) USB 线缆（优先连接或平滑升级）
+            let now = Instant::now();
+            // 1) USB 线缆（优先连接或平滑升级；若对端在静音名单中则退避不循环重拨）
             if let Some(a) = self.opts.cable.as_ref().and_then(|c| c.dial_addr()) {
-                if !has_cable {
+                if !has_cable && !self.in_backoff(CABLE_ADDR, now) {
                     if sessions.is_empty() {
-                        if self.dial_one(a, CABLE_ADDR, "configured") {
+                        if self.dial_one(a, CABLE_ADDR, "cable") {
                             continue;
+                        } else {
+                            self.record_backoff(CABLE_ADDR);
                         }
                     } else if sessions.len() == 1 && self.want_upgrade(&sessions[0]) {
                         crate::log!("USB 线通了，改走线");
-                        self.dial_one(a, CABLE_ADDR, "configured");
+                        if !self.dial_one(a, CABLE_ADDR, "cable") {
+                            self.record_backoff(CABLE_ADDR);
+                        }
                         continue;
                     }
                 }
@@ -2326,7 +2454,6 @@ impl Net {
             if sessions.len() >= MAX_PEERS {
                 continue;
             }
-            let now = Instant::now();
             // 2) 配置的对端（cfg.peers + 兼容 cfg.peer）
             let mut cfg_targets: Vec<(String, String)> = Vec::new(); // (key, addr)
             for p in &cfg.peers {
@@ -2371,7 +2498,10 @@ impl Net {
                 disc.retain(|_, d| now.saturating_duration_since(d.last_seen) < GOSSIP_TTL);
                 let mut out = Vec::new();
                 for (nid, d) in disc.iter() {
-                    if nid == &cfg.node_id || sessions.iter().any(|s| &s.node_id == nid) {
+                    if nid == &cfg.node_id
+                        || sessions.iter().any(|s| &s.node_id == nid)
+                        || cfg.is_peer_blocked(nid, None, cfg.port)
+                    {
                         continue;
                     }
                     // ID 较小的一方立刻拨；较大的一方等 GOSSIP_GRACE 后再补拨（兼容单向防火墙）
@@ -2666,6 +2796,11 @@ impl Net {
                     sess.enqueue_msg(m.clone());
                 }
             }
+            Msg::PeerPause { .. } => {
+                if caps & CAP_PEER_PAUSE != 0 {
+                    sess.enqueue_msg(m.clone());
+                }
+            }
             _ => sess.enqueue_msg(m.clone()),
         }
     }
@@ -2690,12 +2825,29 @@ impl Net {
                     INPUT_AT.store(mono_ms(), Ordering::Relaxed);
                 }
                 let cfg = self.hub.cfg();
+                let skip_paused = matches!(
+                    msg,
+                    Msg::ClipText { .. }
+                        | Msg::ClipFiles { .. }
+                        | Msg::ClipNote { .. }
+                        | Msg::ClipForget
+                        | Msg::Active { .. }
+                        | Msg::KbdTip
+                );
                 for sess in self.all_sessions() {
+                    if skip_paused && cfg.is_peer_paused(&sess.node_id, &sess.dialed_addr) {
+                        continue;
+                    }
                     self.send_filtered(&sess, &msg, &cfg);
                 }
             }
             Out::ClipStream { format, raw_len, data } => {
-                let sessions = self.all_sessions();
+                let cfg = self.hub.cfg();
+                let sessions: Vec<SessionHandle> = self
+                    .all_sessions()
+                    .into_iter()
+                    .filter(|s| !cfg.is_peer_paused(&s.node_id, &s.dialed_addr))
+                    .collect();
                 if sessions.is_empty() {
                     drop(data);
                     return;
@@ -2721,8 +2873,67 @@ impl Net {
                 if let Some(sess) = self.session_by_id(&node_id) {
                     self.end_session(&sess, "用户移除了该设备");
                 }
+                if let Some(a) = &self.opts.audio {
+                    a.notify_pause_changed();
+                }
             }
-            Out::WakeDialer => self.wake_dialer(),
+            Out::ReconnectPeer { node_id, addrs } => {
+                {
+                    let mut b = lock(&self.dial_backoff);
+                    b.remove(&node_id);
+                    b.remove(CABLE_ADDR);
+                    for a in &addrs {
+                        b.remove(a);
+                    }
+                }
+                if !node_id.is_empty() && !addrs.is_empty() {
+                    let port = self.hub.cfg().port;
+                    let mut dial_addrs = Vec::new();
+                    for raw in &addrs {
+                        if raw == CABLE_ADDR {
+                            continue;
+                        }
+                        if let Ok(list) = resolve_peer(raw, port) {
+                            for sa in list {
+                                if sa.is_ipv4() {
+                                    let s = sa.to_string();
+                                    if !dial_addrs.contains(&s) {
+                                        dial_addrs.push(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !dial_addrs.is_empty() {
+                        let now = Instant::now();
+                        let immediate_seen = now
+                            .checked_sub(self.opts.gossip_grace + Duration::from_secs(1))
+                            .unwrap_or(now);
+                        lock(&self.discovered).insert(
+                            node_id,
+                            DiscoveredPeer {
+                                name: String::new(),
+                                addrs: dial_addrs,
+                                first_seen: immediate_seen,
+                                last_seen: now,
+                            },
+                        );
+                    }
+                }
+                self.wake_dialer();
+            }
+            Out::NotifyPauseChanged { evicted_node } => {
+                if let Some(nid) = evicted_node {
+                    self.injector.evict_peer(&nid);
+                }
+                if let Some(a) = &self.opts.audio {
+                    a.notify_pause_changed();
+                }
+            }
+            Out::WakeDialer => {
+                lock(&self.dial_backoff).remove(CABLE_ADDR);
+                self.wake_dialer();
+            }
         }
     }
 
@@ -4319,5 +4530,120 @@ mod tests {
                 && ca.nodes.get(&id_c) == Some(&pos_c)
                 && ca.nodes.contains_key(&id_a)
         });
+    }
+
+    #[test]
+    fn blocked_peer_never_auto_reconnects_via_inbound_or_gossip_until_reconnected() {
+        // 回归测试：3 机网格 A + B + C 下，A 手动点 `×` 断开 C 后：
+        // 1) C 主动回拨（inbound）被拒绝；
+        // 2) B 向 A 广播 Peers gossip 也被过滤；
+        // 3) A ↔ B 正常保持在线，A 不会在 1~2 秒后重新自动连上 C；
+        // 4) 用户在连接页点「重连」后，A 解除拦截并立即重连 C。
+        let key = config::new_key_hex();
+        let (pa, pb, pc) = (free_port(), free_port(), free_port());
+        let a = node_with_id("A", "node-0001".into(), pa, String::new(), &key, Layout::default(), 0, 6001);
+        let b = node_with_id("B", "node-0002".into(), pb, format!("127.0.0.1:{pa}"), &key, Layout::default(), 0, 6002);
+        let c = node_with_id("C", "node-0003".into(), pc, format!("127.0.0.1:{pa}"), &key, Layout::default(), 0, 6003);
+
+        wait("3 机初始成网", 15, || {
+            a.hub.status().connected_count() == 2
+                && b.hub.status().connected_count() == 2
+                && c.hub.status().connected_count() == 2
+        });
+
+        // A 手动断开 C 并写入 blocked_peers
+        {
+            let mut cfg = a.hub.cfg.write().unwrap();
+            cfg.blocked_peers.push(config::BlockedPeer {
+                node_id: "node-0003".into(),
+                name: "C".into(),
+                config_addr: String::new(),
+                addr: format!("127.0.0.1:{pc}"),
+                source: "inbound".into(),
+                hidden: false,
+            });
+        }
+        a.hub.to_net(Out::DisconnectPeer { node_id: "node-0003".into() });
+        wait("A 已断开 C", 5, || !a.hub.status().peers.contains_key("node-0003"));
+
+        // 显式触发 B 向 A 重发 gossip，并等待 2.8 秒（足以覆盖 C 的 2 秒自动重拨周期）
+        b.hub.send_to(
+            "node-0001",
+            Msg::Peers {
+                peers: vec![PeerGossip {
+                    node_id: "node-0003".into(),
+                    name: "C".into(),
+                    addrs: vec![format!("127.0.0.1:{pc}")],
+                }],
+            },
+        );
+        std::thread::sleep(Duration::from_millis(2800));
+        assert_eq!(a.hub.status().connected_count(), 1, "A 应仅保持与 B 连接，绝不自动重连 C");
+        assert!(a.hub.status().peers.contains_key("node-0002"));
+        assert!(!a.hub.status().peers.contains_key("node-0003"));
+
+        // 用户在连接页点「重连」：解封并发 Out::ReconnectPeer
+        {
+            let mut cfg = a.hub.cfg.write().unwrap();
+            cfg.unblock_peer("node-0003", "", pa);
+        }
+        a.hub.to_net(Out::ReconnectPeer {
+            node_id: "node-0003".into(),
+            addrs: vec![format!("127.0.0.1:{pc}")],
+        });
+        wait("点重连后 A 与 C 立即恢复连接", 10, || {
+            a.hub.status().connected_count() == 2 && a.hub.status().peers.contains_key("node-0003")
+        });
+    }
+
+    #[test]
+    fn peer_pause_syncs_bidirectionally_and_isolates_clipboard_to_unpaused_peers() {
+        let key = config::new_key_hex();
+        let (pa, pb, pc) = (free_port(), free_port(), free_port());
+        let a = node_with_id("A", "node-0001".into(), pa, String::new(), &key, Layout::default(), 0, 7001);
+        let b = node_with_id("B", "node-0002".into(), pb, format!("127.0.0.1:{pa}"), &key, Layout::default(), 0, 7002);
+        let c = node_with_id("C", "node-0003".into(), pc, format!("127.0.0.1:{pa}"), &key, Layout::default(), 0, 7003);
+
+        wait("3 机成网", 15, || {
+            a.hub.status().connected_count() == 2
+                && b.hub.status().connected_count() == 2
+                && c.hub.status().connected_count() == 2
+        });
+
+        // A 单独暂停与 C 的共享，发送 Msg::PeerPause 给 C
+        let rev = config::now_ms().max(100);
+        {
+            let mut cfg = a.hub.cfg.write().unwrap();
+            cfg.set_peer_paused("node-0003", "", true, rev);
+        }
+        a.hub.send_to("node-0003", Msg::PeerPause { paused: true, rev });
+
+        wait("C 自动同步与 A 的单机暂停状态", 5, || {
+            c.hub.cfg().is_peer_paused("node-0001", "") && !b.hub.cfg().is_peer_paused("node-0001", "")
+        });
+
+        // 清空可能积压的 Status 事件后测试剪贴板广播隔离：A 复制文字，B 收到，已暂停的 C 不收到
+        while a.desktop.recv_timeout(Duration::from_millis(20)).is_ok() {}
+        while b.desktop.recv_timeout(Duration::from_millis(20)).is_ok() {}
+        while c.desktop.recv_timeout(Duration::from_millis(20)).is_ok() {}
+
+        a.hub.broadcast(Msg::ClipText { text: "仅发未暂停节点".into() });
+        let mut b_got_clip = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !b_got_clip {
+            if let Ok(ToDesktop::ClipText { from_id, text, .. }) = b.desktop.recv_timeout(Duration::from_millis(200)) {
+                assert_eq!(from_id, "node-0001");
+                assert_eq!(text, "仅发未暂停节点");
+                b_got_clip = true;
+            }
+        }
+        assert!(b_got_clip, "未暂停节点 B 应收到剪贴板同步");
+
+        let end_c = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < end_c {
+            if let Ok(ToDesktop::ClipText { text, .. }) = c.desktop.recv_timeout(Duration::from_millis(50)) {
+                panic!("已暂停节点 C 不应收到剪贴板文字：{text}");
+            }
+        }
     }
 }

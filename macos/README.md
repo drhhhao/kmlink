@@ -1,6 +1,6 @@
 # kmlink macOS 客户端使用教程
 
-原生 Swift 编写的 macOS 客户端（原生 Swift + 共享 React WKWebView 界面，零第三方 Swift 依赖），完整兼容 Windows 端 `kmlink`（v0.2.0 多机网格，并向后兼容 v0.1.5 双机）的 `KML2` 加密通信协议，支持与 Windows 及其他 Mac 双向互通。
+原生 Swift 编写的 macOS 客户端（原生 Swift + 共享 React WKWebView 界面，零第三方 Swift 依赖），完整兼容 Windows 端 `kmlink`（v0.2.x 多机网格与单设备暂停，并向后兼容 v0.1.5 双机）的 `KML2` 加密通信协议，支持与 Windows 及其他 Mac 双向互通。
 
 ---
 
@@ -19,7 +19,7 @@
 
 ### 运行环境
 - **macOS**：macOS 13.0 及以上（支持 Apple Silicon M 系列与 Intel）。
-- **Windows**：运行 `kmlink` v0.2.0（向后兼容 v0.1.5，协议版本 `KML2`）。
+- **Windows**：运行 `kmlink` v0.2.1（向后兼容 v0.1.5，协议版本 `KML2`）。
 - **网络**：两台电脑处于同一局域网（有线或 Wi-Fi 均可，需互通 TCP/UDP `47900` 端口）。
 
 ### 已支持功能
@@ -40,7 +40,7 @@
 ## 2. 安装或从源码打包
 
 ### 方式一：直接下载预构建版本（Apple Silicon）
-从 GitHub Releases 下载 `kmlink-v0.2.0-macos-arm64.zip`，解压后将 `KMLink.app` 拖入 `/Applications` 并打开即可（若首次启动提示未签名开发者，请在「系统设置 → 隐私与安全性」点「仍要打开」，或右键应用选择「打开」）。
+从 GitHub Releases 下载 `kmlink-v0.2.1-macos-arm64.zip`，解压后将 `KMLink.app` 拖入 `/Applications` 并打开即可（若首次启动提示未签名开发者，请在「系统设置 → 隐私与安全性」点「仍要打开」，或右键应用选择「打开」）。
 
 ### 方式二：在 macOS 上自行编译与打包
 需要系统已安装 Xcode Command Line Tools（Swift 6+，无需完整 Xcode.app）和 Node.js（用于构建与 Windows 共用的 `ui/` React 前端；若已有预构建的 `ui/dist`，可给 `bundle.sh` 传入 `--skip-ui-build`）：

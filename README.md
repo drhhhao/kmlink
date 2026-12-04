@@ -26,7 +26,7 @@
 
 - Windows 10 / 11（声音互通需要 Build 20348 以上）
 - macOS 13+（原生 Swift 客户端，支持与 Windows 及其他 Mac 双向键鼠跨屏、多机网格、键盘跟随、声音互通、剪贴板与文件互传，详见 [macOS 客户端使用教程](macos/README.md)）
-- 同一局域网，运行协议版本 `KML2`（`v0.2.0` 支持多机网格，向后兼容 `v0.1.5` 双机互通）
+- 同一局域网，运行协议版本 `KML2`（`v0.2.x` 支持多机网格与单设备暂停，向后兼容 `v0.1.5` 双机互通）
 
 ## 编译
 
@@ -55,7 +55,7 @@ cargo build --release --locked
 
 ## 与 macOS 互通
 
-可直接从 GitHub Releases 下载预构建的 `kmlink-v0.2.0-macos-arm64.zip` 解压拖入 `/Applications`，或在 Mac 上从源码编译打包：
+可直接从 GitHub Releases 下载预构建的 `kmlink-v0.2.1-macos-arm64.zip` 解压拖入 `/Applications`，或在 Mac 上从源码编译打包：
 
 1. 从源码编译打包并安装：
    ```bash

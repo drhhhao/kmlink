@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { AppSnapshot, PageId, PlatformKind } from "../types/kmlink";
 import { PauseIcon, PlayIcon, UsbIcon, WinCloseIcon, WinMinIcon } from "../lib/icons";
+import { getPauseSummary } from "../lib/geom";
 import { isTauriEnv, startWindowDrag, winClose, winMinimize } from "../lib/api";
 
 const WinMaxIcon: React.FC = () => (
@@ -65,11 +66,18 @@ export const Topbar: React.FC<TopbarProps> = ({
 }) => {
   const [maximized, setMaximized] = useState(false);
   const needsPerm = snap.accessibility_granted === false;
-  const connCount = snap.connected_count ?? (snap.connected ? 1 : 0);
-  const anyConnected = connCount > 0 || snap.connected;
-  const peerLabel = connCount >= 2 ? `共 ${connCount} 台` : snap.peer_name;
-  const pillCls = needsPerm ? "warn" : !anyConnected ? "off" : snap.paused ? "pause" : snap.via_usb ? "usb" : "";
-  const canPause = snap.daemon_running && (anyConnected || snap.paused);
+  const summary = getPauseSummary(snap);
+  const { connPeers, connCount, anyConnected, isMulti, pausedConnCount, allConnPeersPaused, effectivePaused, partialPaused } =
+    summary;
+  const anyUsb = connPeers.length > 0 ? connPeers.some((p) => p.via_usb) : snap.via_usb;
+  const showAmberCount = partialPaused || (!snap.paused && allConnPeersPaused && isMulti);
+  const peerLabel = showAmberCount
+    ? `${pausedConnCount} 台暂停`
+    : connCount >= 2
+      ? `共 ${connCount} 台`
+      : connPeers[0]?.name || snap.peer_name;
+  const pillCls = needsPerm ? "warn" : !anyConnected ? "off" : effectivePaused ? "pause" : anyUsb ? "usb" : "";
+  const canPause = snap.daemon_running && (anyConnected || effectivePaused);
 
   useEffect(() => {
     if (platform === "macos" || !isTauriEnv()) {
@@ -141,12 +149,12 @@ export const Topbar: React.FC<TopbarProps> = ({
                 <span className="dot off" />
                 <span>{snap.daemon_running ? "未连接" : "未启动"}</span>
               </>
-            ) : snap.paused ? (
+            ) : effectivePaused ? (
               <>
                 <span className="dot pause" />
                 <span>已暂停</span>
               </>
-            ) : snap.via_usb ? (
+            ) : anyUsb ? (
               <>
                 <UsbIcon size={11} />
                 <span>USB 直连</span>
@@ -158,7 +166,9 @@ export const Topbar: React.FC<TopbarProps> = ({
               </>
             )}
           </span>
-          {!needsPerm && anyConnected && <span className="peer-lbl">{peerLabel}</span>}
+          {!needsPerm && anyConnected && (
+            <span className={`peer-lbl ${showAmberCount ? "amber-txt" : ""}`}>{peerLabel}</span>
+          )}
         </div>
 
         {needsPerm ? (
@@ -173,22 +183,30 @@ export const Topbar: React.FC<TopbarProps> = ({
         ) : (
           <button
             type="button"
-            className={`ed-btn sm ${snap.paused ? "pause-active" : ""}`}
+            className={`ed-btn sm ${effectivePaused ? "pause-active" : ""}`}
             disabled={!canPause}
             onClick={onTogglePause}
-            title={snap.paused ? "恢复共享" : "暂停共享"}
+            title={
+              effectivePaused
+                ? isMulti
+                  ? "恢复全部电脑共享"
+                  : "恢复共享"
+                : isMulti
+                  ? "暂停全部电脑共享"
+                  : "暂停共享"
+            }
           >
             {!canPause ? (
               <span>待命</span>
-            ) : snap.paused ? (
+            ) : effectivePaused ? (
               <>
                 <PlayIcon size={11} />
-                <span>继续</span>
+                <span>{isMulti ? "全部继续" : "继续"}</span>
               </>
             ) : (
               <>
                 <PauseIcon size={11} />
-                <span>暂停</span>
+                <span>{isMulti ? "全部暂停" : "暂停"}</span>
               </>
             )}
           </button>

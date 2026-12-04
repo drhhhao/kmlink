@@ -304,6 +304,11 @@ impl Port {
         ok
     }
 
+    /// 暂停状态变化时立刻唤醒声音控制线程重新计算采集/播放目标。
+    pub fn notify_pause_changed(&self) {
+        self.cv.notify_one();
+    }
+
     /// 退出前：停线程、恢复本机静音（最多等 1 秒）。
     pub fn shutdown(&self) {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -431,7 +436,7 @@ impl Ctl {
                         self.mute.unmute();
                         let _ = done.send(());
                         self.peers.clear();
-                        self.apply("off", "");
+                        self.apply("off", "", &std::collections::BTreeSet::new());
                         return;
                     }
                 }
@@ -445,7 +450,7 @@ impl Ctl {
                 cfg.audio.effective_target(&my_node_id, primary.as_deref())
             };
             self.sync_mode(&cfg.node_id, primary.as_deref());
-            self.apply(&active_target, &my_node_id);
+            self.apply(&active_target, &my_node_id, &cfg.paused_peers);
         }
     }
 
@@ -554,17 +559,35 @@ impl Ctl {
         }
     }
 
-    /// 按当前目标路由和连接状态开关采集/播放线程、回 Ack、静音。
-    fn apply(&mut self, target: &str, my_node_id: &str) {
-        let (send_sids, want_play, mute_target_sid): (Vec<u64>, bool, Option<u64>) = if target == "off" || self.peers.is_empty() {
+    /// 按当前目标路由、单机暂停集合和连接状态开关采集/播放线程、回 Ack、静音。
+    fn apply(&mut self, target: &str, my_node_id: &str, paused_peers: &std::collections::BTreeSet<String>) {
+        // 同步刷新无锁 active_sids：被单机暂停的对端立刻从接收白名单摘除，恢复后重新放回
+        for p in self.peers.values() {
+            if paused_peers.contains(&p.node_id) {
+                self.port.remove_active_sid(p.sid);
+            } else {
+                self.port.add_active_sid(p.sid);
+            }
+        }
+        let unpaused_count = self.peers.values().filter(|p| !paused_peers.contains(&p.node_id)).count();
+        let (send_sids, want_play, mute_target_sid): (Vec<u64>, bool, Option<u64>) = if target == "off" || unpaused_count == 0 {
             (Vec::new(), false, None)
         } else if target == "all" {
-            let mut sids: Vec<u64> = self.peers.keys().copied().collect();
+            let mut sids: Vec<u64> = self
+                .peers
+                .values()
+                .filter(|p| !paused_peers.contains(&p.node_id))
+                .map(|p| p.sid)
+                .collect();
             sids.sort_unstable();
             (sids, true, None)
         } else if target == my_node_id {
             (Vec::new(), true, None)
-        } else if let Some(p) = self.peers.values().find(|p| p.node_id == target) {
+        } else if let Some(p) = self
+            .peers
+            .values()
+            .find(|p| p.node_id == target && !paused_peers.contains(&p.node_id))
+        {
             (vec![p.sid], false, Some(p.sid))
         } else {
             (Vec::new(), false, None)
@@ -612,12 +635,14 @@ impl Ctl {
             }
         }
 
-        // Ack：本机作为播放端时，每秒向所有对端回报 playing 状态
+        // Ack：本机作为播放端时，每秒向所有未单机暂停的对端回报 playing 状态
         if want_play && self.ack_at.is_none_or(|t| t.elapsed() >= ACK_EVERY) {
             self.ack_at = Some(Instant::now());
             let playing = self.port.playing.load(Ordering::Acquire);
             for p in self.peers.values() {
-                self.port.hub.send_to(&p.node_id, Msg::AudioAck { playing });
+                if !paused_peers.contains(&p.node_id) {
+                    self.port.hub.send_to(&p.node_id, Msg::AudioAck { playing });
+                }
             }
         }
 

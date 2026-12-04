@@ -26,6 +26,22 @@
   box-shadow: 0 10px 24px -6px rgba(155, 232, 30, 0.25), 0 0 0 1.5px var(--lime-seam);
 }
 
+.mon.peer.paused {
+  background: var(--amber-card-bg);
+  box-shadow: 0 8px 22px -6px rgba(176, 119, 16, 0.14), 0 0 0 1.5px var(--amber-line);
+}
+
+.mon.peer.paused:hover {
+  background: var(--amber-card-bg);
+  box-shadow: 0 10px 26px -6px rgba(176, 119, 16, 0.20), 0 0 0 1.5px var(--dot-pause);
+}
+
+.mon.peer.paused.selected,
+.mon.peer.paused.selected:hover {
+  box-shadow: 0 10px 26px -6px rgba(176, 119, 16, 0.22), 0 0 0 2px var(--dot-pause);
+  z-index: 5;
+}
+
 .mon.compact {
   padding: 7px 9px;
   border-radius: 11px;
@@ -67,6 +83,44 @@
 
 .seam-line.glow {
   box-shadow: 0 0 8px 1px rgba(192, 255, 80, 0.72);
+}
+
+.seam-line.paused,
+.dark .seam-line.paused {
+  box-shadow: none;
+}
+
+.seam-line.vert.paused,
+.dark .seam-line.vert.paused {
+  width: 2px;
+  background: repeating-linear-gradient(to bottom, var(--dot-pause) 0 5px, transparent 5px 9px);
+}
+
+.seam-line.horiz.paused,
+.dark .seam-line.horiz.paused {
+  height: 2px;
+  background: repeating-linear-gradient(to right, var(--dot-pause) 0 5px, transparent 5px 9px);
+}
+
+.seam-pip.pause-pip {
+  background: var(--amber-soft);
+  border-color: var(--dot-pause);
+  color: var(--amber);
+}
+
+.dark .seam-pip.pause-pip {
+  background: #2C2414;
+  border-color: var(--dot-pause);
+  color: var(--amber);
+}
+
+.seam-line.horiz .seam-pip.pause-pip svg {
+  transform: none;
+}
+
+.stage-pos-amber {
+  color: var(--amber);
+  font-weight: 600;
 }
 
 .stage-pos {
@@ -139,6 +193,10 @@
   color: var(--fg);
 }
 
+.topo-multi-st .st-amber {
+  color: var(--amber);
+}
+
 .topo-strip {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
@@ -163,6 +221,11 @@
 
 .topo-chip.usb {
   box-shadow: 0 8px 20px -6px rgba(253, 138, 95, 0.22), 0 0 0 1.25px var(--p-coral);
+}
+
+.topo-chip.paused {
+  background: var(--amber-card-bg);
+  box-shadow: 0 6px 18px -6px rgba(176, 119, 16, 0.12), 0 0 0 1.25px var(--amber-line);
 }
 
 .topo-chip.off {
@@ -220,6 +283,10 @@
 .peer-list {
   border-bottom: 1px solid var(--line);
   background: transparent;
+}
+
+.peer-list.has-blocked {
+  border-bottom: none;
 }
 
 .peer-row {
@@ -288,6 +355,11 @@
   color: var(--ink);
 }
 
+.peer-tag.muted {
+  background: var(--soft-deep);
+  color: var(--fg2);
+}
+
 .peer-row-addr {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -332,6 +404,115 @@
 }
 
 .ed-btn.icon-only.peer-rm-btn:not(:disabled):hover .ico {
+  color: var(--red);
+}
+
+/* ── Option A: Disconnected / Muted Peer Recovery Strip ── */
+.blocked-wrap {
+  padding: 3px 0 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.blocked-box {
+  border-radius: 12px;
+  background: var(--soft-bg);
+  border: 1px dashed var(--ctrl-border);
+  padding: 5px 8px 5px 11px;
+  display: flex;
+  flex-direction: column;
+}
+
+.dark .blocked-box {
+  background: rgba(47, 48, 42, 0.65);
+  border-color: rgba(246, 243, 234, 0.16);
+}
+
+.blocked-row {
+  min-height: 30px;
+  padding: 2px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-bottom: 1px dashed var(--line-sub);
+}
+
+.blocked-row:last-child {
+  border-bottom: none;
+}
+
+.blocked-l {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.blocked-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.blocked-note {
+  font-size: 11px;
+  color: var(--fg3);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.blocked-r {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ed-btn.reconn-btn {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11px;
+  font-weight: 600;
+  gap: 4px;
+  background: var(--card-bg);
+  border: 1px solid var(--ctrl-border-strong);
+  color: var(--fg);
+}
+
+.ed-btn.reconn-btn .ico {
+  width: 11px;
+  height: 11px;
+}
+
+.ed-btn.reconn-btn:not(:disabled):hover {
+  background: var(--lime-soft);
+  border-color: var(--pill-border);
+}
+
+.ed-btn.icon-only.blocked-clear-btn {
+  width: 24px;
+  height: 24px;
+  border-color: transparent;
+  color: var(--fg3);
+}
+
+.ed-btn.icon-only.blocked-clear-btn .ico {
+  width: 11px;
+  height: 11px;
+  color: var(--fg3);
+}
+
+.ed-btn.icon-only.blocked-clear-btn:not(:disabled):hover {
+  background: var(--red-soft);
+  border-color: var(--red);
+  color: var(--red);
+}
+
+.ed-btn.icon-only.blocked-clear-btn:not(:disabled):hover .ico {
   color: var(--red);
 }
 

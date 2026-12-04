@@ -9,7 +9,8 @@
 
 use crate::geom::{Desk, Layout, NodePos, Rect, Side};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 pub const DEFAULT_PORT: u16 = 47900;
@@ -32,6 +33,43 @@ pub struct CanvasCfg {
     pub rev: u64,
     #[serde(default)]
     pub nodes: BTreeMap<String, NodePos>,
+}
+
+/// 手动取消连接（点 `×`）后加入本地静音名单的对端记录：
+/// 阻止被动连入、Gossip 自动发现与 USB 线自动重连；在连接页底部虚线收纳条支持一键重连或隐藏记录。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlockedPeer {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_addr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub addr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+}
+
+impl BlockedPeer {
+    pub fn effective_id(&self) -> String {
+        let nid = self.node_id.trim();
+        if !nid.is_empty() {
+            return nid.to_string();
+        }
+        let ca = self.config_addr.trim();
+        if !ca.is_empty() {
+            return format!("addr:{ca}");
+        }
+        let a = self.addr.trim();
+        if !a.is_empty() {
+            return format!("addr:{a}");
+        }
+        String::new()
+    }
 }
 
 /// `peers.json` 缓存中的单台对端显示器与地址信息。
@@ -74,6 +112,15 @@ pub struct Config {
     pub autostart: bool,
     /// 本机编号（2-PC 兼容编号：1 或 2，0 = 还没定）。
     pub num: u8,
+    /// 单台对端指定暂停集合（存持久化 `node_id` 或尚未握手的 `addr:<ip>`）。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub paused_peers: BTreeSet<String>,
+    /// 单台对端指定暂停的 Lamport 版本号（`node_id -> rev`，供重连时双端 LWW 对齐）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paused_peer_revs: BTreeMap<String, u64>,
+    /// 手动断开的对端静音名单（阻止自动拨号、入站握手与 Gossip 自动重连）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_peers: Vec<BlockedPeer>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -398,6 +445,9 @@ impl Default for Config {
             share: ShareCfg::default(),
             autostart: false,
             num: 0,
+            paused_peers: BTreeSet::new(),
+            paused_peer_revs: BTreeMap::new(),
+            blocked_peers: Vec::new(),
         }
     }
 }
@@ -518,6 +568,119 @@ impl Config {
             _ => matches!(self.layout.layout.side, Side::Right | Side::Bottom),
         }
     }
+
+    /// 指定对端是否处于「单机暂停」状态（同时兼容 `node_id` 与未握手前的 `addr:<addr>`）。
+    pub fn is_peer_paused(&self, node_id: &str, config_addr: &str) -> bool {
+        let nid = node_id.trim();
+        if !nid.is_empty() && self.paused_peers.contains(nid) {
+            return true;
+        }
+        let ca = config_addr.trim();
+        !ca.is_empty() && self.paused_peers.contains(&format!("addr:{ca}"))
+    }
+
+    /// 获取与指定 `node_id` 的单机暂停版本号（缺省为 0）。
+    pub fn peer_pause_rev(&self, node_id: &str) -> u64 {
+        self.paused_peer_revs.get(node_id.trim()).copied().unwrap_or(0)
+    }
+
+    /// 设置指定对端的单机暂停状态与版本号。
+    pub fn set_peer_paused(&mut self, node_id: &str, config_addr: &str, paused: bool, rev: u64) {
+        let nid = node_id.trim();
+        let ca = config_addr.trim();
+        let addr_key = if ca.is_empty() { String::new() } else { format!("addr:{ca}") };
+        if paused {
+            if !nid.is_empty() {
+                if !addr_key.is_empty() && nid != addr_key {
+                    self.paused_peers.remove(&addr_key);
+                }
+                self.paused_peers.insert(nid.to_string());
+                self.paused_peer_revs.insert(nid.to_string(), rev);
+            } else if !addr_key.is_empty() {
+                self.paused_peers.insert(addr_key.clone());
+                self.paused_peer_revs.insert(addr_key, rev);
+            }
+        } else {
+            if !nid.is_empty() {
+                self.paused_peers.remove(nid);
+                self.paused_peer_revs.insert(nid.to_string(), rev);
+            }
+            if !addr_key.is_empty() {
+                self.paused_peers.remove(&addr_key);
+            }
+        }
+    }
+
+    /// 判断某对端是否因用户手动取消连接（点 `×`）而处于静音拦截名单中。
+    /// 若该对端当前已显式存在于 `self.peers`（或 `self.peer`），视为用户已主动配置，不拦截。
+    pub fn is_peer_blocked(&self, node_id: &str, peer_ip: Option<IpAddr>, default_port: u16) -> bool {
+        let nid = crate::proto::sanitize_node_id(node_id);
+        let explicitly_configured = self.peers.iter().any(|p| {
+            (!nid.is_empty() && p.node_id == nid)
+                || peer_ip.is_some_and(|ip| literal_addr_ip(&p.addr, default_port) == Some(ip))
+        }) || peer_ip.is_some_and(|ip| literal_addr_ip(&self.peer, default_port) == Some(ip));
+        if explicitly_configured {
+            return false;
+        }
+        self.blocked_peers.iter().any(|bp| {
+            if !nid.is_empty() && !bp.node_id.is_empty() {
+                return bp.node_id == nid;
+            }
+            if bp.node_id.is_empty()
+                && let Some(ip) = peer_ip
+            {
+                return literal_addr_ip(&bp.config_addr, default_port) == Some(ip)
+                    || literal_addr_ip(&bp.addr, default_port) == Some(ip);
+            }
+            false
+        })
+    }
+
+    /// 从静音名单中移除匹配的对端（用于「重连」或「手动添加 IP」时自动解封），返回第一条被移除的记录。
+    pub fn unblock_peer(&mut self, id_or_node: &str, addr: &str, default_port: u16) -> Option<BlockedPeer> {
+        let id_trim = id_or_node.trim();
+        let clean_nid = crate::proto::sanitize_node_id(id_trim);
+        let addr_trim = addr.trim();
+        let target_ip = literal_addr_ip(addr_trim, default_port).or_else(|| {
+            id_trim.strip_prefix("addr:").and_then(|s| literal_addr_ip(s, default_port))
+        });
+        let mut removed: Option<BlockedPeer> = None;
+        self.blocked_peers.retain(|bp| {
+            let match_id = !id_trim.is_empty()
+                && (bp.effective_id() == id_trim || (!clean_nid.is_empty() && bp.node_id == clean_nid));
+            let match_addr = !addr_trim.is_empty()
+                && (bp.config_addr.eq_ignore_ascii_case(addr_trim) || bp.addr.eq_ignore_ascii_case(addr_trim));
+            let match_ip = target_ip.is_some_and(|ip| {
+                literal_addr_ip(&bp.config_addr, default_port) == Some(ip)
+                    || literal_addr_ip(&bp.addr, default_port) == Some(ip)
+            });
+            if match_id || match_addr || match_ip {
+                if removed.is_none() {
+                    removed = Some(bp.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+}
+
+fn literal_addr_ip(raw: &str, default_port: u16) -> Option<IpAddr> {
+    let p = raw.trim();
+    if p.is_empty() {
+        return None;
+    }
+    if let Ok(sa) = p.parse::<SocketAddr>() {
+        return Some(sa.ip());
+    }
+    let bare = p.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(p);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let _ = default_port;
+    None
 }
 
 /// 两台的编号（Hello 里互报）：已定的不变；本机没定就取对方的另一个，都没定按排布（对方在右/下 = 本机 1）；
@@ -788,7 +951,54 @@ impl Config {
         }
         self.peers = dedup;
         self.peer = self.peers.first().map(|p| p.addr.clone()).unwrap_or_default();
-        self.peer != before_peer || self.peers != before_peers
+
+        let before_blocked = self.blocked_peers.clone();
+        let mut clean_blocked: Vec<BlockedPeer> = Vec::with_capacity(self.blocked_peers.len());
+        for mut bp in std::mem::take(&mut self.blocked_peers) {
+            bp.node_id = crate::proto::sanitize_node_id(&bp.node_id);
+            bp.name = bp.name.trim().to_string();
+            bp.config_addr = bp.config_addr.trim().to_string();
+            bp.addr = bp.addr.trim().to_string();
+            bp.source = bp.source.trim().to_string();
+            if bp.node_id.is_empty() && bp.config_addr.is_empty() && bp.addr.is_empty() {
+                continue;
+            }
+            let in_active_cfg = self.peers.iter().any(|p| {
+                (!bp.node_id.is_empty() && p.node_id == bp.node_id)
+                    || (!bp.config_addr.is_empty() && p.addr.eq_ignore_ascii_case(&bp.config_addr))
+            });
+            if in_active_cfg {
+                continue;
+            }
+            if let Some(ex) = clean_blocked.iter_mut().find(|e| {
+                (!bp.node_id.is_empty() && e.node_id == bp.node_id)
+                    || (bp.node_id.is_empty()
+                        && !bp.effective_id().is_empty()
+                        && e.effective_id() == bp.effective_id())
+            }) {
+                if !bp.name.is_empty() {
+                    ex.name = bp.name;
+                }
+                if !bp.config_addr.is_empty() {
+                    ex.config_addr = bp.config_addr;
+                }
+                if !bp.addr.is_empty() {
+                    ex.addr = bp.addr;
+                }
+                if !bp.source.is_empty() {
+                    ex.source = bp.source;
+                }
+                ex.hidden = bp.hidden;
+                continue;
+            }
+            clean_blocked.push(bp);
+            if clean_blocked.len() >= 32 {
+                break;
+            }
+        }
+        self.blocked_peers = clean_blocked;
+
+        self.peer != before_peer || self.peers != before_peers || self.blocked_peers != before_blocked
     }
 
     /// 只读不写；解析失败返回 None。
@@ -1195,5 +1405,55 @@ peer = \"10.0.0.1\"
         assert_eq!(parse_rename_peer(&rename_peer_json("  ", now), now), None);
         assert_eq!(parse_rename_peer(r#"{"name":"a"}"#, now), None);
         assert_eq!(parse_rename_peer("garbage", now), None);
+    }
+
+    #[test]
+    fn peer_pause_and_blocked_peers_roundtrip_and_unblock() {
+        let mut c = Config {
+            key: new_key_hex(),
+            node_id: "a53019fcbba47b47".into(),
+            ..Default::default()
+        };
+        c.set_peer_paused("11f2794bfa6d6b8b", "10.200.96.115", true, 12345);
+        assert!(c.is_peer_paused("11f2794bfa6d6b8b", ""));
+        assert_eq!(c.peer_pause_rev("11f2794bfa6d6b8b"), 12345);
+
+        c.blocked_peers.push(BlockedPeer {
+            node_id: "11f2794bfa6d6b8b".into(),
+            name: "书房主机".into(),
+            config_addr: String::new(),
+            addr: "10.200.96.115:47900".into(),
+            source: "inbound".into(),
+            hidden: false,
+        });
+        assert!(c.is_peer_blocked("11f2794bfa6d6b8b", Some("10.200.96.115".parse().unwrap()), DEFAULT_PORT));
+        assert!(!c.is_peer_blocked("53e8c9ddaed5a311", Some("10.4.103.65".parse().unwrap()), DEFAULT_PORT));
+
+        // TOML 往返保持单机暂停与静音拦截记录不丢失
+        let toml_str = toml::to_string_pretty(&c).unwrap();
+        let mut d: Config = toml::from_str(&toml_str).unwrap();
+        d.ensure_identity_and_migrate();
+        assert!(d.is_peer_paused("11f2794bfa6d6b8b", ""));
+        assert_eq!(d.peer_pause_rev("11f2794bfa6d6b8b"), 12345);
+        assert!(d.is_peer_blocked("11f2794bfa6d6b8b", None, DEFAULT_PORT));
+
+        // 若用户在 peers 显式添加了该设备，不拦截
+        let mut with_explicit = d.clone();
+        with_explicit.peers.push(PeerCfg {
+            addr: "10.200.96.115".into(),
+            node_id: "11f2794bfa6d6b8b".into(),
+            name: "书房主机".into(),
+        });
+        assert!(!with_explicit.is_peer_blocked("11f2794bfa6d6b8b", None, DEFAULT_PORT));
+
+        // 调用 unblock_peer 后解除拦截
+        let removed = d.unblock_peer("11f2794bfa6d6b8b", "", DEFAULT_PORT);
+        assert!(removed.is_some());
+        assert!(!d.is_peer_blocked("11f2794bfa6d6b8b", None, DEFAULT_PORT));
+
+        // 恢复共享时保留最新 rev 以支持 LWW
+        d.set_peer_paused("11f2794bfa6d6b8b", "", false, 12346);
+        assert!(!d.is_peer_paused("11f2794bfa6d6b8b", ""));
+        assert_eq!(d.peer_pause_rev("11f2794bfa6d6b8b"), 12346);
     }
 }

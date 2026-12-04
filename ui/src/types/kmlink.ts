@@ -49,7 +49,15 @@ export interface PeerSnapshot {
   driving: boolean;
   driven_by: boolean;
   kbd_out: boolean;
+  paused?: boolean;
   last_error: string;
+}
+
+export interface DisconnectedPeer {
+  id: string;
+  name: string;
+  addr: string;
+  source: PeerSource | string;
 }
 
 export interface UpdateInfo {
@@ -156,6 +164,7 @@ export interface AppSnapshot {
   supports_multi?: boolean;
   canvas?: CanvasSnapshot;
   peers?: PeerSnapshot[];
+  disconnected_peers?: DisconnectedPeer[];
   audio_target?: string;
   audio_last_target?: string;
 }
@@ -163,6 +172,7 @@ export interface AppSnapshot {
 export type UiCmd =
   | { cmd: "get_snapshot" }
   | { cmd: "set_pause"; paused: boolean }
+  | { cmd: "set_peer_pause"; id: string; paused: boolean }
   | { cmd: "set_share"; mouse?: boolean; keyboard?: boolean }
   | { cmd: "set_mouse_speed"; speed: number }
   | { cmd: "set_kbd_follow"; enabled: boolean }
@@ -182,6 +192,8 @@ export type UiCmd =
   | { cmd: "set_peer_addr"; peer: string }
   | { cmd: "add_peer"; addr: string }
   | { cmd: "remove_peer"; id: string; addr?: string }
+  | { cmd: "reconnect_peer"; id: string; addr?: string }
+  | { cmd: "forget_disconnected_peer"; id: string; addr?: string }
   | { cmd: "set_port"; port: number }
   | { cmd: "set_key"; key: string }
   | { cmd: "rotate_key" }

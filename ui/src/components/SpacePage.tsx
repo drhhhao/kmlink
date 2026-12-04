@@ -11,11 +11,10 @@ import {
   deskBounds,
   fitCanvasView,
   formatScale,
-  getConnectedCount,
   getLocalId,
   getLocalPos,
+  getPauseSummary,
   nodeBounds,
-  normalizePeers,
   padNodeNum,
   resText,
   rescaleCanvasNode,
@@ -33,6 +32,7 @@ import {
   KbdIcon,
   MinusIcon,
   MouseIcon,
+  PauseIcon,
   PencilIcon,
   PlusIcon,
   UsbIcon,
@@ -52,6 +52,7 @@ interface SpaceNode {
   monitors: MonitorInfo[];
   monitorsKnown: boolean;
   connected: boolean;
+  paused: boolean;
   viaUsb: boolean;
   driving: boolean;
   drivenBy: boolean;
@@ -96,10 +97,10 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
 
   const localId = getLocalId(snap);
   const rawLocalPos = getLocalPos(snap);
-  const rawPeers = normalizePeers(snap);
+  const pauseSummary = getPauseSummary(snap);
+  const rawPeers = pauseSummary.peers;
   const supportsMulti = Boolean(snap.supports_multi);
-  const connCount = getConnectedCount(snap);
-  const anyConnected = connCount > 0 || snap.connected;
+  const anyConnected = pauseSummary.anyConnected;
   const anyUsb = rawPeers.length > 0 ? rawPeers.some((p) => p.connected && p.via_usb) : snap.via_usb;
 
   useEffect(() => {
@@ -174,6 +175,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
       monitors: snap.local_monitors,
       monitorsKnown: true,
       connected: true,
+      paused: Boolean(snap.paused),
       viaUsb: false,
       driving: false,
       drivenBy: false,
@@ -187,6 +189,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
       monitors: p.monitors.length > 0 ? p.monitors : [{ l: 0, t: 0, r: 1920, b: 1080, dpi: null, primary: true }],
       monitorsKnown: p.monitors_known,
       connected: p.connected,
+      paused: p.connected && Boolean(snap.paused || p.paused),
       viaUsb: p.via_usb,
       driving: p.driving,
       drivenBy: p.driven_by,
@@ -206,6 +209,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
     scale: n.pos.scale,
     monitors: n.monitors,
     connected: n.connected,
+    paused: n.paused,
     num: n.num,
     name: n.name,
   }));
@@ -544,34 +548,37 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
             />
           )}
 
-          {/* 所有相邻屏幕对的青柠磁吸接缝与居中双向微标 */}
+          {/* 所有相邻屏幕对的青柠磁吸接缝 / 暂停虚线缝与居中微标 */}
           {seams.map((seam) =>
             seam.segments.map(([s0, s1], idx) => {
               const dragTouch = Boolean(drag?.active && (seam.aId === drag.nodeId || seam.bId === drag.nodeId));
               const isLive = seam.live || dragTouch;
-              const cls = `seam-line ${seam.vertical ? "vert" : "horiz"} ${isLive ? (dragTouch || isMultiCanvas ? "glow" : "") : "off"}`;
+              const isPausedSeam = isLive && !dragTouch && Boolean(seam.paused);
+              const cls = `seam-line ${seam.vertical ? "vert" : "horiz"} ${
+                isPausedSeam ? "paused" : isLive ? (dragTouch || isMultiCanvas ? "glow" : "") : "off"
+              }`;
               if (seam.vertical) {
-                const x = view.ox + seam.line * view.k - 1.75;
+                const x = view.ox + seam.line * view.k - (isPausedSeam ? 1 : 1.75);
                 const y = view.oy + s0 * view.k + 4;
                 const h = Math.max(14, (s1 - s0) * view.k - 8);
                 return (
                   <div key={`${seam.aId}-${seam.bId}-v-${idx}`} className={cls} style={{ left: x, top: y, height: h }}>
                     {isLive && h >= 34 && (
-                      <span className="seam-pip">
-                        <CrossArrowsIcon size={10} />
+                      <span className={`seam-pip ${isPausedSeam ? "pause-pip" : ""}`}>
+                        {isPausedSeam ? <PauseIcon size={10} /> : <CrossArrowsIcon size={10} />}
                       </span>
                     )}
                   </div>
                 );
               } else {
                 const x = view.ox + s0 * view.k + 4;
-                const y = view.oy + seam.line * view.k - 1.75;
+                const y = view.oy + seam.line * view.k - (isPausedSeam ? 1 : 1.75);
                 const w = Math.max(14, (s1 - s0) * view.k - 8);
                 return (
                   <div key={`${seam.aId}-${seam.bId}-h-${idx}`} className={cls} style={{ left: x, top: y, width: w }}>
                     {isLive && w >= 34 && (
-                      <span className="seam-pip">
-                        <CrossArrowsIcon size={10} />
+                      <span className={`seam-pip ${isPausedSeam ? "pause-pip" : ""}`}>
+                        {isPausedSeam ? <PauseIcon size={10} /> : <CrossArrowsIcon size={10} />}
                       </span>
                     )}
                   </div>
@@ -615,7 +622,11 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                 "mon",
                 node.isLocal ? "local" : "peer",
                 isSelected ? "selected" : "",
-                !node.isLocal && node.viaUsb ? "usb" : "",
+                !node.isLocal && node.paused && !isDraggingThis
+                  ? "paused"
+                  : !node.isLocal && node.viaUsb
+                    ? "usb"
+                    : "",
                 !node.isLocal && !node.connected ? "offline" : "",
                 isDraggingThis ? "dragging" : "",
                 node.driving ? "driving" : "",
@@ -644,8 +655,11 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                           <span className="mon-badge on">拖动中</span>
                         ) : !node.connected ? (
                           <span className="mon-badge off">离线</span>
-                        ) : snap.paused ? (
-                          <span className="mon-badge pause">{compact ? "暂停" : "已暂停"}</span>
+                        ) : node.paused ? (
+                          <span className="mon-badge pause">
+                            <span className="dot pause" />
+                            <span>{compact ? "暂停" : "已暂停"}</span>
+                          </span>
                         ) : node.driving ? (
                           <span className="mon-badge on">
                             <span className="dot ink-dot" />
@@ -739,7 +753,21 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
           <div className="stage-pos" title={`${selectedNode.name} ${footStatusText}`}>
             {isMultiCanvas && <span className="stage-pos-num">{padNodeNum(selectedNode.num)}</span>}
             <strong>{selectedNode.name}</strong>
-            <span className="stage-pos-text">{footStatusText}</span>
+            <span className="stage-pos-text">
+              {!selectedNode.isLocal && selectedNode.paused ? (
+                <>
+                  {`${footStatusText.split(" · ")[0] || "已连接"} · `}
+                  <span className="stage-pos-amber">已暂停共享</span>
+                </>
+              ) : selectedNode.isLocal && pauseSummary.effectivePaused && anyConnected ? (
+                <>
+                  {"本机 · "}
+                  <span className="stage-pos-amber">{pauseSummary.isMulti ? "全部已暂停" : "已暂停共享"}</span>
+                </>
+              ) : (
+                footStatusText
+              )}
+            </span>
           </div>
 
           <div className="stepper-wrap">
@@ -777,7 +805,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
 
       <section className="quick-bar">
         {quickCells.map((cell) => {
-          const dotCls = !cell.on ? "off" : snap.paused ? "pause" : anyUsb ? "usb" : "on";
+          const dotCls = !cell.on ? "off" : pauseSummary.effectivePaused ? "pause" : anyUsb ? "usb" : "on";
           return (
             <button
               key={cell.key}

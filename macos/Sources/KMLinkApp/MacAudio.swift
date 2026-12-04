@@ -232,6 +232,7 @@ final class MacAudioEngine: @unchecked Sendable {
     }
 
     func handleIncomingPacket(nodeId: String, sid: UInt64, plain: Data, arriveUs: UInt32) {
+        if let cfg = currentConfig?(), cfg.isPeerPaused(nodeId) { return }
         lock.lock()
         let match = peers[nodeId]?.sid == sid
         lock.unlock()
@@ -279,9 +280,18 @@ final class MacAudioEngine: @unchecked Sendable {
 
             let cfg = currentConfig?() ?? KMConfig()
             let paused = isPaused?() ?? false
+            let activePeers = peerSnapshot.filter { !cfg.isPeerPaused($0.nodeId) }
+            let pausedSids = Set(peerSnapshot.filter { cfg.isPeerPaused($0.nodeId) }.map(\.sid))
+            if !pausedSids.isEmpty {
+                playLock.lock()
+                for sid in pausedSids {
+                    peerStreams.removeValue(forKey: sid)
+                }
+                playLock.unlock()
+            }
             let myNodeId = cfg.nodeId
             let target = cfg.audio.target.isEmpty ? "off" : cfg.audio.target
-            let effectiveTarget = (peerSnapshot.isEmpty || paused) ? "off" : target
+            let effectiveTarget = (activePeers.isEmpty || paused) ? "off" : target
 
             // 1) Sync AudioRoute (CAP_MULTI) or bridged legacy Audio mode over TCP
             for p in peerSnapshot {
@@ -352,7 +362,7 @@ final class MacAudioEngine: @unchecked Sendable {
                 if ackDue { lastAckSentAt = now }
                 lock.unlock()
                 if ackDue {
-                    for p in peerSnapshot {
+                    for p in activePeers {
                         onSendMsg?(p.nodeId, .audioAck(playing: canPlay))
                     }
                 }
@@ -363,9 +373,9 @@ final class MacAudioEngine: @unchecked Sendable {
             // 3) Capture lifecycle (Sender when effectiveTarget != "off" && effectiveTarget != myNodeId)
             var sendSids: [UInt64] = []
             if effectiveTarget == "all" {
-                sendSids = peerSnapshot.map(\.sid)
+                sendSids = activePeers.map(\.sid)
             } else if effectiveTarget != "off" && effectiveTarget != myNodeId {
-                if let targetPeer = peerSnapshot.first(where: { $0.nodeId == effectiveTarget }) {
+                if let targetPeer = activePeers.first(where: { $0.nodeId == effectiveTarget }) {
                     sendSids = [targetPeer.sid]
                 }
             }
@@ -378,7 +388,7 @@ final class MacAudioEngine: @unchecked Sendable {
 
             // 4) Safe local output mute: ONLY when strictly routing to a single remote peer with fresh AudioAck
             var targetAckFresh = false
-            if effectiveTarget != "off" && effectiveTarget != "all" && effectiveTarget != myNodeId {
+            if effectiveTarget != "off" && effectiveTarget != "all" && effectiveTarget != myNodeId && !cfg.isPeerPaused(effectiveTarget) {
                 lock.lock()
                 if let tp = peers[effectiveTarget], let ackAt = tp.ackPlayingAt {
                     targetAckFresh = Date().timeIntervalSince(ackAt) < Self.ackStaleSec

@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppSnapshot,
   CmdReply,
+  DisconnectedPeer,
   InitialMeta,
   NodePos,
   PeerSnapshot,
@@ -226,8 +227,10 @@ function makeMockSnapshot(): AppSnapshot {
   const demo = params.get("state") || "normal";
   const isMac = mockPlatform() === "macos";
   const isLegacy = demo === "legacy";
-  const isMulti = demo === "multi" || demo === "multi3";
+  const isMulti = demo === "multi" || demo === "multi3" || demo === "multi_paused";
   const isMulti3 = demo === "multi3";
+  const isMultiPaused = demo === "multi_paused";
+  const isSinglePeerPaused = demo === "peer_paused";
   const isOff = demo === "offline";
   const isUsb = !isMac && demo === "usb";
   const isPaused = demo === "paused" || demo === "paused_upd";
@@ -266,6 +269,7 @@ function makeMockSnapshot(): AppSnapshot {
     driving: false,
     driven_by: false,
     kbd_out: false,
+    paused: isSinglePeerPaused,
     last_error: "",
   };
 
@@ -461,7 +465,25 @@ function makeMockSnapshot(): AppSnapshot {
     base.local_id = localId;
     base.supports_multi = true;
     base.canvas = { rev: 1, local_pos: { x: 0, y: 0, scale: 1.0 } };
-    base.peers = isMulti ? multiPeers.map((p) => ({ ...p, pos: { ...p.pos } })) : [singlePeer];
+    if (isMultiPaused) {
+      const activeTwo = multiPeers.slice(0, 2).map((p, idx) => ({
+        ...p,
+        paused: idx === 1,
+        pos: { ...p.pos },
+      }));
+      base.peers = activeTwo;
+      base.disconnected_peers = [
+        {
+          id: "peer000000000004",
+          name: "书房主机",
+          addr: "192.168.1.142:47900",
+          source: "inbound",
+        },
+      ];
+    } else {
+      base.peers = isMulti ? multiPeers.map((p) => ({ ...p, pos: { ...p.pos } })) : [singlePeer];
+      base.disconnected_peers = [];
+    }
     base.audio_target = audioOn ? localId : "off";
     base.audio_last_target = localId;
     syncLegacyFieldsFromMulti(base);
@@ -524,6 +546,7 @@ function cloneMockSnap(src: AppSnapshot): AppSnapshot {
     update: { ...src.update },
     canvas: src.canvas ? { rev: src.canvas.rev, local_pos: { ...src.canvas.local_pos } } : undefined,
     peers: src.peers ? src.peers.map((p) => ({ ...p, pos: { ...p.pos }, monitors: p.monitors.map((m) => ({ ...m })) })) : undefined,
+    disconnected_peers: src.disconnected_peers ? src.disconnected_peers.map((d) => ({ ...d })) : undefined,
   };
 }
 
@@ -545,6 +568,18 @@ function applyMockCmd(cmd: UiCmd): CmdReply {
     case "set_pause":
       s.paused = cmd.paused;
       break;
+    case "set_peer_pause": {
+      const target = s.peers?.find((p) => p.id === cmd.id);
+      if (!target) return { ok: false, error: "未找到该设备" };
+      target.paused = cmd.paused;
+      if (cmd.paused) {
+        target.driving = false;
+        target.driven_by = false;
+        target.kbd_out = false;
+      }
+      if (s.supports_multi) syncLegacyFieldsFromMulti(s);
+      break;
+    }
     case "set_share":
       if (cmd.mouse !== undefined) s.share_mouse = cmd.mouse;
       if (cmd.keyboard !== undefined) s.share_keyboard = cmd.keyboard;
@@ -771,6 +806,11 @@ function applyMockCmd(cmd: UiCmd): CmdReply {
         last_error: "",
       };
       s.peers = [...peers, newPeer];
+      if (s.disconnected_peers) {
+        s.disconnected_peers = s.disconnected_peers.filter(
+          (d) => d.addr !== raw && d.addr.replace(/:(\d+)$/, "") !== host
+        );
+      }
       if (!s.canvas) s.canvas = { rev: 1, local_pos: localPos };
       s.canvas.rev += 1;
       syncLegacyFieldsFromMulti(s);
@@ -778,21 +818,92 @@ function applyMockCmd(cmd: UiCmd): CmdReply {
     }
     case "remove_peer": {
       const peers = s.peers ?? [];
-      const nextPeers = peers.filter(
-        (p) => p.id !== cmd.id && !(cmd.addr && p.config_addr && p.config_addr === cmd.addr)
+      const removed = peers.find(
+        (p) => p.id === cmd.id || Boolean(cmd.addr && p.config_addr && p.config_addr === cmd.addr)
       );
-      if (nextPeers.length === peers.length) {
+      if (!removed) {
         return { ok: false, error: "未找到该设备" };
       }
+      const nextPeers = peers.filter((p) => p !== removed);
       s.peers = nextPeers;
-      if (s.audio_target === cmd.id) {
+      const disc = s.disconnected_peers ? [...s.disconnected_peers] : [];
+      const dialAddr = removed.addr && removed.addr !== "USB 线" ? removed.addr : removed.config_addr;
+      const entry: DisconnectedPeer = {
+        id: removed.id,
+        name: removed.name,
+        addr: dialAddr,
+        source: removed.source,
+      };
+      const existingIdx = disc.findIndex((d) => d.id === removed.id || (dialAddr && d.addr === dialAddr));
+      if (existingIdx >= 0) {
+        disc[existingIdx] = entry;
+      } else {
+        disc.push(entry);
+      }
+      s.disconnected_peers = disc;
+      if (s.audio_target === removed.id) {
         s.audio_target = s.audio_enabled ? localId : "off";
       }
-      if (s.audio_last_target === cmd.id) {
+      if (s.audio_last_target === removed.id) {
         s.audio_last_target = localId;
       }
       if (s.canvas) s.canvas.rev += 1;
       syncLegacyFieldsFromMulti(s);
+      break;
+    }
+    case "reconnect_peer": {
+      const disc = s.disconnected_peers ?? [];
+      const match = disc.find((d) => d.id === cmd.id || Boolean(cmd.addr && d.addr === cmd.addr));
+      if (!match) {
+        return { ok: false, error: "未找到已断开记录" };
+      }
+      s.disconnected_peers = disc.filter((d) => d !== match);
+      const peers = s.peers ?? [];
+      if (!peers.some((p) => p.id === match.id) && peers.length < MAX_PEERS) {
+        const localPos = s.canvas?.local_pos ?? { x: 0, y: 0, scale: 1 };
+        let maxR = nodeBounds({ x: localPos.x, y: localPos.y, scale: localPos.scale, monitors: s.local_monitors }).r;
+        for (const p of peers) {
+          const b = nodeBounds({ x: p.pos.x, y: p.pos.y, scale: p.pos.scale, monitors: p.monitors });
+          if (b.r > maxR) maxR = b.r;
+        }
+        const host = match.addr.replace(/:(\d+)$/, "");
+        const restored: PeerSnapshot = {
+          id: match.id,
+          num: nextPeerNum(s.local_num, peers),
+          name: match.name || host || "对方电脑",
+          config_addr: match.source === "configured" ? host : "",
+          addr: match.addr ? (match.addr.includes(":") ? match.addr : `${match.addr}:${s.port}`) : "",
+          connected: Boolean(match.addr),
+          via_usb: false,
+          source: (match.source === "configured" || match.source === "discovered" || match.source === "inbound"
+            ? match.source
+            : "discovered") as PeerSnapshot["source"],
+          app_version: "0.2.0",
+          caps: 127,
+          supports_multi: true,
+          supports_upd: true,
+          monitors: [{ l: 0, t: 0, r: 1920, b: 1080, dpi: 96, primary: true }],
+          monitors_known: true,
+          pos: { x: Math.ceil(maxR), y: 0, scale: 1.0 },
+          driving: false,
+          driven_by: false,
+          kbd_out: false,
+          paused: false,
+          last_error: "",
+        };
+        s.peers = [...peers, restored];
+      }
+      if (s.canvas) s.canvas.rev += 1;
+      syncLegacyFieldsFromMulti(s);
+      break;
+    }
+    case "forget_disconnected_peer": {
+      const disc = s.disconnected_peers ?? [];
+      const nextDisc = disc.filter((d) => d.id !== cmd.id && !(cmd.addr && d.addr === cmd.addr));
+      if (nextDisc.length === disc.length) {
+        return { ok: false, error: "未找到已断开记录" };
+      }
+      s.disconnected_peers = nextDisc;
       break;
     }
     case "set_port": {

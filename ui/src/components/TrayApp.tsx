@@ -14,7 +14,7 @@ import {
   windowReady,
 } from "../lib/api";
 import { ArchPillGroup, ArchSegmented } from "./Controls";
-import { buildAudioTargetInfo, getConnectedCount, makeAudioSelectCmd, normalizePeers } from "../lib/geom";
+import { buildAudioTargetInfo, getPauseSummary, makeAudioSelectCmd } from "../lib/geom";
 import {
   AudioIcon,
   ChevronRightIcon,
@@ -169,29 +169,57 @@ export const TrayApp: React.FC = () => {
     return <div className="tray-root" />;
   }
 
-  const peers = normalizePeers(snap);
-  const connPeers = peers.filter((p) => p.connected);
-  const connCount = getConnectedCount(snap);
-  const anyConnected = connCount > 0 || snap.connected;
+  const summary = getPauseSummary(snap);
+  const {
+    peers,
+    connPeers,
+    connCount,
+    anyConnected,
+    isMulti,
+    pausedConnCount,
+    activeConnCount,
+    allConnPeersPaused,
+    effectivePaused,
+    partialPaused,
+  } = summary;
   const anyUsb = connPeers.length > 0 ? connPeers.some((p) => p.via_usb) : snap.via_usb;
 
   const needsPerm = snap.accessibility_granted === false;
   const isOff = !anyConnected;
-  const isPaused = snap.paused;
-  const canPause = snap.daemon_running && (anyConnected || snap.paused);
+  const isPaused = effectivePaused;
+  const canPause = snap.daemon_running && (anyConnected || isPaused);
+
+  const handleToggleTrayPause = async () => {
+    if (isPaused) {
+      if (snap.paused) {
+        await handleCmd({ cmd: "set_pause", paused: false });
+      }
+      if (!snap.paused || !isMulti) {
+        for (const p of connPeers) {
+          if (p.paused) {
+            await handleCmd({ cmd: "set_peer_pause", id: p.id, paused: false });
+          }
+        }
+      }
+    } else {
+      await handleCmd({ cmd: "set_pause", paused: true });
+    }
+  };
 
   const headPillCls = needsPerm ? "warn" : isOff ? "off" : isPaused ? "pause" : anyUsb ? "usb" : "";
   const hTitle = needsPerm
     ? "需辅助功能"
     : isOff
       ? "等待连接"
-      : isPaused
-        ? "已暂停"
-        : connCount >= 2
-          ? `已连 ${connCount} 台`
-          : anyUsb
-            ? "USB 直连"
-            : "已连接";
+      : snap.paused && isMulti
+        ? "全部暂停"
+        : isPaused
+          ? "已暂停"
+          : connCount >= 2
+            ? `已连 ${connCount} 台`
+            : anyUsb
+              ? "USB 直连"
+              : "已连接";
   const hSub = needsPerm
     ? "请授予键鼠控制权限"
     : isOff
@@ -199,10 +227,16 @@ export const TrayApp: React.FC = () => {
         ? `共 ${peers.length} 台待连`
         : "寻找对方中"
       : isPaused
-        ? "暂不跨屏"
-        : connCount >= 2
-          ? connPeers.map((p) => p.name).join(" · ")
-          : `${connPeers[0]?.name || snap.peer_name} · ${anyUsb ? "USB" : "局域网"}`;
+        ? isMulti
+          ? `${connCount} 台已暂停共享`
+          : "暂不跨屏"
+        : partialPaused
+          ? `${activeConnCount} 台共享 · ${pausedConnCount} 台暂停`
+          : !snap.paused && allConnPeersPaused && isMulti
+            ? `${pausedConnCount} 台已单独暂停`
+            : connCount >= 2
+              ? connPeers.map((p) => p.name).join(" · ")
+              : `${connPeers[0]?.name || snap.peer_name} · ${anyUsb ? "USB" : "局域网"}`;
 
   const audioInfo = buildAudioTargetInfo(snap);
 
@@ -446,19 +480,19 @@ export const TrayApp: React.FC = () => {
             <button
               type="button"
               className="ed-btn sm lime"
-              onClick={() => void handleCmd({ cmd: "set_pause", paused: false })}
+              onClick={() => void handleToggleTrayPause()}
             >
               <PlayIcon size={10} />
-              <span>继续</span>
+              <span>{isMulti ? "全部继续" : "继续"}</span>
             </button>
           ) : (
             <button
               type="button"
               className="ed-btn sm"
-              onClick={() => void handleCmd({ cmd: "set_pause", paused: true })}
+              onClick={() => void handleToggleTrayPause()}
             >
               <PauseIcon size={10} />
-              <span>暂停</span>
+              <span>{isMulti ? "全部暂停" : "暂停"}</span>
             </button>
           )}
         </div>

@@ -3,7 +3,7 @@ import zlib
 
 public enum KMProto {
     public static let protoVersion: UInt32 = 2
-    public static let appVersion: String = "0.2.0-mac"
+    public static let appVersion: String = "0.2.1-mac"
 
     public static let capKbd: UInt32 = 1
     public static let capAudio: UInt32 = 2
@@ -11,8 +11,9 @@ public enum KMProto {
     public static let capShare: UInt32 = 8
     public static let capFiles: UInt32 = 16
     public static let capMulti: UInt32 = 32
-    /// macOS client capabilities: keyboard follow, audio sync, mouse/kbd switches, file copy/paste, multi-PC mesh.
-    public static let caps: UInt32 = capKbd | capAudio | capShare | capFiles | capMulti
+    public static let capPeerPause: UInt32 = 64
+    /// macOS client capabilities: keyboard follow, audio sync, mouse/kbd switches, file copy/paste, multi-PC mesh, per-peer pause.
+    public static let caps: UInt32 = capKbd | capAudio | capShare | capFiles | capMulti | capPeerPause
     public static let maxPeers: Int = 8
 
     public static let magic = Data("KML2".utf8)
@@ -141,6 +142,7 @@ public enum Msg: Equatable, Sendable {
     case peers(peers: [PeerGossip])
     case canvas(rev: UInt64, nodes: [String: NodePos])
     case audioRoute(target: String, rev: UInt64)
+    case peerPause(paused: Bool, rev: UInt64)
     case unknown(String)
 }
 
@@ -164,7 +166,7 @@ extension Msg: Codable {
         case playing
         case version
         case mid, count, bytes, tops, dirs, top, digest
-        case peers, nodes, target
+        case peers, nodes, target, paused
     }
 
     public init(from decoder: Decoder) throws {
@@ -308,6 +310,11 @@ extension Msg: Codable {
                 target: try c.decode(String.self, forKey: .target),
                 rev: try c.decode(UInt64.self, forKey: .rev)
             )
+        case "PeerPause":
+            self = .peerPause(
+                paused: try c.decode(Bool.self, forKey: .paused),
+                rev: try c.decode(UInt64.self, forKey: .rev)
+            )
         default:
             self = .unknown(type)
         }
@@ -449,6 +456,10 @@ extension Msg: Codable {
         case let .audioRoute(target, rev):
             try c.encode("AudioRoute", forKey: .type)
             try c.encode(target, forKey: .target)
+            try c.encode(rev, forKey: .rev)
+        case let .peerPause(paused, rev):
+            try c.encode("PeerPause", forKey: .type)
+            try c.encode(paused, forKey: .paused)
             try c.encode(rev, forKey: .rev)
         case let .unknown(name):
             try c.encode(name, forKey: .type)

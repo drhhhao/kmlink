@@ -440,16 +440,47 @@ impl Injector {
         g.keys = keys;
     }
 
-    /// 对方接管：光标放到 (x, y)。本机暂停共享或正处于远控保护时不接管，回 Yield（不移动光标）。
+    /// 判断全局或指定对端是否处于暂停共享状态。
+    fn is_peer_paused(&self, node_id: &str) -> bool {
+        if self.hub.status().paused {
+            return true;
+        }
+        self.hub
+            .cfg
+            .read()
+            .map_or(false, |c| c.is_peer_paused(node_id, ""))
+    }
+
+    /// 当某台对端被单独暂停时，若其正驱动本机鼠标或只转发键盘到本机，立即释放并回发 Yield 请其放手。
+    pub fn evict_peer(&self, node_id: &str) {
+        let mut g = self.lock();
+        if g.active_node_id.as_deref() == Some(node_id) {
+            let epoch = g.epoch;
+            self.release(&mut g);
+            self.reset_play(&mut g);
+            g.active_sid = None;
+            g.active_node_id = None;
+            self.set_driven(&g, None);
+            self.hub.send_to(node_id, Msg::Yield { epoch });
+        }
+        if g.kbd_node_id.as_deref() == Some(node_id) {
+            let epoch = g.kbd.unwrap_or(0);
+            self.release(&mut g);
+            self.set_kbd(&mut g, None, None, None);
+            self.hub.send_to(node_id, Msg::Yield { epoch });
+        }
+    }
+
+    /// 对方接管：光标放到 (x, y)。本机暂停共享、该对端单机暂停或正处于远控保护时不接管，回 Yield（不移动光标）。
     /// 本机物理输入不再阻止跨屏接管（Issue #2：本地键鼠与远端注入共存）。
     /// 若另一台对端（`old_sid != sid`）正控制本机，释放旧对端按着的键/按钮并向旧对端发 `Yield` 后切换给新对端。
     /// prev = 同一对端刚结束的只转发键盘轮次：本机正处在那一轮就把按着的键原样接到这一轮（不先抬起）。
     pub fn enter_from(&self, sid: u64, epoch: u32, x: i32, y: i32, prev: u32) {
-        let paused = self.hub.status().paused;
         let mut g = self.lock();
         let Some(node_id) = g.session_node(sid) else {
             return;
         };
+        let paused = self.is_peer_paused(&node_id);
         let remote = (self.sys.remote_busy)();
         if paused || remote {
             if g.active_sid == Some(sid) {
@@ -677,11 +708,11 @@ impl Injector {
     /// 对方开始把它的键盘打到本机（键盘跟随）：不移动光标、不进入被控状态。本机暂停/远控时回 Yield。
     /// prev = 同一对端刚结束的驱动轮次：本机正被那一轮接管就结束被控，按着的键原样接过来。
     pub fn kbd_enter_from(&self, sid: u64, epoch: u32, prev: u32) {
-        let paused = self.hub.status().paused;
         let mut g = self.lock();
         let Some(node_id) = g.session_node(sid) else {
             return;
         };
+        let paused = self.is_peer_paused(&node_id);
         let carry = prev != 0 && g.active_sid == Some(sid) && g.epoch == prev;
         let remote = (self.sys.remote_busy)();
         if paused || remote {

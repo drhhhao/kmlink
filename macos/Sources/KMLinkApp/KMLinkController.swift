@@ -69,7 +69,15 @@ struct PeerSnapshotRecord: Sendable {
     let driving: Bool
     let drivenBy: Bool
     let kbdOut: Bool
+    let paused: Bool
     let lastError: String
+}
+
+struct DisconnectedPeerRecord: Sendable {
+    let id: String
+    let name: String
+    let addr: String
+    let source: String
 }
 
 /// Central controller wiring NetEngine, MacInputController, MacInjector, MacAudioEngine, FileTransferEngine, and MacClipboardSync.
@@ -201,6 +209,7 @@ final class KMLinkController {
 
         // Injector (Issue #2: no lastPhysicalInputMs / localBusy; Multi-PC: per-peer driven/kbdIn/yield)
         injector.isPaused = { [box] in box.isPaused() }
+        injector.isPeerPaused = { [box] nodeId in box.getConfig().isPeerPaused(nodeId) }
         injector.currentInputConfig = { [box] in box.getConfig().input }
         injector.onDrivenChanged = { [weak self, weak input] isDriven, nodeId, ep in
             input?.setDriven(isDriven, nodeId: nodeId, epoch: ep)
@@ -229,7 +238,7 @@ final class KMLinkController {
             net?.send(to: targetNodeId, msg: msg)
         }
         input.onBroadcastActive = { [weak net] in
-            net?.broadcast(.active(epoch: 0), requireCaps: KMProto.capKbd)
+            net?.broadcast(.active(epoch: 0), requireCaps: KMProto.capKbd, skipPaused: true)
         }
         input.onSendMove = { [weak net] targetNodeId, ep, seq, x, y in
             net?.sendMove(to: targetNodeId, epoch: ep, seq: seq, x: x, y: y)
@@ -311,10 +320,10 @@ final class KMLinkController {
         clipboard.peerSupportsFiles = { [box] in box.anyPeerSupportsFiles() }
         clipboard.onSendText = { [weak net] text in
             net?.cancelAllClips()
-            net?.broadcast(.clipText(text: text))
+            net?.broadcast(.clipText(text: text), skipPaused: true)
         }
         clipboard.onSendStream = { [weak net] fmt, raw in
-            net?.broadcastClipStream(format: fmt, raw: raw)
+            net?.broadcastClipStream(format: fmt, raw: raw, skipPaused: true)
         }
         clipboard.onSendFiles = { [weak files, weak net] urls in
             let filesRef = files
@@ -322,7 +331,7 @@ final class KMLinkController {
             DispatchQueue.global(qos: .userInitiated).async {
                 if let summary = filesRef?.registerLocalFiles(urls: urls) {
                     netRef?.cancelAllClips()
-                    netRef?.broadcast(summary.toMsg(), requireCaps: KMProto.capFiles)
+                    netRef?.broadcast(summary.toMsg(), requireCaps: KMProto.capFiles, skipPaused: true)
                 }
             }
         }
@@ -330,7 +339,7 @@ final class KMLinkController {
             files?.retireLocalOffers()
         }
         clipboard.onSendForget = { [weak net] in
-            net?.broadcast(.clipForget)
+            net?.broadcast(.clipForget, skipPaused: true)
         }
 
         // Displays
@@ -380,7 +389,32 @@ final class KMLinkController {
     }
 
     func togglePause() {
+        if !paused, !connectedPeers.isEmpty, connectedPeers.keys.allSatisfy({ config.isPeerPaused($0) }) {
+            for nid in Array(connectedPeers.keys) {
+                _ = setPeerPause(id: nid, paused: false)
+            }
+            return
+        }
         setPaused(!paused)
+    }
+
+    func setPeerPause(id rawId: String, paused value: Bool) -> String? {
+        let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return "无效设备 ID" }
+        let rev = KMConfig.nextRev(config.peerPauseRev(id))
+        config.setPeerPaused(id: id, paused: value, rev: rev)
+        box.setConfig(config)
+        try? config.save(to: configURL)
+        input.updateConfig(config)
+        if value {
+            injector.evictPeer(nodeId: id)
+        }
+        if let live = connectedPeers[id], (live.caps & KMProto.capPeerPause) != 0 {
+            net.send(to: id, msg: .peerPause(paused: value, rev: rev))
+        }
+        kmlog("\(value ? "已暂停" : "已恢复")与 \(id) 的共享")
+        onStatusVisualChanged?()
+        return nil
     }
 
     func setPaused(_ value: Bool) {
@@ -512,6 +546,7 @@ final class KMLinkController {
         if config.peers.count >= KMProto.maxPeers {
             return "最多支持 \(KMProto.maxPeers) 台对方电脑"
         }
+        config.unblockPeer(nodeId: "", addr: trimmed)
         config.peers.append(PeerCfg(addr: trimmed))
         config.syncLegacyPeerField()
         persistAndApply()
@@ -566,15 +601,49 @@ final class KMLinkController {
             }
         }
 
-        // 2) Remove from configured peers list
+        // 2) Record BlockedPeer entries (using dialable ip:listenPort) BEFORE removing state
+        for nid in removedNodeIds {
+            let live = connectedPeers[nid]
+            let cfgPeer = config.peers.first { $0.nodeId == nid }
+            let cached = peersCache[nid]
+            let dialAddr: String = {
+                if let l = live { return "\(l.peerIP):\(l.listenPort)" }
+                if let cp = cfgPeer, !cp.addr.isEmpty { return cp.addr }
+                if let d = discoveredPeers[nid]?.addrs.first, !d.isEmpty { return d }
+                return cached?.lastAddr ?? ""
+            }()
+            let dispName: String = {
+                if let l = live, !l.name.isEmpty { return l.name }
+                if let cp = cfgPeer, !cp.name.isEmpty { return cp.name }
+                if let d = discoveredPeers[nid], !d.name.isEmpty { return d.name }
+                if let c = cached, !c.name.isEmpty { return c.name }
+                return dialAddr.isEmpty ? nid : dialAddr
+            }()
+            let src: String = {
+                if cfgPeer != nil { return "configured" }
+                if let l = live { return l.source }
+                return "discovered"
+            }()
+            let entry = BlockedPeer(nodeId: nid, name: dispName, addr: dialAddr, source: src, hidden: false)
+            if let idx = config.blockedPeers.firstIndex(where: { $0.nodeId == nid }) {
+                config.blockedPeers[idx] = entry
+            } else {
+                config.blockedPeers.append(entry)
+            }
+        }
+        for a in removedAddrs where !config.blockedPeers.contains(where: { !$0.addr.isEmpty && addrMatches($0.addr, a) }) {
+            let entry = BlockedPeer(nodeId: "", name: a, addr: a, source: "configured", hidden: false)
+            config.blockedPeers.append(entry)
+        }
+
+        // 3) Remove from configured peers list
         config.peers.removeAll { p in
             (!p.nodeId.isEmpty && removedNodeIds.contains(p.nodeId))
                 || removedAddrs.contains(where: { addrMatches(p.addr, $0) })
         }
         config.syncLegacyPeerField()
 
-        // 3) Synchronously clean local state & subsystems so immediate CmdReply.snapshot never leaks removed peer
-        var canvasChanged = false
+        // 4) Synchronously clean local state & subsystems so immediate CmdReply.snapshot never leaks removed peer
         for nid in removedNodeIds {
             let live = connectedPeers.removeValue(forKey: nid)
             discoveredPeers.removeValue(forKey: nid)
@@ -591,9 +660,7 @@ final class KMLinkController {
             if kbdOutTargetId == nid { kbdOutTargetId = nil; kbdOut = false }
             if kbdInNodeId == nid { kbdInNodeId = nil; kbdIn = false }
 
-            if config.canvas.nodes.removeValue(forKey: nid) != nil {
-                canvasChanged = true
-            }
+            config.canvas.nodes.removeValue(forKey: nid)
             if config.audio.target == nid {
                 config.audio.setTarget("off")
                 config.audio.mode = .off
@@ -603,20 +670,81 @@ final class KMLinkController {
                 config.audio.lastTarget = "all"
                 mirrorLegacyAudioLastFromTarget()
             }
-            net.disconnectPeer(nodeId: nid, reason: "已移除该电脑")
+            net.disconnectPeer(nodeId: nid, reason: "已手动断开，不自动重连")
         }
         for a in removedAddrs {
             peerErrors.removeValue(forKey: a)
-            if config.canvas.nodes.removeValue(forKey: "cfg:\(a)") != nil {
-                canvasChanged = true
-            }
-        }
-        if canvasChanged {
-            config.canvas.rev = KMConfig.nextRev(config.canvas.rev)
+            config.canvas.nodes.removeValue(forKey: "cfg:\(a)")
         }
 
         syncPrimaryPeerFields()
-        persistAndApply(sendCanvas: canvasChanged)
+        // Do NOT broadcast Canvas node deletions to remaining peers (prevents 3-PC LWW auto-place ping-pong).
+        persistAndApply(sendCanvas: false)
+    }
+
+    func reconnectPeer(id rawId: String, addr rawAddr: String?) -> String? {
+        let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let addr = rawAddr?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cfgAddr = id.hasPrefix("cfg:") ? String(id.dropFirst(4)) : ""
+        let matchIdx = config.blockedPeers.firstIndex { b in
+            (!id.isEmpty && !b.nodeId.isEmpty && b.nodeId == id)
+                || (!addr.isEmpty && b.addr == addr)
+                || (!cfgAddr.isEmpty && b.addr == cfgAddr)
+        }
+        guard let idx = matchIdx else { return "未找到已断开的设备" }
+        let entry = config.blockedPeers.remove(at: idx)
+        let targetAddr = !entry.addr.isEmpty ? entry.addr : (!addr.isEmpty ? addr : cfgAddr)
+        if entry.source == "configured" && !targetAddr.isEmpty {
+            let hostOnly = targetAddr.split(separator: ":").first.map(String.init) ?? targetAddr
+            if !config.peers.contains(where: { $0.nodeId == entry.nodeId || $0.addr == targetAddr || $0.addr == hostOnly })
+                && config.peers.count < KMProto.maxPeers {
+                config.peers.append(PeerCfg(addr: targetAddr, nodeId: entry.nodeId, name: entry.name))
+                config.syncLegacyPeerField()
+            }
+        } else if !entry.nodeId.isEmpty && !targetAddr.isEmpty {
+            discoveredPeers[entry.nodeId] = DiscoveredPeer(nodeId: entry.nodeId, name: entry.name, addrs: [targetAddr])
+        }
+        persistAndApply()
+        net.reconnectGossipPeer(nodeId: entry.nodeId, name: entry.name, addr: targetAddr)
+        kmlog("正在重新连接：\(entry.name.isEmpty ? targetAddr : entry.name)")
+        return nil
+    }
+
+    func forgetDisconnectedPeer(id rawId: String, addr rawAddr: String?) -> String? {
+        let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let addr = rawAddr?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cfgAddr = id.hasPrefix("cfg:") ? String(id.dropFirst(4)) : ""
+        var matched = false
+        var keep: [BlockedPeer] = []
+        for var b in config.blockedPeers {
+            let hit = (!id.isEmpty && !b.nodeId.isEmpty && b.nodeId == id)
+                || (!addr.isEmpty && b.addr == addr)
+                || (!cfgAddr.isEmpty && b.addr == cfgAddr)
+            if hit {
+                matched = true
+                if !b.nodeId.isEmpty {
+                    b.hidden = true
+                    keep.append(b)
+                }
+            } else {
+                keep.append(b)
+            }
+        }
+        guard matched else { return "未找到已断开的设备" }
+        config.blockedPeers = keep
+        persistAndApply()
+        return nil
+    }
+
+    func buildDisconnectedPeers() -> [DisconnectedPeerRecord] {
+        var out: [DisconnectedPeerRecord] = []
+        for b in config.blockedPeers where !b.hidden {
+            if !b.nodeId.isEmpty && connectedPeers[b.nodeId] != nil { continue }
+            let recId = !b.nodeId.isEmpty ? b.nodeId : "cfg:\(b.addr)"
+            let dispName = !b.name.isEmpty ? b.name : (!b.addr.isEmpty ? b.addr : recId)
+            out.append(DisconnectedPeerRecord(id: recId, name: dispName, addr: b.addr, source: b.source))
+        }
+        return out
     }
 
     func setLegacyPeerAddr(_ rawAddr: String) -> String? {
@@ -637,6 +765,7 @@ final class KMLinkController {
             persistAndApply()
             return nil
         }
+        config.unblockPeer(nodeId: "", addr: trimmed)
         if config.peers.isEmpty {
             config.peers = [PeerCfg(addr: trimmed)]
         } else {
@@ -767,6 +896,7 @@ final class KMLinkController {
 
     func regenerateKey() {
         config.key = KMCrypto.newKeyHex()
+        config.blockedPeers.removeAll()
         persistAndApply(reconnectCheck: true)
     }
 
@@ -974,6 +1104,7 @@ final class KMLinkController {
                 driving: drivingTargetId == r.id,
                 drivenBy: drivenByNodeId == r.id,
                 kbdOut: kbdOutTargetId == r.id,
+                paused: config.isPeerPaused(r.id),
                 lastError: r.lastError
             ))
         }
@@ -1127,6 +1258,10 @@ final class KMLinkController {
 
         // Backfill nodeId/name into matching configured peer entry & migrate cfg:<addr> canvas key if present
         var cfgChanged = false
+        if config.isPeerBlocked(nodeId: peer.nodeId, addr: peer.peerIP) {
+            config.unblockPeer(nodeId: peer.nodeId, addr: peer.peerIP)
+            cfgChanged = true
+        }
         for i in config.peers.indices {
             let p = config.peers[i]
             let host = p.addr.split(separator: ":").first.map(String.init) ?? p.addr
@@ -1244,6 +1379,7 @@ final class KMLinkController {
         for p in list {
             let nid = KMProto.sanitizeName(p.nodeId.trimmingCharacters(in: .whitespacesAndNewlines))
             if nid.isEmpty || nid == config.nodeId || connectedPeers[nid] != nil { continue }
+            if config.isPeerBlocked(nodeId: nid, addr: p.addrs.first ?? "") { continue }
             if config.peers.contains(where: { $0.nodeId == nid }) { continue }
             if var existing = discoveredPeers[nid] {
                 if existing.name != p.name || existing.addrs != p.addrs {
@@ -1367,6 +1503,25 @@ final class KMLinkController {
         net.sendHelloAndState(cfg: config)
     }
 
+    fileprivate func handlePeerPause(fromNodeId: String, paused: Bool, rev: UInt64) {
+        let curPaused = config.isPeerPaused(fromNodeId)
+        let curRev = config.peerPauseRev(fromNodeId)
+        let adopt = rev > curRev || (rev == curRev && paused != curPaused && config.nodeId < fromNodeId)
+        if adopt {
+            config.setPeerPaused(id: fromNodeId, paused: paused, rev: rev)
+            box.setConfig(config)
+            try? config.save(to: configURL)
+            input.updateConfig(config)
+            if paused {
+                injector.evictPeer(nodeId: fromNodeId)
+            }
+            kmlog("已同步对端单机暂停：\(fromNodeId) → \(paused ? "已暂停" : "已恢复")")
+            onStatusVisualChanged?()
+        } else if curRev > rev || (curRev == rev && curPaused != paused) {
+            net.send(to: fromNodeId, msg: .peerPause(paused: curPaused, rev: curRev))
+        }
+    }
+
     // MARK: - Fast-Path Non-MainActor Dispatch Helpers
 
     fileprivate nonisolated func dispatchEnter(nodeId: String, sid: UInt64, epoch: UInt32, x: Int32, y: Int32, prev: UInt32) {
@@ -1426,7 +1581,7 @@ final class KMLinkController {
     }
 
     fileprivate nonisolated func dispatchClipFiles(fromNodeId: String, summary: FileSummary) {
-        guard !box.isPaused() else { return }
+        guard !box.isPaused() && !box.getConfig().isPeerPaused(fromNodeId) else { return }
         files.handleRemoteClipFiles(fromNodeId: fromNodeId, summary: summary)
     }
 
@@ -1448,13 +1603,13 @@ final class KMLinkController {
     }
 
     fileprivate nonisolated func dispatchClipText(fromNodeId: String, text: String) {
-        guard !box.isPaused() else { return }
+        guard !box.isPaused() && !box.getConfig().isPeerPaused(fromNodeId) else { return }
         let name = box.peerName(for: fromNodeId)
         clipboard.applyIncomingText(fromNodeId: fromNodeId, fromName: name, text: text)
     }
 
     fileprivate nonisolated func dispatchClipImage(fromNodeId: String, dib: Data) {
-        guard !box.isPaused() else { return }
+        guard !box.isPaused() && !box.getConfig().isPeerPaused(fromNodeId) else { return }
         let name = box.peerName(for: fromNodeId)
         clipboard.applyIncomingImage(fromNodeId: fromNodeId, fromName: name, dib: dib)
     }
@@ -1597,6 +1752,10 @@ private final class NetBridge: NetSessionDelegate, @unchecked Sendable {
 
     func netDidReceiveClipImage(fromNodeId: String, dib: Data, format _: UInt32) {
         owner?.dispatchClipImage(fromNodeId: fromNodeId, dib: dib)
+    }
+
+    func netDidReceivePeerPause(fromNodeId: String, paused: Bool, rev: UInt64) {
+        Task { @MainActor [weak owner] in owner?.handlePeerPause(fromNodeId: fromNodeId, paused: paused, rev: rev) }
     }
 
     func netDidReceiveClipForget(fromNodeId _: String) {

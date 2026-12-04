@@ -346,8 +346,8 @@
   color: var(--ink);
 }
 .top-status-pill.pause {
-  background: var(--soft-deep);
-  color: var(--fg);
+  background: var(--amber-soft);
+  color: var(--amber);
 }
 .top-status-pill.off {
   background: var(--soft-deep);
@@ -365,6 +365,11 @@
   max-width: 98px;
   color: var(--fg2);
   font-weight: 500;
+}
+
+.top-status .peer-lbl.amber-txt {
+  color: var(--amber);
+  font-weight: 600;
 }
 
 .win-sep {
@@ -440,8 +445,21 @@
   font-size: 11.5px;
 }
 
+.ed-btn.xs {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11px;
+  gap: 4px;
+}
+
+.ed-btn.xs .ico {
+  width: 10px;
+  height: 10px;
+}
+
 .ed-btn.subtle {
-  border-color: var(--line-strong);
+  border-color: var(--ctrl-border-strong);
+  background: var(--card-bg);
 }
 
 .ed-btn.icon-only {
@@ -885,11 +903,13 @@
 .mon-badge.usb .ico {
   color: var(--ink);
 }
-.mon-badge.pause {
+.mon-badge.pause,
+.dark .mon-badge.pause {
   background: var(--amber-soft);
   color: var(--amber);
 }
-.mon-badge.off {
+.mon-badge.off,
+.dark .mon-badge.off {
   background: var(--soft-deep);
   color: var(--fg3);
 }
@@ -1315,6 +1335,11 @@
 
 .node-plate.usb {
   box-shadow: 0 8px 22px -6px rgba(253, 138, 95, 0.22), 0 0 0 1.25px var(--p-coral);
+}
+
+.node-plate.paused {
+  background: var(--amber-card-bg);
+  box-shadow: 0 8px 20px -6px rgba(176, 119, 16, 0.14), 0 0 0 1.25px var(--amber-line);
 }
 
 .node-name {

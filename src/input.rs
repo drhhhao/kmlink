@@ -106,7 +106,7 @@ use crate::hub::{Hub, Out, ToInput, WM_APP_WAKE};
 use crate::proto::{Button, INJECT_MARK, Msg};
 use crossbeam_channel::Receiver;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -140,6 +140,8 @@ pub enum Action {
     Driving(Option<String>),
     /// hub.set_status(paused)
     Paused(bool),
+    /// 热键在「全部在线对端均已被单机暂停」时按下：一键恢复所有单机暂停对端。
+    ClearPeerPauses,
     /// on：status.last_error = msg；off：last_error 仍是 msg 时清掉。
     Error { msg: &'static str, on: bool },
     /// 本机 Alt/Win 抬起前先注入 vk 0xE8 按下抬起，防止弹菜单（scan/ext 是原来那次抬起的）。
@@ -425,6 +427,7 @@ pub struct Kvm {
     speed: f64,
     hotkey: u32,
     paused: bool,
+    paused_peers: BTreeSet<String>,
     driven: bool,
     driven_by: Option<String>,
     epoch: u32,
@@ -516,6 +519,7 @@ impl Kvm {
             speed: 1.0,
             hotkey: 0,
             paused: false,
+            paused_peers: BTreeSet::new(),
             driven: false,
             driven_by: None,
             epoch,
@@ -660,6 +664,7 @@ impl Kvm {
         }
         self.layout = cfg.layout.layout;
         self.canvas = cfg.canvas.nodes.clone();
+        self.paused_peers = cfg.paused_peers.clone();
         let s = cfg.input.speed;
         self.speed = if s.is_finite() && s > 0.0 { s.min(20.0) } else { 1.0 };
         let hotkey = cfg.input.hotkey_vk & 0xFF;
@@ -678,11 +683,33 @@ impl Kvm {
     }
 
     fn any_peer_kbd(&self) -> bool {
-        self.peers.values().any(|p| p.caps & crate::proto::CAP_KBD != 0)
+        self.peers
+            .iter()
+            .any(|(id, p)| !self.paused_peers.contains(id) && (p.caps & crate::proto::CAP_KBD != 0))
     }
 
     fn peer_supports_kbd(&self, id: &str) -> bool {
-        self.peers.get(id).is_some_and(|p| p.caps & crate::proto::CAP_KBD != 0)
+        !self.paused_peers.contains(id)
+            && self.peers.get(id).is_some_and(|p| p.caps & crate::proto::CAP_KBD != 0)
+    }
+
+    fn evict_peer_pause(&mut self, node_id: &str, out: &mut Vec<Action>) {
+        if self.drive.as_ref().is_some_and(|d| d.target_id == node_id) {
+            self.go_home_exit(out);
+        }
+        if self.kbd.as_ref().is_some_and(|k| k.target_id == node_id) {
+            self.kbd_stop(true, out);
+        }
+        if self.peer_req.as_ref().is_some_and(|(id, _)| id == node_id) {
+            self.peer_req = None;
+        }
+        if self.driven && self.driven_by.as_deref() == Some(node_id) {
+            out.push(Action::Yield);
+        }
+        if self.kbd_in && self.kbd_in_id.as_deref() == Some(node_id) && !self.kbd_yielded {
+            self.kbd_yielded = true;
+            out.push(Action::YieldKbd);
+        }
     }
 
     #[cfg(test)]
@@ -695,8 +722,12 @@ impl Kvm {
         self.kbd.as_ref().map(|k| k.target_id.as_str())
     }
 
-    /// 构造本机 + 所有已连接对端的画布节点列表（兼容旧版 2-PC 未填 `canvas` 的配置）。
+    /// 构造本机 + 所有未单机暂停的已连接对端的画布节点列表（兼容旧版 2-PC 未填 `canvas` 的配置）。
     fn canvas_nodes(&self) -> (CanvasNode<'_>, Vec<CanvasNode<'_>>) {
+        self.canvas_nodes_filtered(true)
+    }
+
+    fn canvas_nodes_filtered(&self, skip_paused: bool) -> (CanvasNode<'_>, Vec<CanvasNode<'_>>) {
         let local_pos = self.canvas.get(&self.local_id).copied().unwrap_or_default();
         let local_node = CanvasNode { id: &self.local_id, desk: &self.mine, pos: local_pos };
         let mut all = Vec::with_capacity(self.peers.len() + 1);
@@ -715,6 +746,9 @@ impl Kvm {
                 fallback_r = p.canvas_rect(&ps.desk).2;
                 p
             };
+            if skip_paused && self.paused_peers.contains(id) {
+                continue;
+            }
             all.push(CanvasNode { id, desk: &ps.desk, pos });
         }
         (local_node, all)
@@ -1106,6 +1140,14 @@ impl Kvm {
             crate::geom::find_crossing(&local_node, side, p, &all_nodes)
         };
         let Some((target_id, entry)) = crossing else {
+            if !self.paused_peers.is_empty() {
+                let (local_node, full_nodes) = self.canvas_nodes_filtered(false);
+                if let Some((hit_id, _)) = crate::geom::find_crossing(&local_node, side, p, &full_nodes)
+                    && self.paused_peers.contains(&hit_id)
+                {
+                    self.refuse_why = "该设备已暂停共享";
+                }
+            }
             return false;
         };
         // 仅当这条边正被撤防时，检查离开 / 推满 / 等待
@@ -1469,13 +1511,21 @@ impl Kvm {
         }) {
             if ev.down {
                 if !self.hotkey_held {
-                    self.paused = !self.paused;
-                    out.push(Action::Paused(self.paused));
-                    if self.paused && self.driven {
-                        out.push(Action::Yield);
-                    }
-                    if self.paused && self.kbd_in {
-                        out.push(Action::YieldKbd);
+                    let all_single_paused = !self.paused
+                        && !self.peers.is_empty()
+                        && self.peers.keys().all(|id| self.paused_peers.contains(id));
+                    if all_single_paused {
+                        self.paused_peers.clear();
+                        out.push(Action::ClearPeerPauses);
+                    } else {
+                        self.paused = !self.paused;
+                        out.push(Action::Paused(self.paused));
+                        if self.paused && self.driven {
+                            out.push(Action::Yield);
+                        }
+                        if self.paused && self.kbd_in {
+                            out.push(Action::YieldKbd);
+                        }
                     }
                 }
                 self.hotkey_held = true;
@@ -1658,6 +1708,10 @@ impl Kvm {
                     self.kbd_stop(true, out);
                     self.peer_req = None;
                 }
+                let paused_list: Vec<String> = self.paused_peers.iter().cloned().collect();
+                for pid in paused_list {
+                    self.evict_peer_pause(&pid, out);
+                }
             }
             ToInput::Yield { node_id, epoch } => {
                 if self.drive.as_ref().is_some_and(|d| d.target_id == node_id && (epoch == 0 || epoch == self.epoch)) {
@@ -1688,13 +1742,14 @@ impl Kvm {
                 }
             }
             ToInput::KbdIn { active, node_id } => {
+                let peer_is_paused = node_id.as_deref().is_some_and(|id| self.paused_peers.contains(id));
                 self.kbd_in = active;
                 self.kbd_in_id = if active { node_id } else { None };
                 self.kbd_yielded = false;
                 if active {
                     self.peer_req = None;
                     self.kbd_stop(true, out);
-                    if self.paused {
+                    if self.paused || peer_is_paused {
                         self.kbd_yielded = true;
                         out.push(Action::YieldKbd);
                     }
@@ -1748,6 +1803,14 @@ impl Kvm {
                     }
                 }
                 out.push(Action::Paused(p));
+            }
+            ToInput::PeerPause { node_id, paused } => {
+                if paused {
+                    self.paused_peers.insert(node_id.clone());
+                    self.evict_peer_pause(&node_id, out);
+                } else {
+                    self.paused_peers.remove(&node_id);
+                }
             }
             ToInput::Quit => {
                 self.go_home_exit(out);
@@ -2162,6 +2225,7 @@ fn execute(actions: &mut Vec<Action>) {
                 Action::Active => hub.broadcast(Msg::Active { epoch: 0 }),
                 a @ (Action::Driving(_)
                 | Action::Paused(_)
+                | Action::ClearPeerPauses
                 | Action::Error { .. }
                 | Action::Mask { .. }
                 | Action::KbdOut(_)
@@ -2197,6 +2261,37 @@ fn run_deferred(hub: &Hub) {
                 }
             }
             Action::Paused(b) => hub.set_status(|s| s.paused = b),
+            Action::ClearPeerPauses => {
+                let cleared: Vec<(String, u64)> = {
+                    let mut out_revs = Vec::new();
+                    if let Ok(mut g) = hub.cfg.write() {
+                        let ids: Vec<String> = g.paused_peers.iter().cloned().collect();
+                        g.paused_peers.clear();
+                        for id in ids {
+                            let rev = crate::config::next_rev(g.peer_pause_rev(&id));
+                            g.paused_peer_revs.insert(id.clone(), rev);
+                            out_revs.push((id, rev));
+                        }
+                    }
+                    out_revs
+                };
+                if !cleared.is_empty() {
+                    let c = hub.cfg();
+                    let revs = c.paused_peer_revs.clone();
+                    let _ = crate::config::update(&c, move |d| {
+                        d.paused_peers.clear();
+                        for (k, v) in &revs {
+                            d.paused_peer_revs.insert(k.clone(), *v);
+                        }
+                    });
+                    for (id, rev) in cleared {
+                        if !id.starts_with("addr:") {
+                            hub.send_to(id, Msg::PeerPause { paused: false, rev });
+                        }
+                    }
+                    hub.to_desktop(crate::hub::ToDesktop::Status);
+                }
+            }
             Action::KbdOut(target) => {
                 let on = target.is_some();
                 crate::log!("{}", if on { "键盘跟随：本机键盘打到对方" } else { "键盘跟随：本机键盘回到本机" });
@@ -4968,6 +5063,55 @@ mod tests {
         t.cross();
         assert_eq!(t.k.driving_target(), Some(PEER_B));
         assert_eq!(t.msg(ToInput::PeerDown { node_id: PEER_C.into() }), vec![]);
+        assert_eq!(t.k.driving_target(), Some(PEER_B));
+    }
+
+    #[test]
+    fn per_peer_pause_isolates_single_peer_while_keeping_other_peers_active() {
+        // C(-1920,0) - A(0,0) - B(1920,0)
+        let mut t = setup_follow();
+        let mut cfg = base_cfg();
+        cfg.input.kbd_follow = true;
+        cfg.canvas.nodes.insert(LOCAL_ID.into(), NodePos { x: 0, y: 0, scale: 1.0 });
+        cfg.canvas.nodes.insert(PEER_B.into(), NodePos { x: 1920, y: 0, scale: 1.0 });
+        cfg.canvas.nodes.insert(PEER_C.into(), NodePos { x: -1920, y: 0, scale: 1.0 });
+        t.msg(ToInput::Config(Box::new(cfg)));
+        t.msg(peer_up(PEER_C, desk(), crate::proto::CAP_KBD | crate::proto::CAP_MULTI));
+
+        // 1) 正在驱动 B 时单独暂停 B：立即退出驱动并归还光标
+        t.cross();
+        let e_b = t.k.epoch;
+        assert_eq!(t.k.driving_target(), Some(PEER_B));
+        let pause_actions = t.msg(ToInput::PeerPause { node_id: PEER_B.into(), paused: true });
+        assert!(pause_actions.contains(&send_to(PEER_B, Msg::Leave { epoch: e_b })));
+        assert!(pause_actions.contains(&Action::ShowCursor));
+        assert!(pause_actions.contains(&Action::Driving(None)));
+        assert!(!t.k.driving());
+
+        // 2) B 暂停后：推右边缘不再跨入 B（但因未暂停的 C 支持 CAP_KBD，本机物理移动仍向未暂停节点发 Active），
+        //    B 发 Active 也不抢键盘；推左边缘仍可正常跨入未暂停的 C
+        t.t += 600;
+        assert_eq!(t.mv(EDGE.x, EDGE.y), (Verdict::Pass, vec![Action::Active]));
+        assert_eq!(t.k.refused, "该设备已暂停共享");
+        assert_eq!(t.msg(active_b(0)), vec![]);
+        assert!(!t.k.kbd_out());
+
+        let (v_c, out_c) = t.mouse_cur(MouseKind::Move, Point::new(-5, 500), Point::new(0, 500), false);
+        assert_eq!(v_c, Verdict::Swallow);
+        assert_eq!(t.k.driving_target(), Some(PEER_C));
+        assert!(out_c.contains(&Action::Driving(Some(PEER_C.into()))));
+
+        // 3) 回到本机后把 C 也单独暂停（此时已连对端全部被单独暂停）：物理移动不再发 Active，按热键一键解除所有单机暂停
+        t.rel(1925, 0);
+        assert!(!t.k.driving());
+        t.msg(ToInput::PeerPause { node_id: PEER_C.into(), paused: true });
+        t.t += 600;
+        assert_eq!(t.mv(EDGE.x, EDGE.y), (Verdict::Pass, vec![]));
+        let hk = t.k.hotkey;
+        assert_eq!(t.key(hk, true), (Verdict::Swallow, vec![Action::ClearPeerPauses]));
+        let _ = t.key(hk, false);
+        t.t += 400;
+        t.cross();
         assert_eq!(t.k.driving_target(), Some(PEER_B));
     }
 }

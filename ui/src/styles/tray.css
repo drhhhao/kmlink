@@ -72,8 +72,8 @@
   color: var(--ink);
 }
 .tray-status-pill.pause {
-  background: var(--soft-deep);
-  color: var(--fg);
+  background: var(--amber-soft);
+  color: var(--amber);
 }
 .tray-status-pill.off {
   background: var(--soft-deep);

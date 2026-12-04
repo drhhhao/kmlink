@@ -66,9 +66,10 @@
   --dot-off: #A3A598;
   --sage: #7BD410;
   --sage-soft: #ECFDC8;
-  --amber: #B07710;
+  --amber: #8F5E08;
   --amber-soft: #FBF1DB;
-  --amber-line: rgba(176, 119, 16, 0.34);
+  --amber-line: rgba(176, 119, 16, 0.42);
+  --amber-card-bg: #FFFDF8;
   --red: #D94032;
   --red-btn-hover: #BF3427;
   --red-soft: #FDECE9;
@@ -165,9 +166,10 @@
   --dot-off: #7D7E72;
   --sage: #C0FF50;
   --sage-soft: rgba(192, 255, 80, 0.16);
-  --amber: #F0B446;
-  --amber-soft: rgba(240, 180, 70, 0.16);
-  --amber-line: rgba(240, 180, 70, 0.40);
+  --amber: #F5BE58;
+  --amber-soft: rgba(240, 180, 70, 0.18);
+  --amber-line: rgba(240, 180, 70, 0.46);
+  --amber-card-bg: #1B1A14;
   --red: #F0685B;
   --red-btn-hover: #D95448;
   --red-soft: rgba(240, 104, 91, 0.16);

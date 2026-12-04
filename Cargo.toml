@@ -1,6 +1,6 @@
 [package]
 name = "kmlink"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "多台 Windows / macOS 电脑共用一套键鼠 + 剪贴板/文件/声音同步（轻量、单进程）"
 license = "GPL-3.0-or-later"

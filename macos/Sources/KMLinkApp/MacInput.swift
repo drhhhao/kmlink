@@ -168,14 +168,14 @@ final class MacInputController: @unchecked Sendable {
         lock.lock()
         self.config = cfg
         self.canvasNodes = cfg.canvas.nodes
-        let shouldReturn = drivingTargetId != nil && !cfg.share.mouse
-        let shouldStopKbd = kbdOutTargetId != nil && (!cfg.share.keyboard || (!cfg.input.kbdFollow && cfg.share.mouse))
+        let shouldReturn = drivingTargetId != nil && (!cfg.share.mouse || cfg.isPeerPaused(drivingTargetId!))
+        let shouldStopKbd = kbdOutTargetId != nil && (!cfg.share.keyboard || (!cfg.input.kbdFollow && cfg.share.mouse) || cfg.isPeerPaused(kbdOutTargetId!))
         lock.unlock()
         if shouldReturn {
-            forceReturnHome(reason: "鼠标共享已关闭")
+            forceReturnHome(reason: "共享设置或对端暂停已更新")
         }
         if shouldStopKbd {
-            stopKbdOut(reason: "键盘跟随已关闭", cooldown: false)
+            stopKbdOut(reason: "共享设置或对端暂停已更新", cooldown: false)
         }
     }
 
@@ -305,6 +305,7 @@ final class MacInputController: @unchecked Sendable {
         }
         guard let peer = peers[nodeId],
               !paused, !driven,
+              !config.isPeerPaused(nodeId),
               kbdFollowEnabledLocked(forCaps: peer.caps),
               now >= kbdCooldownUntil else {
             lock.unlock()
@@ -560,7 +561,7 @@ final class MacInputController: @unchecked Sendable {
         if kbdOutTargetId != nil {
             needStopKbd = true
         }
-        let anyKbdPeer = peers.values.contains { ($0.caps & KMProto.capKbd) != 0 }
+        let anyKbdPeer = peers.values.contains { ($0.caps & KMProto.capKbd) != 0 && !config.isPeerPaused($0.nodeId) }
         if anyKbdPeer && !paused && !kbdIn {
             if (now - lastActiveSentAt) >= Self.activeThrottleSec {
                 lastActiveSentAt = now
@@ -588,6 +589,7 @@ final class MacInputController: @unchecked Sendable {
         peerNodes.reserveCapacity(peers.count)
         let sortedPeerIds = peers.keys.sorted()
         for pid in sortedPeerIds {
+            if config.isPeerPaused(pid) { continue }
             guard let ps = peers[pid], !ps.desk.isEmpty else { continue }
             let pos: NodePos
             if let existing = canvasNodes[pid] {

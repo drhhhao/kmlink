@@ -97,6 +97,17 @@ pub struct PeerSnapshot {
     pub driven_by: bool,
     pub kbd_out: bool,
     pub last_error: String,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisconnectedPeer {
+    pub id: String,
+    pub name: String,
+    pub addr: String,
+    pub source: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -166,6 +177,8 @@ pub struct AppSnapshot {
     pub audio_target: String,
     #[serde(default)]
     pub audio_last_target: String,
+    #[serde(default)]
+    pub disconnected_peers: Vec<DisconnectedPeer>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +238,14 @@ pub enum UiCmd {
     SetCanvas { nodes: BTreeMap<String, NodePos> },
     SetCanvasNode { id: String, x: i32, y: i32, scale: f64 },
     SetAudioTarget { target: String },
+    SetPeerPause { id: String, paused: bool },
+    ReconnectPeer {
+        #[serde(default)]
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        addr: Option<String>,
+    },
+    ForgetDisconnectedPeer { id: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -700,6 +721,7 @@ mod tests {
                     driven_by: false,
                     kbd_out: false,
                     last_error: String::new(),
+                    paused: false,
                 },
                 PeerSnapshot {
                     id: "5555666677778888".into(),
@@ -721,10 +743,17 @@ mod tests {
                     driven_by: false,
                     kbd_out: true,
                     last_error: String::new(),
+                    paused: true,
                 },
             ],
             audio_target: "all".into(),
             audio_last_target: "all".into(),
+            disconnected_peers: vec![DisconnectedPeer {
+                id: "99990000aaaabbbb".into(),
+                name: "StudyPC".into(),
+                addr: "192.168.1.42".into(),
+                source: "inbound".into(),
+            }],
         }
     }
 
@@ -773,6 +802,7 @@ mod tests {
             "driven_by",
             "kbd_out",
             "last_error",
+            "paused",
         ];
         assert_eq!(peer0.len(), expected_peer_keys.len());
         for key in expected_peer_keys {
@@ -793,6 +823,7 @@ mod tests {
             "peers",
             "audio_target",
             "audio_last_target",
+            "disconnected_peers",
         ] {
             legacy.remove(key);
         }
@@ -843,6 +874,18 @@ mod tests {
             (
                 UiCmd::SetAudioTarget { target: "all".into() },
                 r#"{"cmd":"set_audio_target","target":"all"}"#,
+            ),
+            (
+                UiCmd::SetPeerPause { id: "1111222233334444".into(), paused: true },
+                r#"{"cmd":"set_peer_pause","id":"1111222233334444","paused":true}"#,
+            ),
+            (
+                UiCmd::ReconnectPeer { id: "1111222233334444".into(), addr: Some("192.168.1.20".into()) },
+                r#"{"cmd":"reconnect_peer","id":"1111222233334444","addr":"192.168.1.20"}"#,
+            ),
+            (
+                UiCmd::ForgetDisconnectedPeer { id: "1111222233334444".into() },
+                r#"{"cmd":"forget_disconnected_peer","id":"1111222233334444"}"#,
             ),
         ];
 

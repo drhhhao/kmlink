@@ -128,6 +128,7 @@ public protocol NetSessionDelegate: AnyObject, Sendable {
     func netDidReceiveClipText(fromNodeId: String, text: String)
     func netDidReceiveClipImage(fromNodeId: String, dib: Data, format: UInt32)
     func netDidReceiveClipForget(fromNodeId: String)
+    func netDidReceivePeerPause(fromNodeId: String, paused: Bool, rev: UInt64)
 }
 
 public extension NetSessionDelegate {
@@ -161,6 +162,7 @@ public extension NetSessionDelegate {
     func netDidReceiveClipText(fromNodeId: String, text: String) {}
     func netDidReceiveClipImage(fromNodeId: String, dib: Data, format: UInt32) {}
     func netDidReceiveClipForget(fromNodeId: String) {}
+    func netDidReceivePeerPause(fromNodeId: String, paused: Bool, rev: UInt64) {}
 }
 
 /// Full multi-session KML2 TCP + UDP encrypted mesh networking engine (up to 8 peers / 9 machines).
@@ -634,10 +636,12 @@ public final class NetEngine: @unchecked Sendable {
         sess?.enqueue(msg)
     }
 
-    public func broadcast(_ msg: Msg, requireCaps: UInt32 = 0, excludeNodeId: String? = nil) {
+    public func broadcast(_ msg: Msg, requireCaps: UInt32 = 0, excludeNodeId: String? = nil, skipPaused: Bool = false) {
+        let pausedSet = skipPaused ? (delegate?.currentConfig().pausedPeers ?? []) : []
         lock.lock()
         let targets = sessions.values.filter { s in
             if let ex = excludeNodeId, s.nodeId == ex { return false }
+            if skipPaused && pausedSet.contains(s.nodeId) { return false }
             if requireCaps != 0 && (s.caps & requireCaps) != requireCaps { return false }
             return true
         }
@@ -711,14 +715,15 @@ public final class NetEngine: @unchecked Sendable {
         return sent == pkt.count
     }
 
-    public func broadcastClipStream(format: UInt32, raw: Data) {
+    public func broadcastClipStream(format: UInt32, raw: Data, skipPaused: Bool = false) {
         guard !raw.isEmpty else { return }
         guard let compressed = RawDeflate.compress(raw, level: 1) else {
             kmlog("剪贴板压缩失败")
             return
         }
+        let pausedSet = skipPaused ? (delegate?.currentConfig().pausedPeers ?? []) : []
         lock.lock()
-        let targets = Array(sessions.values)
+        let targets = sessions.values.filter { !skipPaused || !pausedSet.contains($0.nodeId) }
         lock.unlock()
         for s in targets {
             s.enqueueClipStream(format: format, rawLen: UInt32(raw.count), compressed: compressed)
@@ -766,6 +771,24 @@ public final class NetEngine: @unchecked Sendable {
         lock.lock()
         gossipPeers.removeValue(forKey: nodeId)
         lock.unlock()
+    }
+
+    public func reconnectGossipPeer(nodeId: String, name: String, addr: String) {
+        let cleanId = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAddr = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.lock()
+        cfgDialNextAt.removeAll()
+        if !cleanId.isEmpty && !cleanAddr.isEmpty {
+            gossipPeers[cleanId] = GossipEntry(
+                nodeId: cleanId,
+                name: name.isEmpty ? cleanAddr : name,
+                addrs: [cleanAddr],
+                nextTryAt: Date(),
+                backoffSec: 2.0
+            )
+        }
+        lock.unlock()
+        wakeDialer()
     }
 
     public func notifyConfigChanged() {
@@ -1513,7 +1536,12 @@ public final class NetEngine: @unchecked Sendable {
         let peerNodeId = trimmedNodeId.isEmpty ? "legacy:\(peerIP)" : KMProto.sanitizeName(trimmedNodeId)
         let peerListenPort: UInt16 = rawListenPort > 0 ? rawListenPort : (isClient ? peerPort : cfg.port)
         let cleanName = KMProto.sanitizeName(rawName)
-        let resolvedSource = resolveSource(dialedSource: dialedSource, peerNodeId: peerNodeId, peerIP: peerIP, cfg: cfg)
+        let latestCfg = delegate?.currentConfig() ?? cfg
+        let resolvedSource = resolveSource(dialedSource: dialedSource, peerNodeId: peerNodeId, peerIP: peerIP, cfg: latestCfg)
+        if resolvedSource != "configured" && latestCfg.isPeerBlocked(nodeId: peerNodeId, addr: peerIP) {
+            kmlog("拒绝已手动断开的对端自动重连：\(cleanName) (\(peerIP), id=\(peerNodeId))")
+            return
+        }
 
         lock.lock()
         let sid = nextSessionId
@@ -1569,10 +1597,13 @@ public final class NetEngine: @unchecked Sendable {
         handleMessage(sess: sess, msg: firstMsg, clipRx: &clipRx)
 
         // Exchange multi-PC peer gossip right after Hello; send legacy Layout only to non-CAP_MULTI peers
+        if (peerCaps & KMProto.capPeerPause) != 0 {
+            sess.enqueue(.peerPause(paused: latestCfg.isPeerPaused(peerNodeId), rev: latestCfg.peerPauseRev(peerNodeId)))
+        }
         if (peerCaps & KMProto.capMulti) != 0 {
             broadcastGossipPeers()
         } else {
-            sess.enqueue(.layout(side: cfg.layout.side, offset: cfg.layout.offset, scale: cfg.layout.scale, rev: cfg.layout.rev))
+            sess.enqueue(.layout(side: latestCfg.layout.side, offset: latestCfg.layout.offset, scale: latestCfg.layout.scale, rev: latestCfg.layout.rev))
         }
 
         var disconnectReason = "连接关闭"
@@ -1775,6 +1806,7 @@ public final class NetEngine: @unchecked Sendable {
             for p in peerList {
                 let nid = KMProto.sanitizeName(p.nodeId.trimmingCharacters(in: .whitespacesAndNewlines))
                 if nid.isEmpty || nid == cfg.nodeId || p.addrs.isEmpty { continue }
+                if cfg.isPeerBlocked(nodeId: nid, addr: p.addrs.first ?? "") { continue }
                 if var existing = gossipPeers[nid] {
                     existing.name = KMProto.sanitizeName(p.name)
                     for a in p.addrs where !existing.addrs.contains(a) {
@@ -1852,6 +1884,10 @@ public final class NetEngine: @unchecked Sendable {
             let nowMs = KMConfig.nowMs()
             guard rev <= nowMs.saturatingAdding(Self.maxRevAheadMs) else { return }
             delegate?.netDidReceiveAudioRoute(nodeId: sess.nodeId, sid: sess.id, target: target, rev: rev)
+        case let .peerPause(paused, rev):
+            let nowMs = KMConfig.nowMs()
+            guard rev <= nowMs.saturatingAdding(Self.maxRevAheadMs) else { return }
+            delegate?.netDidReceivePeerPause(fromNodeId: sess.nodeId, paused: paused, rev: rev)
         case let .audioAck(playing):
             delegate?.netDidReceiveAudioAck(nodeId: sess.nodeId, sid: sess.id, playing: playing)
         case let .clipFiles(mid, count, bytes, tops, dirs, top, digest):
@@ -1871,7 +1907,7 @@ public final class NetEngine: @unchecked Sendable {
                 sess.enqueue(.clipForget)
             }
         case let .clipStart(id, format, rawLen):
-            guard let cfg = delegate?.currentConfig(), cfg.clipboard.enabled else {
+            guard let cfg = delegate?.currentConfig(), cfg.clipboard.enabled, !cfg.isPeerPaused(sess.nodeId) else {
                 clipRx.reset()
                 sess.enqueue(.clipForget)
                 return

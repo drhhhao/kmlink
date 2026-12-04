@@ -48,6 +48,42 @@ public struct PeerCfg: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public struct BlockedPeer: Codable, Equatable, Hashable, Sendable {
+    public var nodeId: String
+    public var name: String
+    public var addr: String
+    public var source: String
+    public var hidden: Bool
+
+    public init(
+        nodeId: String = "",
+        name: String = "",
+        addr: String = "",
+        source: String = "discovered",
+        hidden: Bool = false
+    ) {
+        self.nodeId = nodeId
+        self.name = name
+        self.addr = addr
+        self.source = source
+        self.hidden = hidden
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case nodeId = "node_id"
+        case name, addr, source, hidden
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.nodeId = try c.decodeIfPresent(String.self, forKey: .nodeId) ?? ""
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.addr = try c.decodeIfPresent(String.self, forKey: .addr) ?? ""
+        self.source = try c.decodeIfPresent(String.self, forKey: .source) ?? "discovered"
+        self.hidden = try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
+    }
+}
+
 public struct CanvasConfig: Codable, Equatable, Sendable {
     public var rev: UInt64
     public var nodes: [String: NodePos]
@@ -286,6 +322,9 @@ public struct KMConfig: Codable, Equatable, Sendable {
     public var audio: AudioConfig
     public var share: ShareConfig
     public var num: UInt8
+    public var pausedPeers: Set<String>
+    public var pausedPeerRevs: [String: UInt64]
+    public var blockedPeers: [BlockedPeer]
 
     public init(
         nodeId: String = KMConfig.newNodeId(),
@@ -300,7 +339,10 @@ public struct KMConfig: Codable, Equatable, Sendable {
         clipboard: ClipboardConfig = ClipboardConfig(),
         audio: AudioConfig = AudioConfig(),
         share: ShareConfig = ShareConfig(),
-        num: UInt8 = 0
+        num: UInt8 = 0,
+        pausedPeers: Set<String> = [],
+        pausedPeerRevs: [String: UInt64] = [:],
+        blockedPeers: [BlockedPeer] = []
     ) {
         let cleanNodeId = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.nodeId = cleanNodeId.isEmpty ? Self.newNodeId() : cleanNodeId
@@ -325,11 +367,17 @@ public struct KMConfig: Codable, Equatable, Sendable {
         self.audio = audio
         self.share = share
         self.num = num
+        self.pausedPeers = pausedPeers
+        self.pausedPeerRevs = pausedPeerRevs
+        self.blockedPeers = blockedPeers
     }
 
     private enum CodingKeys: String, CodingKey {
         case nodeId = "node_id"
         case name, port, peer, peers, key, layout, canvas, input, clipboard, audio, share, num
+        case pausedPeers = "paused_peers"
+        case pausedPeerRevs = "paused_peer_revs"
+        case blockedPeers = "blocked_peers"
     }
 
     public init(from decoder: Decoder) throws {
@@ -363,6 +411,66 @@ public struct KMConfig: Codable, Equatable, Sendable {
         self.audio = aud
         self.share = try c.decodeIfPresent(ShareConfig.self, forKey: .share) ?? ShareConfig()
         self.num = try c.decodeIfPresent(UInt8.self, forKey: .num) ?? 0
+        self.pausedPeers = try c.decodeIfPresent(Set<String>.self, forKey: .pausedPeers) ?? []
+        self.pausedPeerRevs = try c.decodeIfPresent([String: UInt64].self, forKey: .pausedPeerRevs) ?? [:]
+        self.blockedPeers = try c.decodeIfPresent([BlockedPeer].self, forKey: .blockedPeers) ?? []
+    }
+
+    public func isPeerPaused(_ id: String) -> Bool {
+        let clean = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !clean.isEmpty && pausedPeers.contains(clean)
+    }
+
+    public func peerPauseRev(_ id: String) -> UInt64 {
+        let clean = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return pausedPeerRevs[clean] ?? 0
+    }
+
+    public mutating func setPeerPaused(id: String, paused: Bool, rev: UInt64) {
+        let clean = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        if paused {
+            pausedPeers.insert(clean)
+        } else {
+            pausedPeers.remove(clean)
+        }
+        pausedPeerRevs[clean] = rev
+    }
+
+    public func isPeerBlocked(nodeId: String, addr: String = "") -> Bool {
+        let nid = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ":").first.map(String.init) ?? ""
+        for b in blockedPeers {
+            if !nid.isEmpty && !b.nodeId.isEmpty && b.nodeId == nid {
+                return true
+            }
+            if nid.isEmpty && !host.isEmpty && b.nodeId.isEmpty {
+                let bh = b.addr.split(separator: ":").first.map(String.init) ?? b.addr
+                if !bh.isEmpty && bh.lowercased() == host.lowercased() {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    public mutating func unblockPeer(nodeId: String, addr: String = "") {
+        let nid = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawAddr = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = rawAddr.split(separator: ":").first.map(String.init) ?? ""
+        blockedPeers.removeAll { b in
+            if !nid.isEmpty && !b.nodeId.isEmpty && b.nodeId == nid {
+                return true
+            }
+            if !rawAddr.isEmpty && !b.addr.isEmpty {
+                let bh = b.addr.split(separator: ":").first.map(String.init) ?? b.addr
+                if b.addr.lowercased() == rawAddr.lowercased() || (!host.isEmpty && bh.lowercased() == host.lowercased()) {
+                    return true
+                }
+            }
+            return false
+        }
     }
 
     public var keyBytes: Data? {

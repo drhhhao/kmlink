@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getSnapshot, onSnapshot, resetMockState, sendCommand } from "../api";
+import { allContactSeams, getPauseSummary } from "../geom";
 
 function setMockQuery(search: string): void {
   const fakeWindow = {
@@ -147,5 +148,71 @@ describe("multi-PC browser mock & UiCmd handlers", () => {
 
     expect(listener).toHaveBeenCalled();
     unlisten();
+  });
+
+  it("handles set_peer_pause, remove_peer -> disconnected_peers, reconnect_peer, forget_disconnected_peer, and paused seams", async () => {
+    setMockQuery("?state=multi3");
+    const init = await getSnapshot();
+    expect(init.peers).toHaveLength(2);
+    expect(init.disconnected_peers).toEqual([]);
+
+    const [p2, p3] = init.peers!;
+
+    // 1. Pause single peer p3: partialPaused = true, p2 stays active
+    const pausedRes = await sendCommand({ cmd: "set_peer_pause", id: p3.id, paused: true });
+    expect(pausedRes.ok).toBe(true);
+    const s1 = pausedRes.snapshot!;
+    const sum1 = getPauseSummary(s1);
+    expect(sum1.partialPaused).toBe(true);
+    expect(sum1.effectivePaused).toBe(false);
+    expect(sum1.pausedConnCount).toBe(1);
+    expect(sum1.activeConnCount).toBe(1);
+
+    // SpacePage seam helper marks p3 <-> local seam as paused while keeping p2 <-> local active
+    const seams = allContactSeams([
+      {
+        id: s1.local_id!,
+        x: 0,
+        y: 0,
+        scale: 1,
+        monitors: s1.local_monitors,
+        connected: true,
+        paused: s1.paused,
+      },
+      ...s1.peers!.map((p) => ({
+        id: p.id,
+        x: p.pos.x,
+        y: p.pos.y,
+        scale: p.pos.scale,
+        monitors: p.monitors,
+        connected: p.connected,
+        paused: Boolean(s1.paused || p.paused),
+      })),
+    ]);
+    const seamP2 = seams.find((sm) => sm.aId === p2.id || sm.bId === p2.id);
+    const seamP3 = seams.find((sm) => sm.aId === p3.id || sm.bId === p3.id);
+    expect(Boolean(seamP2?.paused)).toBe(false);
+    expect(seamP3?.paused).toBe(true);
+
+    // 2. Manually disconnect p3 via remove_peer: moves to disconnected_peers (Option A recovery strip)
+    const rmRes = await sendCommand({ cmd: "remove_peer", id: p3.id });
+    expect(rmRes.ok).toBe(true);
+    expect(rmRes.snapshot!.peers).toHaveLength(1);
+    expect(rmRes.snapshot!.disconnected_peers).toHaveLength(1);
+    expect(rmRes.snapshot!.disconnected_peers![0].id).toBe(p3.id);
+    expect(rmRes.snapshot!.disconnected_peers![0].name).toBe(p3.name);
+
+    // 3. Reconnect p3 from recovery strip: restores peer and clears disconnected_peers
+    const reconnRes = await sendCommand({ cmd: "reconnect_peer", id: p3.id });
+    expect(reconnRes.ok).toBe(true);
+    expect(reconnRes.snapshot!.disconnected_peers).toHaveLength(0);
+    expect(reconnRes.snapshot!.peers).toHaveLength(2);
+    expect(reconnRes.snapshot!.peers!.find((p) => p.id === p3.id)?.connected).toBe(true);
+
+    // 4. Disconnect again and forget_disconnected_peer: hides from recovery strip
+    await sendCommand({ cmd: "remove_peer", id: p3.id });
+    const forgetRes = await sendCommand({ cmd: "forget_disconnected_peer", id: p3.id });
+    expect(forgetRes.ok).toBe(true);
+    expect(forgetRes.snapshot!.disconnected_peers).toHaveLength(0);
   });
 });

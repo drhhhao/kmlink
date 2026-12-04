@@ -35,8 +35,10 @@ pub const CAP_SHARE: u32 = 8;
 pub const CAP_FILES: u32 = 16;
 /// Hello.caps：支持多机互联（Peers / Canvas / AudioRoute，node_id）。
 pub const CAP_MULTI: u32 = 32;
+/// Hello.caps：支持单台对端指定暂停双向同步（PeerPause）。
+pub const CAP_PEER_PAUSE: u32 = 64;
 /// 本机支持的能力。
-pub const CAPS: u32 = CAP_KBD | CAP_AUDIO | CAP_UPDATE | CAP_SHARE | CAP_FILES | CAP_MULTI;
+pub const CAPS: u32 = CAP_KBD | CAP_AUDIO | CAP_UPDATE | CAP_SHARE | CAP_FILES | CAP_MULTI | CAP_PEER_PAUSE;
 /// 同时活跃的对端上限（共 9 台电脑）。
 pub const MAX_PEERS: usize = 8;
 /// TCP 握手魔数（KML2：握手带 X25519 临时公钥）。
@@ -200,6 +202,8 @@ pub enum Msg {
     Canvas { rev: u64, nodes: BTreeMap<String, NodePos> },
     /// 多机声音路由目标（"off" | "all" | "<node_id>"，LWW 同步）：只发给带 CAP_MULTI 的对端。
     AudioRoute { target: String, rev: u64 },
+    /// 单台对端指定暂停双向同步（仅作用于本条会话两端，不影响网格内其余电脑）：只发给带 CAP_PEER_PAUSE 的对端。
+    PeerPause { paused: bool, rev: u64 },
 }
 
 /// UDP 明文。

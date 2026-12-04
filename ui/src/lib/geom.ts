@@ -275,6 +275,7 @@ export interface CanvasNode {
   scale: number;
   monitors: MonitorInfo[];
   connected?: boolean;
+  paused?: boolean;
   num?: number;
   name?: string;
 }
@@ -291,6 +292,7 @@ export interface PairSeam extends ContactSeam {
   aId: string;
   bId: string;
   live: boolean;
+  paused?: boolean;
 }
 
 export function padNodeNum(num: number): string {
@@ -597,6 +599,7 @@ export function allContactSeams(nodes: CanvasNode[], seamTol = SEAM_TOL): PairSe
       const a = prepared[i];
       const b = prepared[j];
       const live = a.node.connected !== false && b.node.connected !== false;
+      const paused = live && Boolean(a.node.paused || b.node.paused);
 
       // A 在左、B 在右
       if (Math.abs(a.b.r - b.b.l) <= seamTol) {
@@ -611,6 +614,7 @@ export function allContactSeams(nodes: CanvasNode[], seamTol = SEAM_TOL): PairSe
             line: (a.b.r + b.b.l) / 2,
             segments,
             live,
+            ...(paused ? { paused: true } : {}),
           });
           continue;
         }
@@ -629,6 +633,7 @@ export function allContactSeams(nodes: CanvasNode[], seamTol = SEAM_TOL): PairSe
             line: (b.b.r + a.b.l) / 2,
             segments,
             live,
+            ...(paused ? { paused: true } : {}),
           });
           continue;
         }
@@ -647,6 +652,7 @@ export function allContactSeams(nodes: CanvasNode[], seamTol = SEAM_TOL): PairSe
             line: (a.b.b + b.b.t) / 2,
             segments,
             live,
+            ...(paused ? { paused: true } : {}),
           });
           continue;
         }
@@ -665,6 +671,7 @@ export function allContactSeams(nodes: CanvasNode[], seamTol = SEAM_TOL): PairSe
             line: (b.b.b + a.b.t) / 2,
             segments,
             live,
+            ...(paused ? { paused: true } : {}),
           });
         }
       }
@@ -961,6 +968,45 @@ export function getConnectedCount(snap: AppSnapshot): number {
     return snap.peers.filter((p) => p.connected).length;
   }
   return snap.connected ? 1 : 0;
+}
+
+export interface PauseSummary {
+  peers: PeerSnapshot[];
+  connPeers: PeerSnapshot[];
+  connCount: number;
+  anyConnected: boolean;
+  isMulti: boolean;
+  pausedConnCount: number;
+  activeConnCount: number;
+  allConnPeersPaused: boolean;
+  effectivePaused: boolean;
+  partialPaused: boolean;
+}
+
+/** 统一计算全局暂停与单设备指定暂停的汇总态，供顶栏 / 侧栏 / 托盘 / 连接页 / 空间页共享。 */
+export function getPauseSummary(snap: AppSnapshot): PauseSummary {
+  const peers = normalizePeers(snap);
+  const connPeers = peers.filter((p) => p.connected);
+  const connCount = getConnectedCount(snap);
+  const anyConnected = connCount > 0 || snap.connected;
+  const isMulti = peers.length >= 2;
+  const pausedConnCount = connPeers.filter((p) => Boolean(p.paused)).length;
+  const activeConnCount = Math.max(0, connCount - pausedConnCount);
+  const allConnPeersPaused = connPeers.length > 0 && pausedConnCount === connPeers.length;
+  const effectivePaused = snap.paused || allConnPeersPaused;
+  const partialPaused = !snap.paused && pausedConnCount > 0 && pausedConnCount < connPeers.length;
+  return {
+    peers,
+    connPeers,
+    connCount,
+    anyConnected,
+    isMulti,
+    pausedConnCount,
+    activeConnCount,
+    allConnPeersPaused,
+    effectivePaused,
+    partialPaused,
+  };
 }
 
 export interface AudioTargetOption {
