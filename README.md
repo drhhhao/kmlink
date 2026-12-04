@@ -55,7 +55,7 @@ cargo build --release --locked
 
 ## 与 macOS 互通
 
-可直接从 GitHub Releases 下载预构建的 `kmlink-v0.2.2-macos-arm64.zip` 解压拖入 `/Applications`，或在 Mac 上从源码编译打包：
+可直接从 GitHub Releases 下载预构建的 `kmlink-v0.2.2-macos-arm64.dmg` 安装包，双击打开将 `KMLink.app` 拖入 `Applications`，或在 Mac 上从源码编译打包：
 
 1. 从源码编译打包并安装：
    ```bash

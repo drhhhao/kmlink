@@ -40,7 +40,7 @@
 ## 2. 安装或从源码打包
 
 ### 方式一：直接下载预构建版本（Apple Silicon）
-从 GitHub Releases 下载 `kmlink-v0.2.2-macos-arm64.zip`，解压后将 `KMLink.app` 拖入 `/Applications` 并打开即可（若首次启动提示未签名开发者，请在「系统设置 → 隐私与安全性」点「仍要打开」，或右键应用选择「打开」）。
+从 GitHub Releases 下载 `kmlink-v0.2.2-macos-arm64.dmg` 安装包，双击挂载后将 `KMLink.app` 拖入 `Applications` 即可安装（若首次启动提示未签名开发者，请在「系统设置 → 隐私与安全性」点「仍要打开」，或右键应用选择「打开」）。
 
 ### 方式二：在 macOS 上自行编译与打包
 需要系统已安装 Xcode Command Line Tools（Swift 6+，无需完整 Xcode.app）和 Node.js（用于构建与 Windows 共用的 `ui/` React 前端；若已有预构建的 `ui/dist`，可给 `bundle.sh` 传入 `--skip-ui-build`）：

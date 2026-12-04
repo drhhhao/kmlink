@@ -70,11 +70,7 @@ jobs:
       - name: Package Windows
         shell: pwsh
         run: |
-          $ver = "${{ steps.ver.outputs.version }}"
-          $name = "kmlink-v$ver-windows-x64"
-          New-Item -ItemType Directory -Force "stage/$name", "release-out" | Out-Null
-          Copy-Item target/release/kmlink.exe, README.md, LICENSE "stage/$name/"
-          Compress-Archive -Path "stage/$name/*" -DestinationPath "release-out/$name.zip" -Force
+          New-Item -ItemType Directory -Force "release-out" | Out-Null
           Copy-Item target/release/kmlink.exe "release-out/kmlink.exe"
           Get-ChildItem release-out | Format-Table Name, Length
 
@@ -146,8 +142,9 @@ jobs:
           fi
           codesign --verify --deep --strict --verbose=2 "$app"
           mkdir -p release-out
-          zip_path="$PWD/release-out/kmlink-v${ver}-macos-arm64.zip"
-          (cd macos/dist && ditto -c -k --sequesterRsrc --keepParent KMLink.app "$zip_path")
+          dmg_path="$PWD/release-out/kmlink-v${ver}-macos-arm64.dmg"
+          bash macos/scripts/dmg.sh "$app" "$dmg_path"
+          hdiutil verify "$dmg_path"
           ls -lh release-out/
 
       - uses: actions/upload-artifact@v4
@@ -171,13 +168,11 @@ jobs:
         run: |
           set -euo pipefail
           ver="${{ needs.windows.outputs.version }}"
-          win_zip="kmlink-v${ver}-windows-x64.zip"
-          mac_zip="kmlink-v${ver}-macos-arm64.zip"
+          mac_dmg="kmlink-v${ver}-macos-arm64.dmg"
           cd release-assets
           test -f kmlink.exe
-          test -f "$win_zip"
-          test -f "$mac_zip"
-          LC_ALL=C sha256sum kmlink.exe "$win_zip" "$mac_zip" > SHA256SUMS.txt
+          test -f "$mac_dmg"
+          LC_ALL=C sha256sum kmlink.exe "$mac_dmg" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
@@ -197,8 +192,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             "release-assets/kmlink.exe" \
-            "release-assets/kmlink-v${ver}-windows-x64.zip" \
-            "release-assets/kmlink-v${ver}-macos-arm64.zip" \
+            "release-assets/kmlink-v${ver}-macos-arm64.dmg" \
             "release-assets/SHA256SUMS.txt" \
             --title "kmlink $GITHUB_REF_NAME" \
             --generate-notes
