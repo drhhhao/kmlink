@@ -41,26 +41,95 @@ public struct FileManifest: Codable, Equatable, Sendable {
         items.filter { !$0.p.contains("\\") }
     }
 
-    /// Deterministic echo-suppression digest (SHA256 truncated to UInt64 over sorted lowercase items).
+    /// Deterministic echo-suppression digest matching Rust `std::hash::DefaultHasher` (SipHash-1-3(0,0))
+    /// over `"kmlink files"` and sorted `(p.lowercased(), size, mtime)` tuples.
     public func digest() -> UInt64 {
-        let sorted = items
+        let sorted: [(p: String, s: UInt64, m: UInt64)] = items
             .map { ($0.p.lowercased(), $0.d ? UInt64(0) : $0.s, $0.d ? UInt64(0) : $0.m) }
-            .sorted { $0.0 < $1.0 }
-        var hasher = SHA256()
-        hasher.update(data: Data("kmlink files".utf8))
+            .sorted { a, b in
+                if a.p != b.p {
+                    return a.p.utf8.lexicographicallyPrecedes(b.p.utf8)
+                }
+                if a.s != b.s { return a.s < b.s }
+                return a.m < b.m
+            }
+        var buf = Data()
+        buf.reserveCapacity(32 + sorted.count * 32)
+        buf.append(contentsOf: "kmlink files".utf8)
+        buf.append(0xff)
+        appendU64LE(&buf, UInt64(sorted.count))
         for (p, s, m) in sorted {
-            hasher.update(data: Data(p.utf8))
-            var sv = s.littleEndian
-            var mv = m.littleEndian
-            withUnsafeBytes(of: &sv) { hasher.update(data: Data($0)) }
-            withUnsafeBytes(of: &mv) { hasher.update(data: Data($0)) }
+            buf.append(contentsOf: p.utf8)
+            buf.append(0xff)
+            appendU64LE(&buf, s)
+            appendU64LE(&buf, m)
         }
-        let d = Data(hasher.finalize())
-        return d.withUnsafeBytes { ptr in
-            var v: UInt64 = 0
-            memcpy(&v, ptr.baseAddress!, 8)
-            return UInt64(littleEndian: v)
+        return Self.sipHash13(buf)
+    }
+
+    @inline(__always)
+    private static func rotl64(_ x: UInt64, _ b: UInt64) -> UInt64 {
+        (x &<< b) | (x &>> (64 &- b))
+    }
+
+    private static func sipHash13(_ data: Data) -> UInt64 {
+        var v0: UInt64 = 0x736f_6d65_7073_6575
+        var v1: UInt64 = 0x646f_7261_6e64_6f6d
+        var v2: UInt64 = 0x6c79_6765_6e65_7261
+        var v3: UInt64 = 0x7465_6462_7974_6573
+
+        @inline(__always)
+        func sipRound() {
+            v0 = v0 &+ v1
+            v1 = rotl64(v1, 13)
+            v1 ^= v0
+            v0 = rotl64(v0, 32)
+            v2 = v2 &+ v3
+            v3 = rotl64(v3, 16)
+            v3 ^= v2
+            v0 = v0 &+ v3
+            v3 = rotl64(v3, 21)
+            v3 ^= v0
+            v2 = v2 &+ v1
+            v1 = rotl64(v1, 17)
+            v1 ^= v2
+            v2 = rotl64(v2, 32)
         }
+
+        let n = data.count
+        let fullBlocks = n / 8
+        var processedTail = false
+        data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for i in 0..<fullBlocks {
+                var m: UInt64 = 0
+                memcpy(&m, base.advanced(by: i * 8), 8)
+                m = UInt64(littleEndian: m)
+                v3 ^= m
+                sipRound()
+                v0 ^= m
+            }
+            var b = (UInt64(n) & 0xff) << 56
+            let remStart = fullBlocks * 8
+            for j in 0..<(n - remStart) {
+                b |= UInt64(base[remStart + j]) << UInt64(8 * j)
+            }
+            v3 ^= b
+            sipRound()
+            v0 ^= b
+            processedTail = true
+        }
+        if !processedTail {
+            let b: UInt64 = 0
+            v3 ^= b
+            sipRound()
+            v0 ^= b
+        }
+        v2 ^= 0xff
+        sipRound()
+        sipRound()
+        sipRound()
+        return v0 ^ v1 ^ v2 ^ v3
     }
 
     public func summary(mid: Data) -> FileSummary {
@@ -208,8 +277,18 @@ public enum FileScanner {
         }
 
         func pushItem(rel: String, url: URL, isDir: Bool, size: UInt64, mtime: UInt64, hidden: Bool) -> Bool {
-            guard items.count < FileTransferUtil.maxItems, Date() < deadline else { return false }
-            guard rel.utf16.count <= FileTransferUtil.maxPathUnits else { return false }
+            guard items.count < FileTransferUtil.maxItems else {
+                kmlog("文件：选中文件数量超过上限（\(FileTransferUtil.maxItems) 项），跳过同步")
+                return false
+            }
+            guard Date() < deadline else {
+                kmlog("文件：扫描目录超时，跳过同步")
+                return false
+            }
+            guard rel.utf16.count <= FileTransferUtil.maxPathUnits else {
+                kmlog("文件：路径过长（> \(FileTransferUtil.maxPathUnits) 字符），跳过同步：\(rel)")
+                return false
+            }
             let attrs: UInt32 = hidden ? 0x2 : 0
             items.append(FileManifestItem(p: rel, s: isDir ? 0 : size, m: isDir ? 0 : mtime, a: attrs, d: isDir))
             paths.append(url)
@@ -221,17 +300,24 @@ public enum FileScanner {
                 at: dirURL,
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .isHiddenKey],
                 options: []
-            ) else { return false }
+            ) else {
+                kmlog("文件：无法读取目录内容，跳过同步：\(dirURL.path)")
+                return false
+            }
 
             var subdirs: [(String, URL, Bool)] = []
             for child in children {
                 guard let rv = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .isHiddenKey]) else {
+                    kmlog("文件：无法读取文件属性，跳过同步：\(child.path)")
                     return false
                 }
                 if rv.isSymbolicLink == true { continue }
-                let name = child.lastPathComponent
-                if name == ".DS_Store" { continue }
-                guard FileTransferUtil.componentOK(name) else { return false }
+                let name = child.lastPathComponent.precomposedStringWithCanonicalMapping
+                if name == ".DS_Store" || name == "Icon\r" { continue }
+                guard FileTransferUtil.componentOK(name) else {
+                    kmlog("文件：目录包含 Windows 不支持的文件名「\(name)」，跳过同步")
+                    return false
+                }
                 let childRel = "\(rel)\\\(name)"
                 let hidden = rv.isHidden == true
                 if rv.isDirectory == true {
@@ -249,14 +335,21 @@ public enum FileScanner {
             return true
         }
 
-        for top in topURLs {
+        for rawTop in topURLs {
+            let nsTop = rawTop as NSURL
+            let top = nsTop.isFileReferenceURL() ? (nsTop.filePathURL ?? rawTop) : rawTop
             guard top.isFileURL else { continue }
             guard let rv = try? top.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .isHiddenKey]) else {
+                kmlog("文件：无法读取文件属性，跳过同步：\(top.path)")
                 return nil
             }
             if rv.isSymbolicLink == true { continue }
-            let rawName = top.lastPathComponent
-            guard FileTransferUtil.componentOK(rawName) else { return nil }
+            let rawName = top.lastPathComponent.precomposedStringWithCanonicalMapping
+            if rawName == ".DS_Store" || rawName == "Icon\r" { continue }
+            guard FileTransferUtil.componentOK(rawName) else {
+                kmlog("文件：文件名「\(rawName)」含 Windows 不支持的字符或保留名，跳过同步")
+                return nil
+            }
             let isDir = rv.isDirectory == true
             var useName = rawName
             var dup = 1
@@ -275,7 +368,10 @@ public enum FileScanner {
             }
         }
 
-        guard !items.isEmpty else { return nil }
+        guard !items.isEmpty else {
+            kmlog("文件：选中项无可同步的普通文件或文件夹（已忽略符号链接与系统元数据），跳过同步")
+            return nil
+        }
         let man = FileManifest(items: items)
         guard FileTransferUtil.validate(man) else { return nil }
         return Scanned(manifest: man, urls: paths)
@@ -569,6 +665,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         var mainSess: MainSess
         let connCond = NSCondition()
         var activeConn: FileConn?
+        var connInstalledAt: Date?
 
         init(mainSess: MainSess) {
             self.nodeId = mainSess.nodeId
@@ -579,6 +676,7 @@ public final class FileTransferEngine: @unchecked Sendable {
             connCond.lock()
             let c = activeConn
             activeConn = nil
+            connInstalledAt = nil
             connCond.broadcast()
             connCond.unlock()
             if let c {
@@ -586,6 +684,12 @@ public final class FileTransferEngine: @unchecked Sendable {
                 kmlog("文件[\(nodeId)]：关闭文件通道（\(reason)）")
             }
         }
+    }
+
+    private struct CancelKey: Hashable, Sendable {
+        let connId: UInt64
+        let rid: UInt32
+        let mid: Data
     }
 
     private struct FileErrCode: Error, Sendable {
@@ -628,6 +732,7 @@ public final class FileTransferEngine: @unchecked Sendable {
     private var offers: [LocalOffer] = []
     private var listWaiters: [UInt32: ListWaiter] = [:]
     private var blockWaiters: [UInt32: BlockWaiter] = [:]
+    private var cancelledServes: Set<CancelKey> = []
 
     private var pendingOffer: (sourceNodeId: String, summary: FileSummary)?
     private var fetchCancelled = false
@@ -744,6 +849,7 @@ public final class FileTransferEngine: @unchecked Sendable {
     }
 
     /// Called when peer `nodeId` sends Msg::FileDial (we are the main session client -> dial KMLF!).
+    /// If our cached file connection is older than 1.5s, treat it as stale/half-open and force a redial.
     public func handleFileDial(nodeId: String, sid: UInt64) {
         lock.lock()
         let link = links[nodeId]
@@ -751,10 +857,25 @@ public final class FileTransferEngine: @unchecked Sendable {
         lock.unlock()
         guard let link, let sess, sess.sid == sid, sess.isClient else { return }
 
+        var staleConn: FileConn?
         link.connCond.lock()
-        let alive = link.activeConn?.isAlive() == true
+        if let c = link.activeConn, c.isAlive() {
+            let age = link.connInstalledAt.map { Date().timeIntervalSince($0) } ?? 999.0
+            if age < 1.5 {
+                link.connCond.unlock()
+                return
+            }
+            staleConn = c
+            link.activeConn = nil
+            link.connInstalledAt = nil
+            link.connCond.broadcast()
+        }
         link.connCond.unlock()
-        guard !alive else { return }
+
+        if let staleConn {
+            kmlog("文件[\(nodeId)]：收到对端重拨请求，关闭疑似半开的旧文件通道")
+            staleConn.close()
+        }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = self?.dialFileConn(link: link, sess: sess)
@@ -990,6 +1111,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         link.connCond.lock()
         let old = link.activeConn
         link.activeConn = conn
+        link.connInstalledAt = Date()
         link.connCond.broadcast()
         link.connCond.unlock()
         old?.close()
@@ -1047,8 +1169,8 @@ public final class FileTransferEngine: @unchecked Sendable {
                     serveListReq(conn: conn, rid: rid, mid: mid)
                 case let .req(rid, mid, index, offset, reqLen):
                     serveDataReq(conn: conn, rid: rid, mid: mid, index: index, offset: offset, len: reqLen)
-                case .cancel:
-                    break
+                case let .cancel(rid, mid):
+                    markServeCancelled(connId: conn.id, rid: rid, mid: mid)
                 case let .list(rid, seq, last, z):
                     handleListChunk(rid: rid, seq: seq, last: last, z: z)
                 case let .data(rid, offset, bytes):
@@ -1075,6 +1197,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                 wasCurrent = true
                 c = link.activeConn
                 link.activeConn = nil
+                link.connInstalledAt = nil
                 link.connCond.broadcast()
             }
             link.connCond.unlock()
@@ -1083,6 +1206,7 @@ public final class FileTransferEngine: @unchecked Sendable {
 
         // Wake any pending fetch waiters tied to this lost connection
         lock.lock()
+        cancelledServes = cancelledServes.filter { $0.connId != id }
         for (_, w) in listWaiters where w.connId == id {
             if w.result == nil {
                 w.result = .failure(FileErrCode(code: FileFrame.errRead))
@@ -1137,6 +1261,22 @@ public final class FileTransferEngine: @unchecked Sendable {
         }
     }
 
+    private func markServeCancelled(connId: UInt64, rid: UInt32, mid: Data) {
+        lock.lock()
+        if cancelledServes.count > 256 {
+            cancelledServes.removeAll(keepingCapacity: true)
+        }
+        cancelledServes.insert(CancelKey(connId: connId, rid: rid, mid: mid))
+        lock.unlock()
+    }
+
+    private func isServeCancelled(connId: UInt64, rid: UInt32, mid: Data) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelledServes.contains(CancelKey(connId: connId, rid: rid, mid: mid))
+            || cancelledServes.contains(CancelKey(connId: connId, rid: 0, mid: mid))
+    }
+
     private func serveDataReq(conn: FileConn, rid: UInt32, mid: Data, index: UInt32, offset: UInt64, len: UInt32) {
         let target: (url: URL, item: FileManifestItem)? = {
             lock.lock()
@@ -1158,7 +1298,8 @@ public final class FileTransferEngine: @unchecked Sendable {
             return
         }
 
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
             guard let fh = try? FileHandle(forReadingFrom: url) else {
                 conn.sendCtl(.err(rid: rid, code: FileManager.default.fileExists(atPath: url.path) ? FileFrame.errRead : FileFrame.errGone))
                 return
@@ -1169,6 +1310,9 @@ public final class FileTransferEngine: @unchecked Sendable {
                 var curOff = offset
                 let end = offset + UInt64(len)
                 while curOff < end {
+                    if self.isServeCancelled(connId: conn.id, rid: rid, mid: mid) || !conn.isAlive() {
+                        return
+                    }
                     let want = Int(min(UInt64(FileTransferUtil.blockSize), end - curOff))
                     guard let chunk = try fh.read(upToCount: want), chunk.count == want else {
                         conn.sendCtl(.err(rid: rid, code: FileFrame.errChanged))
@@ -1205,19 +1349,67 @@ public final class FileTransferEngine: @unchecked Sendable {
         return fetchCancelled || fetchGen != gen
     }
 
+    private func closeConnIfMatching(nodeId: String, connId: UInt64, reason: String) {
+        lock.lock()
+        let link = links[nodeId]
+        lock.unlock()
+        guard let link else { return }
+        var toClose: FileConn?
+        link.connCond.lock()
+        if link.activeConn?.id == connId {
+            toClose = link.activeConn
+            link.activeConn = nil
+            link.connInstalledAt = nil
+            link.connCond.broadcast()
+        }
+        link.connCond.unlock()
+        if let toClose {
+            kmlog("文件[\(nodeId)]：重置文件通道（\(reason)）")
+            toClose.close()
+        }
+    }
+
+    private static func isPermanentFileError(_ code: UInt8) -> Bool {
+        code == FileFrame.errGone || code == FileFrame.errChanged || code == FileFrame.errExpired || code == FileFrame.errBadReq
+    }
+
     private func runFetch(sourceNodeId: String, summary: FileSummary, gen: UInt64) {
         guard let mid = FileTransferUtil.parseMid(summary.mid) else { return }
         onProgressChanged?(FileProgress(label: summary.displayLabel, doneBytes: 0, totalBytes: summary.bytes, active: true))
 
-        guard let conn = ensureFileConn(nodeId: sourceNodeId, timeoutSec: 10.0) else {
-            kmlog("文件[\(sourceNodeId)]：建立 KMLF 连接失败")
-            onProgressChanged?(nil)
-            return
-        }
-        guard !isFetchCancelled(gen: gen) else { return }
+        var fetchedManifest: FileManifest?
+        for attempt in 1...3 {
+            if isFetchCancelled(gen: gen) {
+                onProgressChanged?(nil)
+                return
+            }
+            guard let conn = ensureFileConn(nodeId: sourceNodeId, timeoutSec: 10.0) else {
+                if attempt == 3 {
+                    kmlog("文件[\(sourceNodeId)]：建立 KMLF 连接失败")
+                    onProgressChanged?(nil)
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+                continue
+            }
+            guard !isFetchCancelled(gen: gen) else { return }
 
-        guard let manifest = fetchManifest(conn: conn, mid: mid) else {
-            kmlog("文件[\(sourceNodeId)]：拉取对端清单失败")
+            switch fetchManifest(conn: conn, mid: mid) {
+            case let .success(man):
+                fetchedManifest = man
+            case let .failure(err):
+                if Self.isPermanentFileError(err.code) || attempt == 3 {
+                    kmlog("文件[\(sourceNodeId)]：拉取对端清单失败（code=\(err.code)）")
+                    onProgressChanged?(nil)
+                    return
+                }
+                closeConnIfMatching(nodeId: sourceNodeId, connId: conn.id, reason: "拉清单重试 \(attempt)/3")
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            if fetchedManifest != nil { break }
+        }
+
+        guard let manifest = fetchedManifest else {
             onProgressChanged?(nil)
             return
         }
@@ -1280,17 +1472,39 @@ public final class FileTransferEngine: @unchecked Sendable {
                     break
                 }
                 let want = UInt32(min(UInt64(reqChunk), item.s - off))
-                let chunkOK: Bool = autoreleasepool {
-                    guard let curConn = ensureFileConn(nodeId: sourceNodeId, timeoutSec: 10.0),
-                          let block = fetchBlock(conn: curConn, mid: mid, index: UInt32(index), offset: off, len: want) else {
-                        return false
+                var chunkOK = false
+                for attempt in 1...3 {
+                    if isFetchCancelled(gen: gen) { break }
+                    let outcome: Result<Data, FileErrCode> = autoreleasepool {
+                        guard let curConn = ensureFileConn(nodeId: sourceNodeId, timeoutSec: 10.0) else {
+                            return .failure(FileErrCode(code: FileFrame.errRead))
+                        }
+                        let res = fetchBlock(conn: curConn, mid: mid, index: UInt32(index), offset: off, len: want)
+                        if case let .failure(err) = res, !Self.isPermanentFileError(err.code) {
+                            closeConnIfMatching(nodeId: sourceNodeId, connId: curConn.id, reason: "分块重试 \(attempt)/3")
+                        }
+                        return res
                     }
-                    do {
-                        try fh.write(contentsOf: block)
-                        return true
-                    } catch {
-                        return false
+                    switch outcome {
+                    case let .success(block):
+                        do {
+                            try fh.write(contentsOf: block)
+                            chunkOK = true
+                        } catch {
+                            chunkOK = false
+                        }
+                    case let .failure(err):
+                        if Self.isPermanentFileError(err.code) {
+                            kmlog("文件：对端返回不可恢复错误（code=\(err.code)，\(item.p)）")
+                            chunkOK = false
+                            break
+                        }
+                        if attempt < 3 {
+                            Thread.sleep(forTimeInterval: 0.25)
+                            continue
+                        }
                     }
+                    break
                 }
                 if !chunkOK {
                     fileOK = false
@@ -1330,7 +1544,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         return nextRid
     }
 
-    private func fetchManifest(conn: FileConn, mid: Data) -> FileManifest? {
+    private func fetchManifest(conn: FileConn, mid: Data) -> Result<FileManifest, FileErrCode> {
         let rid = allocRid()
         let waiter = ListWaiter(connId: conn.id)
         lock.lock()
@@ -1344,16 +1558,22 @@ public final class FileTransferEngine: @unchecked Sendable {
         let done = listWaiters.removeValue(forKey: rid)
         lock.unlock()
 
-        guard waitRes == .success, let res = done?.result, case let .success(compressed) = res else {
-            return nil
+        guard waitRes == .success, let res = done?.result else {
+            return .failure(FileErrCode(code: FileFrame.errRead))
         }
-        guard let raw = inflateDynamic(compressed, maxLen: FileTransferUtil.maxListRaw) else {
-            return nil
+        switch res {
+        case let .failure(err):
+            return .failure(err)
+        case let .success(compressed):
+            guard let raw = inflateDynamic(compressed, maxLen: FileTransferUtil.maxListRaw),
+                  let manifest = try? JSONDecoder().decode(FileManifest.self, from: raw) else {
+                return .failure(FileErrCode(code: FileFrame.errBadReq))
+            }
+            return .success(manifest)
         }
-        return try? JSONDecoder().decode(FileManifest.self, from: raw)
     }
 
-    private func fetchBlock(conn: FileConn, mid: Data, index: UInt32, offset: UInt64, len: UInt32) -> Data? {
+    private func fetchBlock(conn: FileConn, mid: Data, index: UInt32, offset: UInt64, len: UInt32) -> Result<Data, FileErrCode> {
         let rid = allocRid()
         let waiter = BlockWaiter(connId: conn.id, expectedOffset: offset, expectedLen: Int(len))
         lock.lock()
@@ -1367,10 +1587,10 @@ public final class FileTransferEngine: @unchecked Sendable {
         let done = blockWaiters.removeValue(forKey: rid)
         lock.unlock()
 
-        guard waitRes == .success, let res = done?.result, case let .success(bytes) = res else {
-            return nil
+        guard waitRes == .success, let res = done?.result else {
+            return .failure(FileErrCode(code: FileFrame.errRead))
         }
-        return bytes
+        return res
     }
 
     private func handleListChunk(rid: UInt32, seq: UInt16, last: Bool, z: Data) {

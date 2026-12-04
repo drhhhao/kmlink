@@ -182,7 +182,7 @@ runTest("multi_pc_protocol_rust_wire_compat") {
     }
 
     // Verify Swift encoder produces exact Rust serde keys
-    check(KMProto.appVersion == "0.2.1-mac", "appVersion bumped to 0.2.1-mac")
+    check(KMProto.appVersion == "0.2.2-mac", "appVersion bumped to 0.2.2-mac")
     let encodedHello = FrameCodec.encodeMsg(.hello(
         ver: 2, name: "Mac", monitors: [KMRect(l: 0, t: 0, r: 1512, b: 982)],
         udpPort: 47900, id: 7, dpis: [96], caps: KMProto.caps, num: 1, app: KMProto.appVersion,
@@ -218,12 +218,17 @@ runTest("config_multi_pc_migration_and_cache") {
     // Reload and verify node_id was persisted identically
     var mutableCfg = cfg
     mutableCfg.setPeerPaused(id: "1122334455667788", paused: true, rev: 12345)
-    mutableCfg.blockedPeers = [BlockedPeer(nodeId: "9988776655443322", name: "WinB", addr: "192.168.1.99:47900", source: "discovered", hidden: false)]
+    mutableCfg.blockedPeers = [
+        BlockedPeer(nodeId: "9988776655443322", name: "WinB", addr: "192.168.1.99:47900", source: "discovered", hidden: false),
+        BlockedPeer(nodeId: "", name: "", addr: "10.20.30.40:47900", source: "configured", hidden: false),
+    ]
     try? mutableCfg.save(to: cfgURL)
     let (reloaded, _) = KMConfig.loadOrCreate(at: cfgURL)
     check(reloaded.nodeId == cfg.nodeId, "persisted node_id stable across reloads")
     check(reloaded.isPeerPaused("1122334455667788") && reloaded.peerPauseRev("1122334455667788") == 12345, "persisted pausedPeers roundtrip")
     check(reloaded.isPeerBlocked(nodeId: "9988776655443322") && !reloaded.isPeerBlocked(nodeId: "1122334455667788"), "persisted blockedPeers roundtrip")
+    check(reloaded.isPeerBlocked(nodeId: "abcdef0123456789", addr: "10.20.30.40:47900"), "ip-only blocked peer blocks inbound real nodeId")
+    check(!reloaded.isPeerBlocked(nodeId: "abcdef0123456789", addr: "192.168.1.99:47900"), "nodeId-bound blocked peer does not block different nodeId on reassigned IP")
 
     // Verify peers.json cache roundtrip
     let cacheURL = tmpDir.appendingPathComponent("peers.json")
@@ -378,6 +383,91 @@ runTest("dib_png_roundtrip") {
     }
     check(info.width == 4 && info.height == 4 && info.bitCount == 32 && info.bitsOffset == 40 && info.bitsLen == 64, "dib info")
     check(png.count > 20 && png.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]), "png magic")
+
+    // Verify 32-bit BITMAPV5HEADER with BI_BITFIELDS (3), top-down, opaque all-zero alpha -> PNG + TIFF
+    var v5 = Data(count: 124 + 4 * 4)
+    func putU32(_ buf: inout Data, _ off: Int, _ val: UInt32) {
+        var le = val.littleEndian
+        withUnsafeBytes(of: &le) { bytes in
+            buf.replaceSubrange(off..<(off + 4), with: bytes)
+        }
+    }
+    func putU16(_ buf: inout Data, _ off: Int, _ val: UInt16) {
+        var le = val.littleEndian
+        withUnsafeBytes(of: &le) { bytes in
+            buf.replaceSubrange(off..<(off + 2), with: bytes)
+        }
+    }
+    putU32(&v5, 0, 124) // BITMAPV5HEADER
+    putU32(&v5, 4, 2) // width
+    putU32(&v5, 8, UInt32(bitPattern: Int32(-2))) // top-down height = -2
+    putU16(&v5, 12, 1) // planes
+    putU16(&v5, 14, 32) // bitCount
+    putU32(&v5, 16, 3) // BI_BITFIELDS
+    putU32(&v5, 40, 0x00FF_0000) // R mask
+    putU32(&v5, 44, 0x0000_FF00) // G mask
+    putU32(&v5, 48, 0x0000_00FF) // B mask
+    putU32(&v5, 52, 0xFF00_0000) // A mask (all zero in pixels -> promoted to opaque 255)
+    for px in 0..<4 {
+        let base = 124 + px * 4
+        v5[base + 0] = 0x33 // B
+        v5[base + 1] = 0x66 // G
+        v5[base + 2] = 0xCC // R
+        v5[base + 3] = 0x00 // A=0 (XRGB screenshot convention)
+    }
+    if let imgs = DibCodec.dibToPasteboardImages(v5) {
+        check(imgs.png.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]), "dibv5 bitfields -> png")
+        check(imgs.tiff != nil && imgs.tiff!.count > 20, "dibv5 bitfields -> lzw tiff")
+        if let roundDib = DibCodec.imageDataToDIB(imgs.png) {
+            check(roundDib.count == 40 + 16, "dibv5 decoded dimensions 2x2")
+            // Check bottom-left pixel (row 0 in bottom-up DIB) has B=0x33, G=0x66, R=0xCC, A=0xFF
+            check(roundDib[40] == 0x33 && roundDib[41] == 0x66 && roundDib[42] == 0xCC && roundDib[43] == 0xFF, "dibv5 rgb & opaque alpha preserved")
+        } else {
+            check(false, "re-decode dibv5 png")
+        }
+    } else {
+        check(false, "dibToPasteboardImages on BITMAPV5HEADER BI_BITFIELDS")
+    }
+
+    // Verify 16-bit BI_BITFIELDS RGB565 (40-byte header + 12-byte masks + 2x1 pixels padded to 4 bytes)
+    var rgb565 = Data(count: 40 + 12 + 4)
+    putU32(&rgb565, 0, 40)
+    putU32(&rgb565, 4, 2)
+    putU32(&rgb565, 8, 1)
+    putU16(&rgb565, 12, 1)
+    putU16(&rgb565, 14, 16)
+    putU32(&rgb565, 16, 3) // BI_BITFIELDS
+    putU32(&rgb565, 40, 0xF800) // R5
+    putU32(&rgb565, 44, 0x07E0) // G6
+    putU32(&rgb565, 48, 0x001F) // B5
+    putU16(&rgb565, 52, 0xF800) // pure red
+    putU16(&rgb565, 54, 0x001F) // pure blue
+    if let png16 = DibCodec.dibToPNG(rgb565), let d16 = DibCodec.imageDataToDIB(png16) {
+        check(d16[40] == 0 && d16[41] == 0 && d16[42] == 255 && d16[43] == 255, "rgb565 pixel 0 red")
+        check(d16[44] == 255 && d16[45] == 0 && d16[46] == 0 && d16[47] == 255, "rgb565 pixel 1 blue")
+    } else {
+        check(false, "16-bit rgb565 bitfields decode")
+    }
+
+    // Verify transparent PNG / macOS window screenshot flattens onto white (never pitch black on Windows CF_DIB)
+    let transRGBA = Data([
+        0, 0, 0, 0,       // pixel 0: fully transparent -> white (B=255, G=255, R=255, A=255)
+        255, 0, 0, 128,   // pixel 1: ~50% red over white -> light red (R=255, G~127, B~127, A=255)
+    ])
+    let transProvider = CGDataProvider(data: transRGBA as CFData)!
+    let transCG = CGImage(
+        width: 2, height: 1,
+        bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 8,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+        provider: transProvider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+    )!
+    if let transDib = DibCodec.cgImageToDIB(transCG), transDib.count == 40 + 8 {
+        check(transDib[40] == 255 && transDib[41] == 255 && transDib[42] == 255 && transDib[43] == 255, "transparent pixel flattens to opaque white")
+        check(transDib[46] == 255 && transDib[45] >= 120 && transDib[45] <= 135 && transDib[44] >= 120 && transDib[44] <= 135 && transDib[47] == 255, "semi-transparent pixel blends smoothly over white")
+    } else {
+        check(false, "transparent cgImageToDIB conversion")
+    }
 }
 
 runTest("utf16le_codec") {
@@ -701,6 +791,34 @@ runTest("file_manifest_framing_and_kmlf_loopback") {
     check(!FileTransferUtil.componentOK("CON.txt"), "reject reserved CON.txt")
     check(!FileTransferUtil.componentOK("bad:name"), "reject colon")
     check(FileTransferUtil.componentOK("报告_2026.pdf"), "accept normal zh filename")
+
+    // Verify FileScanner resolves Finder fileReferenceURLs and normalizes NFD filenames to NFC
+    do {
+        let fmNorm = FileManager.default
+        let normDir = fmNorm.temporaryDirectory.appendingPathComponent("kmlink-norm-\(UUID().uuidString)")
+        try? fmNorm.createDirectory(at: normDir, withIntermediateDirectories: true)
+        defer { try? fmNorm.removeItem(at: normDir) }
+        let nfdName = "cafe\u{0301}.txt"
+        let nfcName = "caf\u{00E9}.txt"
+        let nfdFile = normDir.appendingPathComponent(nfdName)
+        try? Data("nfc-ok".utf8).write(to: nfdFile)
+        let refURL = (nfdFile as NSURL).fileReferenceURL() ?? nfdFile
+        if let scanned = FileScanner.expand(urls: [refURL]) {
+            check(scanned.manifest.items.count == 1, "fileReferenceURL scanned 1 item")
+            check(Array(scanned.manifest.items[0].p.utf8) == Array(nfcName.utf8), "manifest filename normalized to UTF-8 NFC")
+            check((try? Data(contentsOf: scanned.urls[0])) == Data("nfc-ok".utf8), "resolved URL readable")
+        } else {
+            check(false, "FileScanner.expand on fileReferenceURL + NFD filename")
+        }
+    }
+
+    // Exact cross-platform digest match with Rust `files::Manifest::digest()` (SipHash-1-3)
+    let crossVec = FileManifest(items: [
+        FileManifestItem(p: "sub\\b.bin", s: 5, m: 987_654_321, a: 0, d: false),
+        FileManifestItem(p: "A.TXT", s: 12, m: 123_456_789, a: 0, d: false),
+        FileManifestItem(p: "sub", s: 0, m: 0, a: 0, d: true),
+    ])
+    check(crossVec.digest() == 0x02ea_8388_e240_af9f, "FileManifest.digest matches Rust DefaultHasher SipHash-1-3 vector")
 
     let fm = FileManager.default
     let tmpDir = fm.temporaryDirectory.appendingPathComponent("kmlink-ft-test-\(UUID().uuidString)")

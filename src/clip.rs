@@ -25,8 +25,8 @@ pub enum Content {
     Text(String),
     /// format = CF_DIBV5 或 CF_DIB，data = GlobalLock 出来的原始字节（已校验过 DIB 结构）。
     Image { format: u32, data: Vec<u8> },
-    /// 被标记为敏感（密码管理器等）：不同步。
-    Concealed,
+    /// 被标记为敏感（密码管理器等）：不同步。附带命中的格式名便于排障。
+    Concealed(&'static str),
     /// 超过上限：不同步（文字超限时也不再退而读图片）。size = 字节数（文字为估算的下限）。
     TooBig { image: bool, size: usize },
     /// 复制的文件（CF_HDROP 第一层的路径）。
@@ -204,29 +204,86 @@ fn dword_zero(format: u32) -> bool {
     v == 0
 }
 
-/// 内容被标记为敏感（剪贴板须已打开）。
-/// 我们自己写入的对方内容带 CanUploadToCloudClipboard = 0，但那次更新按序号已被忽略，不会走到这里。
-fn concealed() -> bool {
-    let [exclude, ignore, history, cloud] = conceal_formats();
-    if (exclude != 0 && available(exclude)) || (ignore != 0 && available(ignore)) {
-        return true;
+/// 判定敏感标记的纯逻辑：
+/// - 明确的密码管理器排除标记（ExcludeClipboardContentFromMonitorProcessing / Clipboard Viewer Ignore）直接视为敏感；
+/// - CanIncludeInClipboardHistory = 0 与 CanUploadToCloudClipboard = 0 **同时**设置时视为敏感（Windows 规范）；
+/// - 仅单独设置 CanUploadToCloudClipboard = 0（如普通应用/剪贴板历史回写本程序写入的条目）不算密码，避免误拦正常复制。
+fn concealed_by_flags(exclude: bool, ignore: bool, history_zero: bool, cloud_zero: bool) -> Option<&'static str> {
+    if exclude {
+        return Some("ExcludeClipboardContentFromMonitorProcessing");
     }
-    // CanIncludeInClipboardHistory / CanUploadToCloudClipboard：DWORD 0 = 不许进历史 / 不许上云
-    dword_zero(history) || dword_zero(cloud)
+    if ignore {
+        return Some("Clipboard Viewer Ignore");
+    }
+    if history_zero && cloud_zero {
+        return Some("CanIncludeInClipboardHistory+CanUploadToCloudClipboard=0");
+    }
+    None
 }
 
-/// 读取剪贴板：有文字就只看文字（空则看图片；超过 max_text 字节直接跳过，不再退而读图片——
-/// Excel 等会为此临时渲染巨幅位图，卡住消息循环甚至弹窗）；没有文字且 want_image 时读图片。
+/// 内容被标记为敏感（剪贴板须已打开）。
+fn concealed_reason() -> Option<&'static str> {
+    let [exclude, ignore, history, cloud] = conceal_formats();
+    concealed_by_flags(
+        exclude != 0 && available(exclude),
+        ignore != 0 && available(ignore),
+        dword_zero(history),
+        dword_zero(cloud),
+    )
+}
+
+/// 常见的注册 PNG 剪贴板格式（部分 Electron / 浏览器 / 聊天工具仅提供 PNG 而不提供 DIB）。
+fn png_formats() -> [u32; 2] {
+    static F: std::sync::OnceLock<[u32; 2]> = std::sync::OnceLock::new();
+    *F.get_or_init(|| unsafe {
+        [
+            RegisterClipboardFormatW(windows::core::w!("PNG")),
+            RegisterClipboardFormatW(windows::core::w!("image/png")),
+        ]
+    })
+}
+
+fn has_image_format() -> bool {
+    available(CF_DIBV5)
+        || available(CF_DIB)
+        || png_formats().into_iter().any(|f| f != 0 && available(f))
+}
+
+/// 微信 / QQ / 飞书等在聊天窗复制单张静态图片时，会同时写入 CF_HDROP（指向临时图片文件）与 CF_DIB/CF_DIBV5；
+/// Windows 资源管理器复制文件绝不会附带 CF_DIB/PNG。对单张静态图片（不含动图 .gif）优先按图片同步，
+/// 这样对端无论粘贴进微信、画图、Word、浏览器还是 macOS 都能直接生效。
+fn is_single_static_image_file(paths: &[std::path::PathBuf]) -> bool {
+    if paths.len() != 1 {
+        return false;
+    }
+    let Some(ext) = paths[0].extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp")
+}
+
+/// 读取剪贴板：
+/// - 微信/QQ 等同时写入单张静态图片 CF_HDROP + 位图格式时，优先读图片；其余文件复制按 CF_HDROP 处理；
+/// - 有文字则读文字（超过 max_text 直接报 TooBig，不退而读 Excel 巨幅位图）；
+/// - 读图片时依次尝试 CF_DIBV5 → CF_DIB → 注册 PNG 格式，任一格式无效时自动回退下一个格式。
 /// 打不开剪贴板返回 Err(Busy)。
 pub fn read(hwnd: HWND, max_text: usize, want_image: bool, max_image: usize, want_files: bool) -> Result<Content, Busy> {
     let _g = open(hwnd).ok_or(Busy)?;
-    if concealed() {
-        return Ok(Content::Concealed);
+    if let Some(reason) = concealed_reason() {
+        return Ok(Content::Concealed(reason));
     }
     // 文件优先于文字（资源管理器复制文件时有的程序还附带文字）
-    if want_files && available(CF_HDROP) {
+    if available(CF_HDROP) {
         if let Some(p) = read_hdrop() {
-            return Ok(Content::Files(p));
+            if want_image && is_single_static_image_file(&p) && has_image_format() {
+                match read_any_image(max_image) {
+                    img @ (Content::Image { .. } | Content::TooBig { .. }) => return Ok(img),
+                    _ => {}
+                }
+            }
+            if want_files {
+                return Ok(Content::Files(p));
+            }
         }
     }
     if available(CF_UNICODETEXT) {
@@ -239,12 +296,274 @@ pub fn read(hwnd: HWND, max_text: usize, want_image: bool, max_image: usize, wan
     if !want_image {
         return Ok(Content::Other);
     }
+    Ok(read_any_image(max_image))
+}
+
+fn read_any_image(max_image: usize) -> Content {
+    let mut too_big: Option<usize> = None;
     for format in [CF_DIBV5, CF_DIB] {
-        if available(format) {
-            return Ok(read_image(format, max_image));
+        if !available(format) {
+            continue;
+        }
+        match read_image(format, max_image) {
+            c @ Content::Image { .. } => return c,
+            Content::TooBig { size, .. } => {
+                too_big = Some(too_big.map_or(size, |prev| prev.min(size)));
+            }
+            _ => {}
         }
     }
-    Ok(Content::Other)
+    for format in png_formats() {
+        if format == 0 || !available(format) {
+            continue;
+        }
+        match read_png_as_dib(format, max_image) {
+            c @ Content::Image { .. } => return c,
+            Content::TooBig { size, .. } => {
+                too_big = Some(too_big.map_or(size, |prev| prev.min(size)));
+            }
+            _ => {}
+        }
+    }
+    if let Some(size) = too_big {
+        Content::TooBig { image: true, size }
+    } else {
+        Content::Other
+    }
+}
+
+fn read_png_as_dib(format: u32, max_image: usize) -> Content {
+    let Some((hg, size)) = get_global(format) else { return Content::Other };
+    if size < 24 || size > max_image {
+        return if size > max_image { Content::TooBig { image: true, size } } else { Content::Other };
+    }
+    let Some(lk) = Locked::new(hg) else { return Content::Other };
+    let bytes = unsafe { std::slice::from_raw_parts(lk.p as *const u8, size) };
+    match png_to_dib(bytes, max_image) {
+        Ok(data) => Content::Image { format: CF_DIB, data },
+        Err(PngErr::TooBig(n)) => Content::TooBig { image: true, size: n },
+        Err(PngErr::Invalid) => Content::Other,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PngErr {
+    TooBig(usize),
+    Invalid,
+}
+
+/// 极简纯 Rust PNG（非隔行 8-bit 灰度/RGB/调色板/灰度+Alpha/RGBA）→ 32 位自底向上 CF_DIB 解码器。
+/// 仅在剪贴板无有效 CF_DIBV5/CF_DIB 但存在注册 PNG 格式时作为兜底。
+fn png_to_dib(png: &[u8], max_dib: usize) -> Result<Vec<u8>, PngErr> {
+    const SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if png.len() < 8 || png[..8] != SIG {
+        return Err(PngErr::Invalid);
+    }
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut color_type = 0u8;
+    let mut has_ihdr = false;
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    let mut idat = Vec::new();
+
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+        let kind = &png[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(len) else { return Err(PngErr::Invalid) };
+        let Some(next_pos) = data_end.checked_add(4) else { return Err(PngErr::Invalid) };
+        if next_pos > png.len() {
+            return Err(PngErr::Invalid);
+        }
+        let chunk = &png[data_start..data_end];
+        match kind {
+            b"IHDR" => {
+                if len != 13 || has_ihdr {
+                    return Err(PngErr::Invalid);
+                }
+                width = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                height = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                let bit_depth = chunk[8];
+                color_type = chunk[9];
+                let comp = chunk[10];
+                let filter = chunk[11];
+                let interlace = chunk[12];
+                if width == 0 || height == 0 || bit_depth != 8 || comp != 0 || filter != 0 || interlace != 0 {
+                    return Err(PngErr::Invalid);
+                }
+                if !matches!(color_type, 0 | 2 | 3 | 4 | 6) {
+                    return Err(PngErr::Invalid);
+                }
+                has_ihdr = true;
+            }
+            b"PLTE" => {
+                if len % 3 != 0 {
+                    return Err(PngErr::Invalid);
+                }
+                palette.clear();
+                for c in chunk.chunks_exact(3) {
+                    palette.push([c[0], c[1], c[2]]);
+                }
+            }
+            b"tRNS" => {
+                trns.clear();
+                trns.extend_from_slice(chunk);
+            }
+            b"IDAT" => {
+                if idat.len().saturating_add(len) > max_dib.max(32 << 20) {
+                    return Err(PngErr::TooBig(idat.len().saturating_add(len)));
+                }
+                idat.extend_from_slice(chunk);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = next_pos;
+    }
+
+    if !has_ihdr || idat.is_empty() || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err(PngErr::Invalid);
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let dib_pixels = w.checked_mul(4).and_then(|r| r.checked_mul(h)).ok_or(PngErr::Invalid)?;
+    let dib_total = 40usize.checked_add(dib_pixels).ok_or(PngErr::Invalid)?;
+    if dib_total > max_dib {
+        return Err(PngErr::TooBig(dib_total));
+    }
+
+    let bpp: usize = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return Err(PngErr::Invalid),
+    };
+    let row_bytes = w.checked_mul(bpp).ok_or(PngErr::Invalid)?;
+    let raw_need = row_bytes.checked_add(1).and_then(|r| r.checked_mul(h)).ok_or(PngErr::Invalid)?;
+    let inflated = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, raw_need)
+        .map_err(|_| PngErr::Invalid)?;
+    if inflated.len() < raw_need {
+        return Err(PngErr::Invalid);
+    }
+
+    let mut prev = vec![0u8; row_bytes];
+    let mut cur = vec![0u8; row_bytes];
+    let mut dib = vec![0u8; dib_total];
+    // 40-byte BITMAPINFOHEADER (32-bit bottom-up BI_RGB)
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&(width as i32).to_le_bytes());
+    dib[8..12].copy_from_slice(&(height as i32).to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    dib[16..20].copy_from_slice(&0u32.to_le_bytes());
+    dib[20..24].copy_from_slice(&(dib_pixels as u32).to_le_bytes());
+
+    let stride_in = row_bytes + 1;
+    let dst_stride = w * 4;
+    for y in 0..h {
+        let row = &inflated[y * stride_in..(y + 1) * stride_in];
+        let ftype = row[0];
+        let src = &row[1..];
+        match ftype {
+            0 => cur.copy_from_slice(src),
+            1 => {
+                for i in 0..row_bytes {
+                    let a = if i >= bpp { cur[i - bpp] } else { 0 };
+                    cur[i] = src[i].wrapping_add(a);
+                }
+            }
+            2 => {
+                for i in 0..row_bytes {
+                    cur[i] = src[i].wrapping_add(prev[i]);
+                }
+            }
+            3 => {
+                for i in 0..row_bytes {
+                    let a = if i >= bpp { cur[i - bpp] as u16 } else { 0 };
+                    let b = prev[i] as u16;
+                    cur[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
+                }
+            }
+            4 => {
+                for i in 0..row_bytes {
+                    let a = if i >= bpp { cur[i - bpp] as i32 } else { 0 };
+                    let b = prev[i] as i32;
+                    let c = if i >= bpp { prev[i - bpp] as i32 } else { 0 };
+                    let p = a + b - c;
+                    let pa = (p - a).abs();
+                    let pb = (p - b).abs();
+                    let pc = (p - c).abs();
+                    let pr = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c };
+                    cur[i] = src[i].wrapping_add(pr as u8);
+                }
+            }
+            _ => return Err(PngErr::Invalid),
+        }
+
+        let dst_y = h - 1 - y;
+        let dst = &mut dib[40 + dst_y * dst_stride..40 + (dst_y + 1) * dst_stride];
+        match color_type {
+            0 => {
+                for x in 0..w {
+                    let g = cur[x];
+                    let o = x * 4;
+                    dst[o] = g;
+                    dst[o + 1] = g;
+                    dst[o + 2] = g;
+                    dst[o + 3] = 255;
+                }
+            }
+            2 => {
+                for x in 0..w {
+                    let s = x * 3;
+                    let o = x * 4;
+                    dst[o] = cur[s + 2];
+                    dst[o + 1] = cur[s + 1];
+                    dst[o + 2] = cur[s];
+                    dst[o + 3] = 255;
+                }
+            }
+            3 => {
+                for x in 0..w {
+                    let idx = cur[x] as usize;
+                    let rgb = *palette.get(idx).ok_or(PngErr::Invalid)?;
+                    let a = trns.get(idx).copied().unwrap_or(255);
+                    let o = x * 4;
+                    dst[o] = rgb[2];
+                    dst[o + 1] = rgb[1];
+                    dst[o + 2] = rgb[0];
+                    dst[o + 3] = a;
+                }
+            }
+            4 => {
+                for x in 0..w {
+                    let s = x * 2;
+                    let g = cur[s];
+                    let o = x * 4;
+                    dst[o] = g;
+                    dst[o + 1] = g;
+                    dst[o + 2] = g;
+                    dst[o + 3] = cur[s + 1];
+                }
+            }
+            6 => {
+                for x in 0..w {
+                    let s = x * 4;
+                    let o = x * 4;
+                    dst[o] = cur[s + 2];
+                    dst[o + 1] = cur[s + 1];
+                    dst[o + 2] = cur[s];
+                    dst[o + 3] = cur[s + 3];
+                }
+            }
+            _ => return Err(PngErr::Invalid),
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    Ok(dib)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -431,8 +750,10 @@ fn write_global(hwnd: HWND, format: u32, main: &mut Global) -> Result<u32, Write
         // 失败也无妨：内容已写好，只是少了“不上云”标记
         m.give(cloud);
     }
+    // 在仍持有剪贴板锁时记录序号（CloseClipboard 不改序号，避免关闭后被其它程序立刻写入导致抓错序号）
+    let s = seq();
     drop(g);
-    Ok(seq())
+    Ok(s)
 }
 
 /// 写入文字（CF_UNICODETEXT，直接编码进 GlobalAlloc 的内存，不另建副本）。
@@ -494,8 +815,9 @@ pub fn write_hdrop(hwnd: HWND, dropfiles: &[u8]) -> Result<u32, WriteError> {
     if let Some(m) = mark.as_mut() {
         m.give(cloud);
     }
+    let s = seq();
     drop(g);
-    Ok(seq())
+    Ok(s)
 }
 
 /// 写入对方发来的整块内容（不再拷贝）：图片应已校验过 DIB，文字须是末尾带 0 的 UTF-16 LE。
@@ -926,5 +1248,62 @@ pub(crate) mod tests {
         let mut f = Global::filled(4, |b| b.copy_from_slice(&[1, 2, 3, 4])).unwrap();
         assert_eq!(f.with(|b| b.to_vec()), Some(vec![1, 2, 3, 4]));
         assert_eq!(Global::alloc(0).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn conceal_policy_avoids_cloud_only_false_positive() {
+        assert!(concealed_by_flags(true, false, false, false).is_some());
+        assert!(concealed_by_flags(false, true, false, false).is_some());
+        assert!(concealed_by_flags(false, false, true, true).is_some());
+        // 仅 CanUploadToCloudClipboard=0（含本程序写入后被剪贴板历史回写）或仅不进历史：不当成密码拦掉
+        assert!(concealed_by_flags(false, false, false, true).is_none());
+        assert!(concealed_by_flags(false, false, true, false).is_none());
+        assert!(concealed_by_flags(false, false, false, false).is_none());
+    }
+
+    #[test]
+    fn wechat_single_static_image_file_detection() {
+        use std::path::PathBuf;
+        assert!(is_single_static_image_file(&[PathBuf::from(r"C:\Temp\a.png")]));
+        assert!(is_single_static_image_file(&[PathBuf::from(r"C:\Temp\a.JPG")]));
+        assert!(!is_single_static_image_file(&[PathBuf::from(r"C:\Temp\anim.gif")]));
+        assert!(!is_single_static_image_file(&[PathBuf::from(r"C:\Temp\doc.pdf")]));
+        assert!(!is_single_static_image_file(&[PathBuf::from(r"C:\Temp\a.png"), PathBuf::from(r"C:\Temp\b.png")]));
+    }
+
+    #[test]
+    fn png_to_dib_decodes_rgba_filters() {
+        fn make_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            v.extend_from_slice(kind);
+            v.extend_from_slice(data);
+            v.extend_from_slice(&0u32.to_be_bytes()); // CRC not checked by minimal reader
+            v
+        }
+        // 2x2 RGBA: top row (R=10,G=20,B=30,A=255), (R=40,G=50,B=60,A=128) with filter 0;
+        // bottom row (R=70,G=80,B=90,A=255), (R=100,G=110,B=120,A=255) with filter 1 (Sub).
+        let raw = vec![
+            0, 10, 20, 30, 255, 40, 50, 60, 128,
+            1, 70, 80, 90, 255, 30, 30, 30, 0,
+        ];
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1);
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&make_chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&make_chunk(b"IDAT", &z));
+        png.extend_from_slice(&make_chunk(b"IEND", &[]));
+
+        let d = png_to_dib(&png, 1024).unwrap();
+        let info = dib(&d).unwrap();
+        assert_eq!((info.width, info.height, info.bit_count, info.bits, info.bits_len), (2, 2, 32, 40, 16));
+        // Bottom-up DIB: row 0 is visual bottom row (BGRA)
+        assert_eq!(&d[40..48], &[90, 80, 70, 255, 120, 110, 100, 255]);
+        // Row 1 is visual top row (BGRA)
+        assert_eq!(&d[48..56], &[30, 20, 10, 255, 60, 50, 40, 128]);
+        assert_eq!(png_to_dib(&png, 50), Err(PngErr::TooBig(56)));
     }
 }

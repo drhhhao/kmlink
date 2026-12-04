@@ -81,15 +81,23 @@ const TIMER_DISPLAY: usize = 2;
 const TIMER_CONFIG: usize = 3;
 const TIMER_WRITE: usize = 4;
 
-/// 剪贴板打不开时的重试：次数与间隔（毫秒）。
-const CLIP_RETRIES: u32 = 3;
-const CLIP_RETRY_MS: u32 = 200;
-/// 写入对方内容时剪贴板被占：重试次数与间隔（毫秒）。
-const WRITE_RETRIES: u32 = 3;
-const WRITE_RETRY_MS: u32 = 300;
-/// 双向同时复制时的决胜窗口（必须小于 WM_CLIPBOARDUPDATE 的 100ms 防抖间隔，
+/// 剪贴板变化防抖（毫秒）：合并同一应用连续多次 SetClipboardData，同时尽量短以便快速跨屏粘贴。
+const CLIP_DEBOUNCE_MS: u32 = 50;
+/// 剪贴板打不开时的最大重试次数（渐进退避约 2 秒）。
+const CLIP_RETRIES: u32 = 8;
+/// 写入对方内容时剪贴板被占的最大重试次数（渐进退避约 2.5 秒）。
+const WRITE_RETRIES: u32 = 8;
+/// 双向同时复制时的决胜窗口（必须严格小于 CLIP_DEBOUNCE_MS，
 /// 保证对方收到本机内容后再编辑产生的新消息绝不会落入此窗口）。
-const RACE_WINDOW: Duration = Duration::from_millis(80);
+const RACE_WINDOW: Duration = Duration::from_millis(40);
+/// 同一本机应用短时间内连续两次写入相同内容（如 OleFlushClipboard）时的去重窗口；
+/// 超过该窗口后用户再次主动 Ctrl+C 同一内容会重新发送（解决上次未粘成功时重复制无反应的问题）。
+const LOCAL_DEDUP_WINDOW: Duration = Duration::from_millis(800);
+
+fn retry_delay_ms(tries: u32) -> u32 {
+    const TABLE: [u32; 8] = [80, 120, 160, 220, 300, 380, 460, 550];
+    TABLE[(tries.saturating_sub(1) as usize).min(TABLE.len() - 1)]
+}
 /// 超过这么多字节（UTF-16）的文字压缩后走低优先级分片通道。
 const BIG_TEXT: usize = 32 * 1024;
 /// 压缩工作线程空闲这么久就退出。
@@ -111,6 +119,8 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     /// 我们自己最后一次写剪贴板后的序号（wndproc 不借 STATE 也能读）。
     static LAST_WRITE: Cell<Option<u32>> = const { Cell::new(None) };
+    /// TIMER_CLIP 是否已安排（供 1s 兜底巡检判断是否已有待触发防抖定时器）。
+    static CLIP_TIMER_ARMED: Cell<bool> = const { Cell::new(false) };
     /// 睡眠/注销处理用（重入时借不到 STATE 也要能发 GoHome）。
     static HUB: OnceCell<Arc<Hub>> = const { OnceCell::new() };
 }
@@ -146,6 +156,10 @@ struct ClipSync {
     generation: u64,
     /// 两边已同步内容的摘要（None = 不能确定两边一样）。
     synced: Option<u64>,
+    /// synced 是否来源于对端写入（对端写入的始终抑制本地回声；本机发出的仅在 LOCAL_DEDUP_WINDOW 内去重，超时后允许用户主动重复制）。
+    synced_remote: bool,
+    /// 本机最近一次发起该 synced 摘要的时刻（仅 synced_remote == false 时有效）。
+    synced_at: Option<Instant>,
     /// synced 的改动次数：收到对方内容到真正写入（可能要重试）之间 synced 被别处改过，写入后就不再记为已同步。
     ver: u64,
     /// 本机最近一次成功提交发往对方的内容的时刻（用于双向同时复制时由主动方决胜，避免两边内容互换分叉）。
@@ -154,7 +168,14 @@ struct ClipSync {
 
 impl ClipSync {
     const fn new() -> ClipSync {
-        ClipSync { generation: 0, synced: None, ver: 0, sent_at: None }
+        ClipSync {
+            generation: 0,
+            synced: None,
+            synced_remote: false,
+            synced_at: None,
+            ver: 0,
+            sent_at: None,
+        }
     }
     /// 本机剪贴板有了新内容（任何种类）：返回新代次，之前的压缩任务作废。
     fn local(&mut self) -> u64 {
@@ -164,15 +185,34 @@ impl ClipSync {
     /// 两边不再一致（本机有了不同步的内容、对方内容没写入等）。
     fn forget(&mut self) {
         self.synced = None;
+        self.synced_remote = false;
+        self.synced_at = None;
         self.sent_at = None;
         self.ver += 1;
     }
-    /// 本机内容（代次 g、摘要 h）准备发出：代次已过时或两边已同步（回声）就不发；要发就记为已同步。
+    /// 本机内容（代次 g、摘要 h）准备发出：
+    /// - 代次已过时 → 不发；
+    /// - 与对端刚写入本机的内容相同 → 回声，不发；
+    /// - 与本机刚发出且在 LOCAL_DEDUP_WINDOW 内的内容相同 → 同应用重复通知（如 OleFlushClipboard），不发；
+    /// - 超过 LOCAL_DEDUP_WINDOW 后用户再次主动复制同一内容 → 允许重发，避免上次未成功粘贴时重按 Ctrl+C 无响应。
     fn offer(&mut self, g: u64, h: u64) -> bool {
-        if g != self.generation || self.synced == Some(h) {
+        self.offer_at(g, h, Instant::now())
+    }
+    fn offer_at(&mut self, g: u64, h: u64, now: Instant) -> bool {
+        if g != self.generation {
             return false;
         }
+        if self.synced == Some(h) {
+            if self.synced_remote {
+                return false;
+            }
+            if self.synced_at.is_some_and(|t| now.saturating_duration_since(t) < LOCAL_DEDUP_WINDOW) {
+                return false;
+            }
+        }
         self.synced = Some(h);
+        self.synced_remote = false;
+        self.synced_at = Some(now);
         self.ver += 1;
         true
     }
@@ -191,10 +231,12 @@ impl ClipSync {
         self.generation += 1;
         self.ver
     }
-    /// 对方内容已写入，摘要 h：期间 synced 没被改过才记为已同步。
+    /// 对方内容已写入，摘要 h：期间 synced 没被改过才记为已同步（对端来源）。
     fn written(&mut self, ver: u64, h: u64) {
         if self.ver == ver {
             self.synced = Some(h);
+            self.synced_remote = true;
+            self.synced_at = None;
             self.sent_at = None;
             self.ver += 1;
         }
@@ -203,6 +245,8 @@ impl ClipSync {
     fn unoffer(&mut self, h: u64) {
         if self.synced == Some(h) {
             self.synced = None;
+            self.synced_remote = false;
+            self.synced_at = None;
             self.sent_at = None;
             self.ver += 1;
         }
@@ -678,6 +722,7 @@ fn accept_incoming(m: ToDesktop, c: &config::ClipCfg, paused: bool) -> Option<(S
 
 /// 剪贴板被占、还没写进去的对方内容（只留最新一条）。
 struct PendingWrite {
+    from_id: String,
     from_name: String,
     what: Incoming,
     /// 收到时 ClipSync 的 ver。
@@ -1008,7 +1053,7 @@ impl State {
             ToDesktop::UpdTipSeen(v) => self.upd_tip_seen = Some(v),
             ToDesktop::ClipFiles { from_id, from_name, summary } => self.incoming_files(from_id, from_name, summary),
             ToDesktop::FilesScanned { g, r } => self.files_scanned(g, r),
-            ToDesktop::FilesReady { from_id: _, from_name, g, ver, r } => self.files_ready(g, ver, from_name, r),
+            ToDesktop::FilesReady { from_id, from_name, g, ver, r } => self.files_ready(from_id, g, ver, from_name, r),
             ToDesktop::FilesWritten(w) => self.files_written(w),
             ToDesktop::FilesSeq(seq) => {
                 LAST_WRITE.with(|w| w.set(Some(seq)));
@@ -1075,27 +1120,51 @@ impl State {
             self.incoming_files(from_id, from_name, summary);
             return;
         }
+        let raw_from_id = match &m {
+            ToDesktop::ClipText { from_id, .. } | ToDesktop::ClipData { from_id, .. } => from_id.clone(),
+            _ => String::new(),
+        };
         let cfg = self.hub.cfg();
         let st = self.hub.status();
-        let accepted = accept_incoming(m, &cfg.clipboard, st.paused);
-        let accepted = accepted.filter(|(from_id, _, _)| !cfg.is_peer_paused(from_id, ""));
+        let peer_paused = !raw_from_id.is_empty() && cfg.is_peer_paused(&raw_from_id, "");
+        let accepted = if peer_paused {
+            None
+        } else {
+            accept_incoming(m, &cfg.clipboard, st.paused)
+        };
         if let Some((ref from_id, _, _)) = accepted
             && self.race_wins(from_id)
         {
             log!("剪贴板并发复制冲突：按 node_id 决胜保留本机内容（对方={from_id}）");
             return;
         }
-        // 有了更新的对方内容：之前没写进去的那条作废
+        // 有了更新的对方内容：之前没写进去的那条和尚未触发的本机防抖定时作废
         self.drop_pending();
-        let Some((_, from_name, what)) = accepted else {
+        let Some((from_id, from_name, what)) = accepted else {
             // 对方剪贴板变了而本机没跟上：两边不再一致
             log!("对方的剪贴板内容没写入（暂停、关闭了同步、类型或大小不符）");
             sync(|s| s.forget());
-            self.hub.send(Msg::ClipForget);
+            if !peer_paused {
+                if raw_from_id.is_empty() {
+                    self.hub.send(Msg::ClipForget);
+                } else {
+                    self.hub.send_to(raw_from_id, Msg::ClipForget);
+                }
+            }
             return;
         };
+        self.cancel_local_clip_timer();
         let ver = sync(|s| s.incoming());
-        self.try_write(PendingWrite { from_name, what, ver, tries: 0 });
+        self.try_write(PendingWrite { from_id, from_name, what, ver, tries: 0 });
+    }
+
+    /// 取消已排队的本机防抖读取定时器，避免在写入对端内容（尤其是异步拉文件清单）期间旧定时器触发并抬高 generation。
+    fn cancel_local_clip_timer(&mut self) {
+        self.retry = None;
+        CLIP_TIMER_ARMED.with(|a| a.set(false));
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_CLIP);
+        }
     }
 
     /// 写入对方内容；剪贴板被占则留着，定时器重试。
@@ -1105,7 +1174,11 @@ impl State {
             let g = sync(|s| s.generation);
             if !crate::files::ole::set(r.clone(), g, p.ver, p.tries) {
                 sync(|s| s.forget());
-                self.hub.send(Msg::ClipForget);
+                if p.from_id.is_empty() {
+                    self.hub.send(Msg::ClipForget);
+                } else {
+                    self.hub.send_to(p.from_id, Msg::ClipForget);
+                }
             }
             return;
         }
@@ -1135,22 +1208,25 @@ impl State {
                     Incoming::Files(r) => r.summary.digest,
                 };
                 sync(|s| s.written(p.ver, h));
-                if matches!(p.what, Incoming::Data(_)) {
-                    log!("已写入对方的{}", p.what.describe());
-                }
+                log!("已写入对方的{}", p.what.describe());
                 self.note(&note);
             }
             Err(clip::WriteError::Busy) if p.tries < WRITE_RETRIES => {
                 p.tries += 1;
+                let delay = retry_delay_ms(p.tries);
                 self.pending = Some(p);
                 unsafe {
-                    SetTimer(Some(self.hwnd), TIMER_WRITE, WRITE_RETRY_MS, None);
+                    SetTimer(Some(self.hwnd), TIMER_WRITE, delay, None);
                 }
             }
             Err(e) => {
                 log!("写剪贴板失败（{}，{e:?}），放弃", p.what.describe());
                 sync(|s| s.forget());
-                self.hub.send(Msg::ClipForget);
+                if p.from_id.is_empty() {
+                    self.hub.send(Msg::ClipForget);
+                } else {
+                    self.hub.send_to(p.from_id, Msg::ClipForget);
+                }
             }
         }
     }
@@ -1214,7 +1290,8 @@ impl State {
     fn incoming_files(&mut self, from_id: String, from_name: String, s: crate::files::Summary) {
         let cfg = self.hub.cfg();
         let c = &cfg.clipboard;
-        let peer_paused = self.hub.status().paused || cfg.is_peer_paused(&from_id, "");
+        let single_paused = cfg.is_peer_paused(&from_id, "");
+        let peer_paused = self.hub.status().paused || single_paused;
         if c.enabled && c.files && !peer_paused && self.race_wins(&from_id) {
             log!("剪贴板并发复制冲突（文件）：按 node_id 决胜保留本机内容（对方={from_id}）");
             return;
@@ -1223,9 +1300,12 @@ impl State {
         if !c.enabled || !c.files || peer_paused {
             log!("对方复制的文件没接收（暂停或关闭了同步）");
             sync(|x| x.forget());
-            self.hub.send(Msg::ClipForget);
+            if !single_paused {
+                self.hub.send_to(from_id, Msg::ClipForget);
+            }
             return;
         }
+        self.cancel_local_clip_timer();
         crate::files::prefetch::cancel();
         let (g, ver) = sync(|x| {
             let ver = x.incoming();
@@ -1237,6 +1317,7 @@ impl State {
     /// 对方的完整清单到了：写成剪贴板上的虚拟文件。
     fn files_ready(
         &mut self,
+        from_id: String,
         g: u64,
         ver: u64,
         from_name: String,
@@ -1250,7 +1331,7 @@ impl State {
                 if !crate::files::ole::usable() {
                     log!("kmlink 以管理员身份运行且 COM 安全没设成：资源管理器调不进来，不放虚拟文件");
                     sync(|x| x.forget());
-                    self.hub.send(Msg::ClipForget);
+                    self.hub.send_to(from_id, Msg::ClipForget);
                     let who = if from_name.trim().is_empty() {
                         self.hub.status().peer_name
                     } else {
@@ -1259,17 +1340,18 @@ impl State {
                     self.note(&Note { who, kind: Kind::Files, detail: "管理员模式".into(), ok: false });
                     return;
                 }
-                self.try_write(PendingWrite { from_name, what: Incoming::Files(remote), ver, tries: 0 });
+                self.try_write(PendingWrite { from_id, from_name, what: Incoming::Files(remote), ver, tries: 0 });
             }
             Err(_) => {
                 sync(|x| x.forget());
-                self.hub.send(Msg::ClipForget);
+                self.hub.send_to(from_id, Msg::ClipForget);
             }
         }
     }
 
     /// 虚拟文件写进剪贴板的结果。
     fn files_written(&mut self, w: crate::files::ole::Written) {
+        let src_id = w.remote.source_node_id.clone();
         if !sync(|s| s.current(w.g)) {
             // 期间有了更新的内容（本机复制了别的 / 又复制了同样的文字 / 对方又发来别的）：这次的结果不算数。
             // 两边是否一致已说不准：都撤销“已同步”（最多多发一次），免得之后同样的内容被当回声不发
@@ -1277,7 +1359,7 @@ impl State {
                 log!("对方的文件写入剪贴板时已有更新的内容");
             }
             sync(|s| s.forget());
-            self.hub.send(Msg::ClipForget);
+            self.hub.send_to(src_id, Msg::ClipForget);
             return;
         }
         let st = self.hub.status();
@@ -1298,20 +1380,23 @@ impl State {
                 crate::files::prefetch::begin(w.remote);
             }
             Err(clip::WriteError::Busy) if w.tries < WRITE_RETRIES => {
+                let next_tries = w.tries + 1;
+                let delay = retry_delay_ms(next_tries);
                 self.pending = Some(PendingWrite {
+                    from_id: src_id,
                     from_name: who,
                     what: Incoming::Files(w.remote),
                     ver: w.ver,
-                    tries: w.tries + 1,
+                    tries: next_tries,
                 });
                 unsafe {
-                    SetTimer(Some(self.hwnd), TIMER_WRITE, WRITE_RETRY_MS, None);
+                    SetTimer(Some(self.hwnd), TIMER_WRITE, delay, None);
                 }
             }
             Err(e) => {
                 log!("写入对方的文件失败（{e:?}），放弃");
                 sync(|s| s.forget());
-                self.hub.send(Msg::ClipForget);
+                self.hub.send_to(src_id, Msg::ClipForget);
             }
         }
     }
@@ -1467,6 +1552,8 @@ impl State {
         self.hub.set_status(|s| s.paused = on);
         self.hub.to_net(Out::NotifyPauseChanged { evicted_node: None });
         if !on {
+            // 解除暂停后清空已同步标记，确保再次复制同一内容能同步给刚恢复的对端
+            sync(|s| s.forget());
             let st = self.hub.status();
             let cur = self.hub.cfg();
             let online_ids: Vec<String> = st.peers.values().filter(|p| p.connected).map(|p| p.id.clone()).collect();
@@ -2284,6 +2371,9 @@ impl State {
                     if !real_id.starts_with("addr:") {
                         self.hub.send_to(real_id, Msg::PeerPause { paused, rev });
                     }
+                    if !paused {
+                        sync(|s| s.forget());
+                    }
                     // 单对端场景下若之前通过顶栏开启了全局暂停，点击行内「继续」同步解除全局暂停
                     if !paused && self.hub.status().paused && self.hub.status().peers.len() <= 1 && c.peers.len() <= 1 {
                         self.items.pause.set_checked(false);
@@ -2658,6 +2748,7 @@ impl State {
     fn on_timer(&mut self, id: usize) {
         match id {
             TIMER_CLIP => {
+                CLIP_TIMER_ARMED.with(|a| a.set(false));
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), TIMER_CLIP);
                 }
@@ -2690,7 +2781,15 @@ impl State {
                 let st = self.hub.status();
                 self.write_status(&st);
                 self.push_ipc_snapshot();
-                // 兜底：万一叫醒消息丢了
+                // 兜底：万一叫醒消息或 WM_CLIPBOARDUPDATE 丢了（如安全桌面/探索器重启）
+                let cur_seq = clip::seq();
+                if !CLIP_TIMER_ARMED.with(|a| a.get())
+                    && self.retry.is_none()
+                    && LAST_WRITE.with(|w| w.get()) != Some(cur_seq)
+                    && self.last_seq != Some(cur_seq)
+                {
+                    self.clipboard_changed();
+                }
                 self.pump();
             }
             TIMER_WRITE => {
@@ -2736,16 +2835,18 @@ impl State {
         let content = match clip::read(self.hwnd, max_text, c.clipboard.images, max_image, want_files) {
             Ok(x) => x,
             Err(clip::Busy) => {
-                // 打不开：不记 last_seq，稍后重试
+                // 打不开：不记 last_seq，渐进退避重试
                 match next_retry(self.retry, seq) {
                     Some(n) => {
                         self.retry = Some((seq, n));
+                        let delay = retry_delay_ms(n);
+                        CLIP_TIMER_ARMED.with(|a| a.set(true));
                         unsafe {
-                            SetTimer(Some(self.hwnd), TIMER_CLIP, CLIP_RETRY_MS, None);
+                            SetTimer(Some(self.hwnd), TIMER_CLIP, delay, None);
                         }
                     }
                     None => {
-                        log!("剪贴板一直被占用，放弃这次同步");
+                        log!("剪贴板连续 {CLIP_RETRIES} 次被占用，放弃这次同步");
                         self.retry = None;
                         self.last_seq = Some(seq);
                         self.local_other();
@@ -2766,7 +2867,7 @@ impl State {
             }
             clip::Content::Text(text) if !is_big_text(&text) => {
                 let h = hash_text(&text);
-                // 两边已一致（回声）：不发；待写的对方内容也照常写
+                // 两边已一致（回声 / 同应用短时间重复写）：不发；待写的对方内容也照常写
                 if !sync(|s| {
                     let g = s.local();
                     s.offer(g, h)
@@ -2774,11 +2875,13 @@ impl State {
                     return;
                 }
                 self.drop_pending();
+                let byte_len = text.len();
                 let detail = island::preview(&text);
                 // 先让 net 丢掉还没发完的旧图片，再发新内容
                 self.hub.to_net(Out::CancelClip);
                 self.hub.send(Msg::ClipText { text });
                 sync(|s| s.mark_sent(h, Instant::now()));
+                log!("剪贴板文字已发出（{byte_len} 字节）");
                 self.note(&Note { who: c.name.clone(), kind: Kind::Text, detail, ok: true });
             }
             clip::Content::Text(text) => {
@@ -2804,8 +2907,8 @@ impl State {
                 };
                 self.note_unsynced(kind, format!("超过 {limit}"));
             }
-            clip::Content::Concealed => {
-                log!("本机剪贴板是敏感内容（密码等），不同步");
+            clip::Content::Concealed(reason) => {
+                log!("本机剪贴板是敏感内容（{reason}），不同步");
                 self.local_other();
                 self.note_unsynced(Kind::Secret, "敏感内容".into());
             }
@@ -2985,8 +3088,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CLIPBOARDUPDATE => {
             // 自己写入引起的通知：忽略
             if LAST_WRITE.with(|w| w.get()) != Some(clip::seq()) {
+                CLIP_TIMER_ARMED.with(|a| a.set(true));
                 unsafe {
-                    SetTimer(Some(hwnd), TIMER_CLIP, 100, None);
+                    SetTimer(Some(hwnd), TIMER_CLIP, CLIP_DEBOUNCE_MS, None);
                 }
             }
             LRESULT(0)
@@ -3326,6 +3430,27 @@ mod tests {
     }
 
     #[test]
+    fn local_recopy_allowed_after_dedup_window_while_remote_echo_blocked() {
+        let mut s = ClipSync::new();
+        let t0 = Instant::now();
+        let (a, b) = (hash_text("a"), hash_text("b"));
+        // 本机复制 a：在 800ms 去重窗内重复通知（如 OleFlushClipboard）不重发
+        let g1 = s.local();
+        assert!(s.offer_at(g1, a, t0));
+        let g2 = s.local();
+        assert!(!s.offer_at(g2, a, t0 + Duration::from_millis(200)));
+        // 超过 800ms 后用户再次主动复制 a：必须允许重发
+        let g3 = s.local();
+        assert!(s.offer_at(g3, a, t0 + LOCAL_DEDUP_WINDOW + Duration::from_millis(1)));
+
+        // 对端写入的 b：无论过多久本地重复通知都视为回声，不回发
+        let v = s.incoming();
+        s.written(v, b);
+        let g4 = s.local();
+        assert!(!s.offer_at(g4, b, t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
     fn echo_pending_image_digest() {
         let mut s = ClipSync::new();
         let (img, t) = (hash_image(8, &[1, 2, 3]), hash_text("t"));
@@ -3358,10 +3483,10 @@ mod tests {
         // offer 还没提交发送时不算进决胜窗口
         assert!(!s.in_race_window(t0));
         s.mark_sent(a, t0);
-        // 窗口内（< 80ms，小于 100ms 防抖）：并发冲突命中
-        assert!(s.in_race_window(t0 + Duration::from_millis(20)));
-        assert!(s.in_race_window(t0 + Duration::from_millis(79)));
-        // 窗口外（>= 80ms，对方正常收到后再编辑的合法新内容）：不拦
+        // 窗口内（< 40ms，小于 50ms 防抖）：并发冲突命中
+        assert!(s.in_race_window(t0 + Duration::from_millis(10)));
+        assert!(s.in_race_window(t0 + Duration::from_millis(39)));
+        // 窗口外（>= 40ms，对方正常收到后再编辑的合法新内容）：不拦
         assert!(!s.in_race_window(t0 + RACE_WINDOW));
         // forget / unoffer / written 都会清掉决胜窗口
         s.forget();
@@ -3683,9 +3808,9 @@ mod tests {
     fn clip_retry() {
         assert_eq!(next_retry(None, 5), Some(1));
         assert_eq!(next_retry(Some((5, 1)), 5), Some(2));
-        assert_eq!(next_retry(Some((5, 2)), 5), Some(3));
-        assert_eq!(next_retry(Some((5, 3)), 5), None);
-        assert_eq!(next_retry(Some((5, 3)), 6), Some(1)); // 新内容重新计数
+        assert_eq!(next_retry(Some((5, CLIP_RETRIES - 1)), 5), Some(CLIP_RETRIES));
+        assert_eq!(next_retry(Some((5, CLIP_RETRIES)), 5), None);
+        assert_eq!(next_retry(Some((5, CLIP_RETRIES)), 6), Some(1)); // 新内容重新计数
     }
 
     #[test]

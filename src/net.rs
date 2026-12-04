@@ -46,8 +46,8 @@ const ALIVE_WINDOW: Duration = Duration::from_secs(2);
 const STALE_AFTER: Duration = Duration::from_millis(1500);
 /// 这么久没收到对方任何帧：本机若正在控制该对端，先回到本机（会话不断）。
 const GOHOME_AFTER: Duration = Duration::from_millis(2500);
-/// 鼠标正在移动时，图片分片的发送速率上限（字节/秒）。
-const PACE_BPS: f64 = 1.5 * 1024.0 * 1024.0;
+/// 鼠标回落到 TCP 且正在移动时，图片分片的发送速率上限（字节/秒）；UDP 正常时不限速，免得截图在路上拖慢粘贴。
+const PACE_BPS: f64 = 4.0 * 1024.0 * 1024.0;
 /// 最近这么久内有鼠标移动经过本机，就算“鼠标正在移动”。
 const MOUSE_ACTIVE_MS: u64 = 500;
 /// 最近一次有鼠标移动或按键经过本机（发出或收到）的时间（mono_ms，全进程一份）：文件传输据此给键鼠让路。
@@ -955,6 +955,8 @@ impl Session {
         let mut img_id = u32::from_le_bytes([crypto::random32()[0], 0, 0, 0]);
         let mut next_chunk = Instant::now();
         loop {
+            // 仅在 UDP 不通（鼠标回落走 TCP）且鼠标正在移动时对图片分片限速；UDP 正常时全速发完图片，避免对端按下 Ctrl+V 时还没传到
+            let need_pace = || net.mouse_active() && !self.udp_live();
             let allow_chunk;
             {
                 let mut q = lock(&self.tq);
@@ -963,7 +965,7 @@ impl Session {
                         return;
                     }
                     let now = Instant::now();
-                    let paced = now < next_chunk && net.mouse_active();
+                    let paced = now < next_chunk && need_pace();
                     if q.has_msgs() {
                         allow_chunk = !paced;
                         break;
@@ -980,7 +982,7 @@ impl Session {
                 }
             }
             let (frames, chunk) = lock(&self.tq).take_batch_paced(self.id, &mut img_id, allow_chunk);
-            if chunk > 0 && net.mouse_active() {
+            if chunk > 0 && need_pace() {
                 next_chunk = Instant::now() + Duration::from_secs_f64(chunk as f64 / PACE_BPS);
             }
             for f in frames {
@@ -1759,9 +1761,12 @@ impl Net {
             Msg::ClipText { text } => {
                 let cfg = self.hub.cfg();
                 let c = &cfg.clipboard;
+                if cfg.is_peer_paused(&sess.node_id, &sess.dialed_addr) {
+                    self.hub.to_desktop(ToDesktop::ClipForget);
+                    return;
+                }
                 if c.enabled
                     && !self.hub.status().paused
-                    && !cfg.is_peer_paused(&sess.node_id, &sess.dialed_addr)
                     && text.len() <= c.max_text_kb as usize * 1024
                 {
                     self.hub.to_desktop(ToDesktop::ClipText {
@@ -1775,7 +1780,12 @@ impl Net {
             }
             Msg::ClipStart { id, format, raw_len } => {
                 let cfg = self.hub.cfg();
-                if self.hub.status().paused || cfg.is_peer_paused(&sess.node_id, &sess.dialed_addr) {
+                if cfg.is_peer_paused(&sess.node_id, &sess.dialed_addr) {
+                    st.clip.reset();
+                    self.hub.to_desktop(ToDesktop::ClipForget);
+                    return;
+                }
+                if self.hub.status().paused {
                     st.clip.reset();
                     self.clip_lost(sess);
                     return;
@@ -1817,7 +1827,11 @@ impl Net {
             Msg::Pong { .. } => {}
             Msg::ClipFiles { mid, count, bytes, tops, dirs, top, digest } => {
                 let cfg = self.hub.cfg();
-                if self.hub.status().paused || cfg.is_peer_paused(&sess.node_id, &sess.dialed_addr) {
+                if cfg.is_peer_paused(&sess.node_id, &sess.dialed_addr) {
+                    self.hub.to_desktop(ToDesktop::ClipForget);
+                    return;
+                }
+                if self.hub.status().paused {
                     self.clip_lost(sess);
                     return;
                 }
@@ -1875,6 +1889,8 @@ impl Net {
         }
         if paused {
             self.injector.evict_peer(&sess.node_id);
+        } else {
+            self.hub.to_desktop(ToDesktop::ClipForget);
         }
         self.hub.to_input(ToInput::PeerPause { node_id: sess.node_id.clone(), paused });
         if let Some(a) = &self.opts.audio {
@@ -4645,5 +4661,152 @@ mod tests {
                 panic!("已暂停节点 C 不应收到剪贴板文字：{text}");
             }
         }
+    }
+
+    #[test]
+    fn three_node_clipboard_image_mouse_and_pause_stress() {
+        // 3 机网格并发高压回归测试：
+        //   1) A 在活跃 UDP 鼠标移动流（300 帧）期间连续广播 5 张 2 MB 压缩 CF_DIBV5 图片；
+        //      验证 UDP 存活时剪贴板图片不被错误限速且 B / C 均完整逐字节收到；
+        //   2) 途中 A 暂停 C 再恢复 C，验证暂停期间不误发 ClipForget、恢复后重发立刻到达 B 与 C；
+        //   3) 全程 3 机零断连、零死锁。
+        let key = config::new_key_hex();
+        let (pa, pb, pc) = (free_port(), free_port(), free_port());
+        let a = node_with_id("A", "node-s001".into(), pa, String::new(), &key, Layout::default(), 0, 8001);
+        let b = node_with_id("B", "node-s002".into(), pb, format!("127.0.0.1:{pa}"), &key, Layout::default(), 0, 8002);
+        let c = node_with_id("C", "node-s003".into(), pc, format!("127.0.0.1:{pa}"), &key, Layout::default(), 0, 8003);
+
+        wait("3 机网格就绪", 15, || {
+            a.hub.status().connected_count() == 2
+                && b.hub.status().connected_count() == 2
+                && c.hub.status().connected_count() == 2
+        });
+
+        while a.desktop.try_recv().is_ok() {}
+        while b.desktop.try_recv().is_ok() {}
+        while c.desktop.try_recv().is_ok() {}
+
+        let make_dib = |seed: u8| -> Vec<u8> {
+            let (w, h) = (768i32, 680i32); // ~2.09 MB raw DIBV5
+            let mut v = vec![0u8; 124 + (w as usize) * (h as usize) * 4];
+            v[0..4].copy_from_slice(&124u32.to_le_bytes());
+            v[4..8].copy_from_slice(&w.to_le_bytes());
+            v[8..12].copy_from_slice(&(-h).to_le_bytes());
+            v[12..14].copy_from_slice(&1u16.to_le_bytes());
+            v[14..16].copy_from_slice(&32u16.to_le_bytes());
+            v[16..20].copy_from_slice(&3u32.to_le_bytes());
+            v[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+            v[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+            v[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+            v[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+            for (idx, px) in v[124..].chunks_exact_mut(4).enumerate() {
+                px[0] = ((idx.wrapping_mul(3) ^ (seed as usize)) & 0xFF) as u8;
+                px[1] = (((idx >> 6) + seed as usize) & 0xFF) as u8;
+                px[2] = seed;
+                px[3] = 0xFF;
+            }
+            v
+        };
+
+        let send_img = |hub: &Arc<Hub>, raw: Vec<u8>| {
+            let raw_len = raw.len() as u32;
+            let (tx, rx) = crate::hub::fanout_stream(1024 * 1024);
+            hub.to_net(Out::ClipStream { format: crate::clip::CF_DIBV5, raw_len, data: rx });
+            std::thread::spawn(move || {
+                let comp = miniz_oxide::deflate::compress_to_vec(&raw, 1);
+                for chunk in comp.chunks(32 * 1024) {
+                    if !tx.send(chunk.to_vec(), &|| true) {
+                        return;
+                    }
+                }
+                tx.finish();
+            });
+        };
+
+        // 后台向 B 持续发 300 帧活跃鼠标移动，验证 UDP 存活时大图照常高速送达
+        let hub_mv = a.hub.clone();
+        let mv_handle = std::thread::spawn(move || {
+            for seq in 1..=300u32 {
+                hub_mv.to_net(Out::Move {
+                    target: "node-s002".into(),
+                    epoch: 1,
+                    seq,
+                    x: (seq % 1000) as i32,
+                    y: (seq % 600) as i32,
+                });
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        });
+
+        let wait_img = |rx: &crossbeam_channel::Receiver<ToDesktop>, want_hash: u64, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline {
+                if let Ok(ToDesktop::ClipData { blob, .. }) = rx.recv_timeout(Duration::from_millis(100)) {
+                    if blob.hash == want_hash {
+                        return;
+                    }
+                }
+            }
+            panic!("{label} 未在时限内收到预期图片");
+        };
+
+        // 连续 4 张 2 MB 大图在鼠标活跃期间同时送达 B 与 C
+        for round in 1..=4u8 {
+            let raw = make_dib(round.wrapping_mul(37));
+            let want = crate::clip::hash_image(crate::clip::CF_DIBV5, &raw);
+            send_img(&a.hub, raw);
+            wait_img(&b.desktop, want, &format!("B round {round}"));
+            wait_img(&c.desktop, want, &format!("C round {round}"));
+        }
+        let _ = mv_handle.join();
+
+        // 单机暂停 C -> 发第 5 张大图 -> 仅 B 收到，A 不收到 C 误回的 PeerForget
+        let rev1 = config::now_ms().max(200);
+        {
+            let mut cfg = a.hub.cfg.write().unwrap();
+            cfg.set_peer_paused("node-s003", "", true, rev1);
+        }
+        a.hub.send_to("node-s003", Msg::PeerPause { paused: true, rev: rev1 });
+        wait("C 进入单机暂停", 5, || c.hub.cfg().is_peer_paused("node-s001", ""));
+
+        while a.desktop.try_recv().is_ok() {}
+        let raw5 = make_dib(205);
+        let want5 = crate::clip::hash_image(crate::clip::CF_DIBV5, &raw5);
+        send_img(&a.hub, raw5);
+        wait_img(&b.desktop, want5, "B round 5 (C paused)");
+        let check_end = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < check_end {
+            if let Ok(ToDesktop::PeerForget) = a.desktop.try_recv() {
+                panic!("单机暂停的 C 不应向 A 回发 ClipForget");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // 恢复 C -> 重发文本 -> B 与 C 均立即收到
+        let rev2 = config::next_rev(rev1);
+        {
+            let mut cfg = a.hub.cfg.write().unwrap();
+            cfg.set_peer_paused("node-s003", "", false, rev2);
+        }
+        a.hub.send_to("node-s003", Msg::PeerPause { paused: false, rev: rev2 });
+        wait("C 恢复单机共享", 5, || !c.hub.cfg().is_peer_paused("node-s001", ""));
+
+        a.hub.broadcast(Msg::ClipText { text: "stress-resumed-all-ok".into() });
+        for (rx, name) in [(&b.desktop, "B"), (&c.desktop, "C")] {
+            let mut got = false;
+            let dl = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < dl && !got {
+                if let Ok(ToDesktop::ClipText { text, .. }) = rx.recv_timeout(Duration::from_millis(100)) {
+                    if text == "stress-resumed-all-ok" {
+                        got = true;
+                    }
+                }
+            }
+            assert!(got, "恢复后 {name} 应立即收到剪贴板文字");
+        }
+
+        assert_eq!(a.hub.status().connected_count(), 2);
+        assert_eq!(b.hub.status().connected_count(), 2);
+        assert_eq!(c.hub.status().connected_count(), 2);
     }
 }

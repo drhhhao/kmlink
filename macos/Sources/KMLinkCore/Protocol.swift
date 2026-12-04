@@ -3,7 +3,7 @@ import zlib
 
 public enum KMProto {
     public static let protoVersion: UInt32 = 2
-    public static let appVersion: String = "0.2.1-mac"
+    public static let appVersion: String = "0.2.2-mac"
 
     public static let capKbd: UInt32 = 1
     public static let capAudio: UInt32 = 2
@@ -596,7 +596,8 @@ public enum RawDeflate {
                 stream.avail_in = uInt(step)
 
                 let flush = isLast ? Z_FINISH : Z_NO_FLUSH
-                repeat {
+                while true {
+                    let prevIn = Int(stream.avail_in)
                     let rc: Int32 = outBuf.withUnsafeMutableBytes { outPtr in
                         stream.next_out = outPtr.bindMemory(to: Bytef.self).baseAddress
                         stream.avail_out = uInt(chunkCap)
@@ -606,17 +607,29 @@ public enum RawDeflate {
                     if produced > 0 {
                         output.append(contentsOf: outBuf[0..<produced])
                     }
+                    let consumed = prevIn - Int(stream.avail_in)
+                    inOffset += consumed
                     if rc == Z_STREAM_END {
                         return true
                     }
                     if rc != Z_OK && rc != Z_BUF_ERROR {
                         return false
                     }
-                } while stream.avail_out == 0
-
-                inOffset += step
+                    if isLast {
+                        if rc == Z_BUF_ERROR && produced == 0 && consumed == 0 {
+                            return false
+                        }
+                        continue
+                    }
+                    if stream.avail_in == 0 && stream.avail_out > 0 {
+                        break
+                    }
+                    if produced == 0 && consumed == 0 {
+                        return false
+                    }
+                }
                 if isLast {
-                    return true
+                    return false
                 }
             }
         }

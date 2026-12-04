@@ -88,9 +88,9 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.1</string>
+    <string>0.2.2</string>
     <key>CFBundleVersion</key>
-    <string>0.2.1</string>
+    <string>0.2.2</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -99,6 +99,8 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
     <true/>
     <key>NSAudioCaptureUsageDescription</key>
     <string>kmlink 需要采集系统音频以实现两台电脑间的实时声音互通。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>kmlink 需要在局域网内连接你的其他电脑以同步键鼠、剪贴板、文件与声音。</string>
 </dict>
 </plist>
 EOF

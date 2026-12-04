@@ -445,7 +445,7 @@ public struct KMConfig: Codable, Equatable, Sendable {
             if !nid.isEmpty && !b.nodeId.isEmpty && b.nodeId == nid {
                 return true
             }
-            if nid.isEmpty && !host.isEmpty && b.nodeId.isEmpty {
+            if !host.isEmpty && b.nodeId.isEmpty {
                 let bh = b.addr.split(separator: ":").first.map(String.init) ?? b.addr
                 if !bh.isEmpty && bh.lowercased() == host.lowercased() {
                     return true

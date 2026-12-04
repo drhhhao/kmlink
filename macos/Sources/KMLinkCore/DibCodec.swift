@@ -100,11 +100,114 @@ public enum DibCodec {
         return nil
     }
 
-    /// Fast direct decoder for standard 24-bit and 32-bit BI_RGB DIBs (handles opaque alpha=0 properly).
-    private static func decodeDibFast(_ dib: Data, info: DibInfo) -> CGImage? {
-        guard info.compression == 0, (info.bitCount == 24 || info.bitCount == 32) else {
+    /// Converts Windows CF_DIB / CF_DIBV5 bytes into both PNG and LZW-compressed TIFF for broad macOS app paste compatibility.
+    public static func dibToPasteboardImages(_ dib: Data) -> (png: Data, tiff: Data?)? {
+        guard let info = parseHeader(dib) else { return nil }
+        guard let cgImage = decodeDibFast(dib, info: info) ?? decodeDibViaBMP(dib, info: info) else {
             return nil
         }
+        guard let png = encodePNG(cgImage) else { return nil }
+        return (png, encodeTIFF(cgImage))
+    }
+
+    private struct ChannelMask {
+        let mask: UInt32
+        let shift: Int
+        let bits: Int
+        let maxVal: UInt32
+
+        init?(_ mask: UInt32) {
+            if mask == 0 {
+                self.mask = 0
+                self.shift = 0
+                self.bits = 0
+                self.maxVal = 0
+                return
+            }
+            let shift = mask.trailingZeroBitCount
+            let shifted = mask >> shift
+            let bits = shifted.nonzeroBitCount
+            let expected: UInt32 = bits >= 32 ? UInt32.max : ((UInt32(1) << bits) - 1)
+            guard shifted == expected else { return nil }
+            self.mask = mask
+            self.shift = shift
+            self.bits = bits
+            self.maxVal = expected
+        }
+
+        @inline(__always)
+        func extract(_ pixel: UInt32) -> UInt8 {
+            if mask == 0 || bits == 0 { return 0 }
+            let raw = (pixel & mask) >> shift
+            if bits == 8 { return UInt8(raw & 0xFF) }
+            if bits > 8 { return UInt8((raw >> (bits - 8)) & 0xFF) }
+            return UInt8((raw * 255 + maxVal / 2) / maxVal)
+        }
+    }
+
+    /// Fast direct decoder for 16/24/32-bit BI_RGB, BI_BITFIELDS (3), and BI_ALPHABITFIELDS (6) DIB/DIBV5 payloads.
+    private static func decodeDibFast(_ dib: Data, info: DibInfo) -> CGImage? {
+        guard (info.compression == 0 && (info.bitCount == 16 || info.bitCount == 24 || info.bitCount == 32))
+            || ((info.compression == 3 || info.compression == 6) && (info.bitCount == 16 || info.bitCount == 32)) else {
+            return nil
+        }
+
+        func readU32(_ off: Int) -> UInt32 {
+            dib.withUnsafeBytes { ptr in
+                var v: UInt32 = 0
+                memcpy(&v, ptr.baseAddress!.advanced(by: off), 4)
+                return UInt32(littleEndian: v)
+            }
+        }
+
+        let headerSize = Int(readU32(0))
+        let rMaskVal: UInt32
+        let gMaskVal: UInt32
+        let bMaskVal: UInt32
+        let aMaskVal: UInt32
+        let isStandardBGRA32: Bool
+
+        if info.compression == 0 {
+            if info.bitCount == 16 {
+                // Windows BI_RGB 16-bit is standard X1R5G5B5
+                rMaskVal = 0x7C00
+                gMaskVal = 0x03E0
+                bMaskVal = 0x001F
+                aMaskVal = 0
+                isStandardBGRA32 = false
+            } else {
+                rMaskVal = 0x00FF0000
+                gMaskVal = 0x0000FF00
+                bMaskVal = 0x000000FF
+                aMaskVal = info.bitCount == 32 ? 0xFF000000 : 0
+                isStandardBGRA32 = (info.bitCount == 32)
+            }
+        } else {
+            guard dib.count >= 52 else { return nil }
+            rMaskVal = readU32(40)
+            gMaskVal = readU32(44)
+            bMaskVal = readU32(48)
+            let hasAlphaMask = (headerSize >= 56) || (headerSize == 40 && info.compression == 6)
+            if hasAlphaMask {
+                guard dib.count >= 56 else { return nil }
+                aMaskVal = readU32(52)
+            } else {
+                aMaskVal = 0
+            }
+            isStandardBGRA32 = (info.bitCount == 32
+                && rMaskVal == 0x00FF0000
+                && gMaskVal == 0x0000FF00
+                && bMaskVal == 0x000000FF
+                && (aMaskVal == 0xFF000000 || aMaskVal == 0))
+        }
+
+        guard let rCh = ChannelMask(rMaskVal),
+              let gCh = ChannelMask(gMaskVal),
+              let bCh = ChannelMask(bMaskVal),
+              let aCh = ChannelMask(aMaskVal) else {
+            return nil
+        }
+
         let w = Int(info.width)
         let h = abs(Int(info.height))
         let topDown = info.height < 0
@@ -113,6 +216,7 @@ public enum DibCodec {
         var rgba = Data(count: dstStride * h)
 
         var anyNonZeroAlpha = false
+        let checkAllZeroAlpha = (aMaskVal != 0)
         dib.withUnsafeBytes { srcRaw in
             rgba.withUnsafeMutableBytes { dstRaw in
                 let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress!.advanced(by: info.bitsOffset)
@@ -121,18 +225,29 @@ public enum DibCodec {
                     let srcY = topDown ? y : (h - 1 - y)
                     let sRow = srcBase.advanced(by: srcY * srcStride)
                     let dRow = dstBase.advanced(by: y * dstStride)
-                    if info.bitCount == 32 {
-                        for x in 0..<w {
-                            let s = x * 4
-                            let d = x * 4
-                            let a = sRow[s + 3]
-                            if a != 0 { anyNonZeroAlpha = true }
-                            dRow[d] = sRow[s + 2]     // R
-                            dRow[d + 1] = sRow[s + 1] // G
-                            dRow[d + 2] = sRow[s]     // B
-                            dRow[d + 3] = a           // A
+                    if isStandardBGRA32 {
+                        if aMaskVal != 0 {
+                            for x in 0..<w {
+                                let s = x * 4
+                                let d = x * 4
+                                let a = sRow[s + 3]
+                                if a != 0 { anyNonZeroAlpha = true }
+                                dRow[d] = sRow[s + 2]     // R
+                                dRow[d + 1] = sRow[s + 1] // G
+                                dRow[d + 2] = sRow[s]     // B
+                                dRow[d + 3] = a           // A
+                            }
+                        } else {
+                            for x in 0..<w {
+                                let s = x * 4
+                                let d = x * 4
+                                dRow[d] = sRow[s + 2]     // R
+                                dRow[d + 1] = sRow[s + 1] // G
+                                dRow[d + 2] = sRow[s]     // B
+                                dRow[d + 3] = 255         // A (opaque)
+                            }
                         }
-                    } else {
+                    } else if info.bitCount == 24 {
                         for x in 0..<w {
                             let s = x * 3
                             let d = x * 4
@@ -141,10 +256,37 @@ public enum DibCodec {
                             dRow[d + 2] = sRow[s]     // B
                             dRow[d + 3] = 255         // A
                         }
+                    } else if info.bitCount == 32 {
+                        for x in 0..<w {
+                            let s = x * 4
+                            let d = x * 4
+                            let px = UInt32(sRow[s])
+                                | (UInt32(sRow[s + 1]) << 8)
+                                | (UInt32(sRow[s + 2]) << 16)
+                                | (UInt32(sRow[s + 3]) << 24)
+                            let a: UInt8 = aMaskVal != 0 ? aCh.extract(px) : 255
+                            if aMaskVal != 0 && a != 0 { anyNonZeroAlpha = true }
+                            dRow[d] = rCh.extract(px)
+                            dRow[d + 1] = gCh.extract(px)
+                            dRow[d + 2] = bCh.extract(px)
+                            dRow[d + 3] = a
+                        }
+                    } else { // 16-bit
+                        for x in 0..<w {
+                            let s = x * 2
+                            let d = x * 4
+                            let px = UInt32(sRow[s]) | (UInt32(sRow[s + 1]) << 8)
+                            let a: UInt8 = aMaskVal != 0 ? aCh.extract(px) : 255
+                            if aMaskVal != 0 && a != 0 { anyNonZeroAlpha = true }
+                            dRow[d] = rCh.extract(px)
+                            dRow[d + 1] = gCh.extract(px)
+                            dRow[d + 2] = bCh.extract(px)
+                            dRow[d + 3] = a
+                        }
                     }
                 }
-                if info.bitCount == 32 && !anyNonZeroAlpha {
-                    // Many Windows apps (e.g. GDI screenshots) set BI_RGB 32-bit alpha to 0 (XRGB).
+                if checkAllZeroAlpha && !anyNonZeroAlpha {
+                    // Many Windows apps (e.g. GDI screenshots / CF_DIBV5) leave the alpha channel as all 0s (XRGB).
                     for i in stride(from: 3, to: dstStride * h, by: 4) {
                         dstBase[i] = 255
                     }
@@ -195,6 +337,18 @@ public enum DibCodec {
         return out as Data
     }
 
+    public static func encodeTIFF(_ image: CGImage) -> Data? {
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.tiff.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let tiffOpts: [CFString: Any] = [kCGImagePropertyTIFFCompression: 5] // LZW
+        let props: [CFString: Any] = [kCGImagePropertyTIFFDictionary: tiffOpts]
+        CGImageDestinationAddImage(dest, image, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
     /// Converts PNG / TIFF / image data from macOS NSPasteboard into standard 32-bit bottom-up Windows CF_DIB (40-byte BITMAPINFOHEADER).
     public static func imageDataToDIB(_ imageData: Data) -> Data? {
         guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
@@ -225,7 +379,11 @@ public enum DibCodec {
                 space: colorSpace,
                 bitmapInfo: bitmapInfo
             ) else { return false }
-            // Fill white background behind transparent areas? Keep alpha intact (unpremultiply not required for standard screenshots; fill white if opaque)
+            // Windows 40-byte BI_RGB CF_DIB treats the 4th byte as opaque padding (BGRX).
+            // Composite transparent PNGs and macOS window screenshots onto opaque white so
+            // transparent areas and drop shadows never render pitch black on Windows.
+            ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
             ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }

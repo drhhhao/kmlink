@@ -63,8 +63,9 @@ fn root() -> Option<PathBuf> {
     Some(p)
 }
 
-/// 受保护的权限：属主 Administrators；SYSTEM、Administrators 完全控制，Users 只读（微信、资源管理器要读）。
-const ROOT_SDDL: windows::core::PCWSTR = windows::core::w!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)");
+/// 受保护的权限：属主 Administrators；SYSTEM、Administrators 完全控制，Users 与 AppContainer 只读（微信、资源管理器、UWP/浏览器均要读）。
+const ROOT_SDDL: windows::core::PCWSTR =
+    windows::core::w!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;AC)");
 
 /// 管理员身份运行时：根目录要么由本程序带着受保护的权限一次建好（中间没有空档），要么已存在且属主是
 /// Administrators / SYSTEM（只有管理员能把属主设成它们：普通权限的程序抢先建的不会是）。再以不跟随联接点的方式
@@ -162,11 +163,11 @@ pub fn start() {
     });
 }
 
-/// 写入剪贴板成功后调用：够条件就开始预取（之前没做完的那份作废）。
+/// 写入剪贴板成功后调用：总共 ≤ PREFETCH_MAX（50 MB）的局域网或 USB 线文件自动预取到临时目录，
+/// 完成后换成真正的 CF_HDROP，确保微信、QQ、飞书、浏览器、IDE 等非资源管理器应用也能直接 Ctrl+V 粘贴。
 pub fn begin(r: Arc<Remote>) {
     let g = GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    let Some(f) = super::get() else { return };
-    if r.man.bytes > super::PREFETCH_MAX || !f.via_cable(&r.source_node_id) || r.man.files() == 0 {
+    if super::get().is_none() || r.man.bytes > super::PREFETCH_MAX {
         return;
     }
     if let Some(tx) = TX.get() {
@@ -219,8 +220,7 @@ fn filetime_to_system(ft: u64) -> SystemTime {
 
 fn run(r: &Arc<Remote>, g: u64) {
     let Some(files) = super::get() else { return };
-    let live =
-        || !STOP.load(Ordering::SeqCst) && GEN.load(Ordering::SeqCst) == g && files.fetch.alive(&r.mid) && files.via_cable(&r.source_node_id);
+    let live = || !STOP.load(Ordering::SeqCst) && GEN.load(Ordering::SeqCst) == g && files.fetch.alive(&r.mid);
     let Some(base) = root() else { return };
     let need = r.man.bytes + MIN_FREE.max(r.man.bytes / 20);
     if free_space(&base).is_some_and(|f| f < need) {
@@ -276,6 +276,13 @@ fn fill_one(files: &super::Files, r: &Arc<Remote>, i: usize, dir: &Path, live: &
             }
             if !live() {
                 return false;
+            }
+            // 局域网/Wi-Fi 下若键鼠正在跨屏移动，略作礼让避免抢占无线带宽
+            if !files.via_cable(&r.source_node_id) && crate::net::input_active() {
+                std::thread::sleep(Duration::from_millis(40));
+                if !live() {
+                    return false;
+                }
             }
             let n = ((it.s - pos) as usize).min(BUF);
             match files.fetch.read(r, i as u32, pos, &mut buf[..n], true) {

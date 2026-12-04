@@ -1637,6 +1637,7 @@ public final class NetEngine: @unchecked Sendable {
                         sess.enqueue(.clipForget)
                     }
                 case let .end(id, total):
+                    let hadStream = clipRx.isActive(id: id)
                     if let finished = clipRx.finish(id: id, total: total) {
                         if finished.format == KMProto.cfUnicodeText {
                             let text = DibCodec.decodeUTF16LEUntilNul(finished.raw)
@@ -1646,7 +1647,7 @@ public final class NetEngine: @unchecked Sendable {
                         } else {
                             delegate?.netDidReceiveClipImage(fromNodeId: sess.nodeId, dib: finished.raw, format: finished.format)
                         }
-                    } else {
+                    } else if hadStream, delegate?.currentConfig().isPeerPaused(sess.nodeId) != true {
                         sess.enqueue(.clipForget)
                     }
                 case let .abort(id):
@@ -1806,7 +1807,7 @@ public final class NetEngine: @unchecked Sendable {
             for p in peerList {
                 let nid = KMProto.sanitizeName(p.nodeId.trimmingCharacters(in: .whitespacesAndNewlines))
                 if nid.isEmpty || nid == cfg.nodeId || p.addrs.isEmpty { continue }
-                if cfg.isPeerBlocked(nodeId: nid, addr: p.addrs.first ?? "") { continue }
+                if p.addrs.contains(where: { cfg.isPeerBlocked(nodeId: nid, addr: $0) }) { continue }
                 if var existing = gossipPeers[nid] {
                     existing.name = KMProto.sanitizeName(p.name)
                     for a in p.addrs where !existing.addrs.contains(a) {
@@ -1891,8 +1892,14 @@ public final class NetEngine: @unchecked Sendable {
         case let .audioAck(playing):
             delegate?.netDidReceiveAudioAck(nodeId: sess.nodeId, sid: sess.id, playing: playing)
         case let .clipFiles(mid, count, bytes, tops, dirs, top, digest):
-            let summary = FileSummary(mid: mid, count: count, bytes: bytes, tops: tops, dirs: dirs, top: KMProto.sanitizeName(top), digest: digest)
-            delegate?.netDidReceiveClipFiles(fromNodeId: sess.nodeId, summary: summary)
+            guard let cfg = delegate?.currentConfig() else { return }
+            if cfg.isPeerPaused(sess.nodeId) { return }
+            if cfg.clipboard.enabled && cfg.clipboard.files {
+                let summary = FileSummary(mid: mid, count: count, bytes: bytes, tops: tops, dirs: dirs, top: KMProto.sanitizeName(top), digest: digest)
+                delegate?.netDidReceiveClipFiles(fromNodeId: sess.nodeId, summary: summary)
+            } else {
+                sess.enqueue(.clipForget)
+            }
         case .fileDial:
             delegate?.netDidReceiveFileDial(nodeId: sess.nodeId, sid: sess.id)
         case let .ping(t):
@@ -1900,14 +1907,24 @@ public final class NetEngine: @unchecked Sendable {
         case .pong:
             break
         case let .clipText(text):
-            if let cfg = delegate?.currentConfig(), cfg.clipboard.enabled,
+            guard let cfg = delegate?.currentConfig() else { return }
+            if cfg.isPeerPaused(sess.nodeId) { return }
+            if cfg.clipboard.enabled,
                text.utf8.count <= Int(cfg.clipboard.maxTextKB) * 1024 {
                 delegate?.netDidReceiveClipText(fromNodeId: sess.nodeId, text: text)
             } else {
                 sess.enqueue(.clipForget)
             }
         case let .clipStart(id, format, rawLen):
-            guard let cfg = delegate?.currentConfig(), cfg.clipboard.enabled, !cfg.isPeerPaused(sess.nodeId) else {
+            guard let cfg = delegate?.currentConfig() else {
+                clipRx.reset()
+                return
+            }
+            if cfg.isPeerPaused(sess.nodeId) {
+                clipRx.reset()
+                return
+            }
+            guard cfg.clipboard.enabled else {
                 clipRx.reset()
                 sess.enqueue(.clipForget)
                 return
@@ -2013,6 +2030,10 @@ private struct IncomingClipState {
     private var cur: Active?
 
     mutating func reset() { cur = nil }
+
+    func isActive(id: UInt32) -> Bool {
+        cur?.id == id
+    }
 
     mutating func start(id: UInt32, format: UInt32, rawLen: Int, maxBytes: Int) -> Bool {
         cur = nil

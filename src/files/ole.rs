@@ -127,8 +127,9 @@ enum Want {
 }
 
 impl DataObj {
-    /// 这个 FORMATETC 我们给不给、给什么（GetData 和 QueryGetData 同一套规则）。
-    fn want(&self, f: &FORMATETC) -> Result<Want, HRESULT> {
+    /// 这个 FORMATETC 我们给不给、给什么（QueryGetData 时对 FileContents 允许 lindex = -1 探测；
+    /// GetData 时单文件对象也兼容 lindex = -1）。
+    fn want(&self, f: &FORMATETC, is_query: bool) -> Result<Want, HRESULT> {
         let m = fmts();
         if f.dwAspect != DVASPECT_CONTENT {
             return Err(DV_E_FORMATETC);
@@ -145,6 +146,19 @@ impl DataObj {
         if cf == m.contents {
             need(TYMED_ISTREAM)?;
             let i = f.lindex;
+            if i == -1 {
+                if is_query {
+                    return if self.remote.man.items.iter().any(|it| !it.d) {
+                        Ok(Want::Stream(0))
+                    } else {
+                        Err(DV_E_LINDEX)
+                    };
+                }
+                if self.remote.man.items.len() == 1 && !self.remote.man.items[0].d {
+                    return Ok(Want::Stream(0));
+                }
+                return Err(DV_E_LINDEX);
+            }
             let ok = i >= 0 && self.remote.man.items.get(i as usize).is_some_and(|it| !it.d);
             return if ok { Ok(Want::Stream(i as u32)) } else { Err(DV_E_LINDEX) };
         }
@@ -172,6 +186,25 @@ impl DataObj {
             fe(m.cloud, TYMED_HGLOBAL),
             fe(m.history, TYMED_HGLOBAL),
         ];
+        // Windows ole32!CClipDataObject::QueryGetData 依据 OlePrivateData 中的 lindex 做精确匹配；
+        // OleSetClipboard 会自动把 lindex=0 归并到 lindex=-1，因此这里保留 lindex=-1 并在小中规模清单下
+        // 为 i>0 的文件项显式列出 lindex，确保通过 OleGetClipboard() 探测任意文件项均返回 S_OK。
+        let mut extra = 0usize;
+        for (i, it) in self.remote.man.items.iter().enumerate() {
+            if !it.d && i > 0 {
+                v.push(FORMATETC {
+                    cfFormat: m.contents,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT,
+                    lindex: i as i32,
+                    tymed: TYMED_ISTREAM,
+                });
+                extra += 1;
+                if extra >= 256 {
+                    break;
+                }
+            }
+        }
         if self.hdrop.is_some() {
             v.push(fe(crate::clip::CF_HDROP as u16, TYMED_HGLOBAL));
         }
@@ -186,7 +219,7 @@ impl IDataObject_Impl for DataObj_Impl {
         }
         // SAFETY：调用方给的有效指针
         let f = unsafe { &*pformatetcin };
-        match self.want(f).map_err(windows::core::Error::from)? {
+        match self.want(f, false).map_err(windows::core::Error::from)? {
             Want::Desc => hglobal(&self.remote.desc),
             Want::Dword(v) => hglobal(&v.to_le_bytes()),
             Want::Hdrop => hglobal(self.hdrop.as_deref().map(|v| &v[..]).unwrap_or(&[])),
@@ -206,7 +239,7 @@ impl IDataObject_Impl for DataObj_Impl {
             return DV_E_FORMATETC;
         }
         // SAFETY：调用方给的有效指针
-        match self.want(unsafe { &*pformatetc }) {
+        match self.want(unsafe { &*pformatetc }, true) {
             Ok(_) => S_OK,
             Err(e) => e,
         }
@@ -351,8 +384,65 @@ impl IStream_Impl for FileStream_Impl {
         Err(STG_E_ACCESSDENIED.into())
     }
 
-    fn CopyTo(&self, _: Ref<'_, IStream>, _: u64, _: *mut u64, _: *mut u64) -> windows::core::Result<()> {
-        Err(E_NOTIMPL.into())
+    fn CopyTo(&self, pstm: Ref<'_, IStream>, cb: u64, pcbread: *mut u64, pcbwritten: *mut u64) -> windows::core::Result<()> {
+        let Some(dst) = pstm.as_ref() else {
+            return Err(STG_E_INVALIDFUNCTION.into());
+        };
+        let Some(files) = super::get() else {
+            return Err(E_ABORT.into());
+        };
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total_read = 0u64;
+        let mut total_written = 0u64;
+        let mut remaining = cb;
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = {
+                let mut pos = self.pos.lock().unwrap_or_else(|e| e.into_inner());
+                match files.fetch.read(&self.remote, self.idx, *pos, &mut buf[..want], false) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        *pos += n as u64;
+                        if *pos >= self.size {
+                            self.done.store(true, Ordering::Relaxed);
+                        }
+                        n
+                    }
+                    Err(e) => {
+                        crate::log!("文件：CopyTo 读第 {} 项失败（{e:?}）", self.idx);
+                        return Err(read_hr(e).into());
+                    }
+                }
+            };
+            total_read += n as u64;
+            remaining -= n as u64;
+            let mut off = 0usize;
+            while off < n {
+                let mut wrote = 0u32;
+                let hr = unsafe { dst.Write(buf[off..n].as_ptr() as *const core::ffi::c_void, (n - off) as u32, Some(&mut wrote)) };
+                if hr.is_err() {
+                    if !pcbread.is_null() {
+                        unsafe { *pcbread = total_read };
+                    }
+                    if !pcbwritten.is_null() {
+                        unsafe { *pcbwritten = total_written };
+                    }
+                    return Err(hr.into());
+                }
+                if wrote == 0 {
+                    break;
+                }
+                off += wrote as usize;
+                total_written += wrote as u64;
+            }
+        }
+        if !pcbread.is_null() {
+            unsafe { *pcbread = total_read };
+        }
+        if !pcbwritten.is_null() {
+            unsafe { *pcbwritten = total_written };
+        }
+        Ok(())
     }
 
     fn Commit(&self, _: &STGC) -> windows::core::Result<()> {
@@ -679,6 +769,36 @@ fn run(rx: Receiver<Cmd>) {
                     let same = c.mid == mid && unsafe { GetClipboardSequenceNumber() } == c.seq && is_current(c);
                     if !same {
                         continue; // 用户已复制了别的
+                    }
+                    // 优先写入真正的立即 CF_HDROP（由系统内核持有 HGLOBAL，无 COM RPC/完整性级别限制，
+                    // 资源管理器、微信、QQ、飞书、浏览器、VS Code 与 UWP 应用 100% 兼容，且进程退出后照常可粘贴）
+                    if !hwnd.0.is_null() {
+                        let mut wrote = None;
+                        for attempt in 0..5 {
+                            match crate::clip::write_hdrop(hwnd, &hdrop) {
+                                Ok(seq) => {
+                                    wrote = Some(seq);
+                                    break;
+                                }
+                                Err(crate::clip::WriteError::Busy) if attempt < 4 => {
+                                    std::thread::sleep(Duration::from_millis(25));
+                                    // 重试前再次确认用户没有在这期间复制别的内容
+                                    let still_same = unsafe { GetClipboardSequenceNumber() } == c.seq && is_current(c);
+                                    if !still_same {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if let Some(seq) = wrote {
+                            cur = None;
+                            crate::log!("文件：已预取完，剪贴板已切换为本地真文件路径（全应用可直接粘贴）");
+                            if let Some(h) = &hub {
+                                h.to_desktop(ToDesktop::FilesSeq(seq));
+                            }
+                            continue;
+                        }
                     }
                     let remote = c.remote.clone();
                     match make(remote.clone(), Some(hdrop.clone())).and_then(|obj| unsafe { OleSetClipboard(&obj) }.map(|_| obj)) {

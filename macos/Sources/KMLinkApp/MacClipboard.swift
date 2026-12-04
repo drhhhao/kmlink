@@ -4,10 +4,18 @@ import Foundation
 import KMLinkCore
 
 /// Bidirectional macOS NSPasteboard watcher and writer for files, text, and images across N machines.
-/// Supports direct origin-to-all broadcast, content-hash echo suppression, and deterministic 80ms nodeId tie-break.
+/// Supports direct origin-to-all broadcast, remote-vs-local echo suppression, and deterministic 40ms nodeId tie-break.
 final class MacClipboardSync: @unchecked Sendable {
+    private static let pollIntervalSec: TimeInterval = 0.040
+    private static let settleDelaySec: TimeInterval = 0.035
+    private static let maxEmptyRetries: Int = 8
     private static let streamTextThreshold = 64 * 1024
-    private static let concurrentTieWindowSec: TimeInterval = 0.080
+    private static let concurrentTieWindowSec: TimeInterval = 0.040
+    private static let localDedupWindowSec: TimeInterval = 0.800
+    private static let jpegType = NSPasteboard.PasteboardType("public.jpeg")
+    private static let heicType = NSPasteboard.PasteboardType("public.heic")
+    private static let finderNodeRefType = NSPasteboard.PasteboardType("com.apple.finder.noderef")
+    private static let staticImageExts: Set<String> = ["png", "jpg", "jpeg", "bmp", "webp"]
     private static let concealedTypes: [NSPasteboard.PasteboardType] = [
         NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
         NSPasteboard.PasteboardType("org.nspasteboard.TransientType"),
@@ -26,22 +34,31 @@ final class MacClipboardSync: @unchecked Sendable {
     var onSendForget: (@Sendable () -> Void)?
 
     private let lock = NSLock()
-    private let imageQueue = DispatchQueue(label: "kmlink.clip.image", qos: .userInitiated)
+    private let workQueue = DispatchQueue(label: "kmlink.clip.work", qos: .userInitiated)
     private var imageGen: UInt64 = 0
+    private var sendGen: UInt64 = 0
     private var timer: DispatchSourceTimer?
-    private var lastChangeCount: Int = 0
+    private var seenChangeCount: Int = 0
+    private var processedChangeCount: Int = 0
+    private var seenChangeAt: TimeInterval = 0
+    private var emptyRetries: Int = 0
     private var lastSyncedDigest: Data?
+    private var lastSyncedIsRemote: Bool = false
+    private var lastSyncedAt: TimeInterval = 0
     private var lastLocalCopyAt: TimeInterval = 0
 
     func start() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            let initCount = NSPasteboard.general.changeCount
             self.lock.lock()
-            self.lastChangeCount = NSPasteboard.general.changeCount
+            self.seenChangeCount = initCount
+            self.processedChangeCount = initCount
+            self.emptyRetries = 0
             self.lock.unlock()
 
             let t = DispatchSource.makeTimerSource(queue: .main)
-            t.schedule(deadline: .now() + 0.25, repeating: 0.25)
+            t.schedule(deadline: .now() + Self.pollIntervalSec, repeating: Self.pollIntervalSec)
             t.setEventHandler { [weak self] in
                 self?.pollPasteboard()
             }
@@ -63,7 +80,39 @@ final class MacClipboardSync: @unchecked Sendable {
     func forgetSynced() {
         lock.lock()
         lastSyncedDigest = nil
+        lastSyncedIsRemote = false
+        lastSyncedAt = 0
+        sendGen &+= 1
         lock.unlock()
+    }
+
+    private func currentSendGen() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return sendGen
+    }
+
+    /// Checks whether a local pasteboard change with `digest` should be suppressed.
+    /// Remote-origin content is never echoed back; local-origin content deduplicates only within 800ms
+    /// so genuine user re-copies (`⌘C` again) always synchronize.
+    private func tryBeginLocalSend(digest: Data, now: TimeInterval) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        if lastSyncedDigest == digest {
+            if lastSyncedIsRemote {
+                return nil
+            }
+            let elapsed = now - lastSyncedAt
+            if elapsed >= 0 && elapsed < Self.localDedupWindowSec {
+                return nil
+            }
+        }
+        lastSyncedDigest = digest
+        lastSyncedIsRemote = false
+        lastSyncedAt = now
+        lastLocalCopyAt = now
+        sendGen &+= 1
+        return sendGen
     }
 
     private func shouldYieldToConcurrentLocalCopy(fromNodeId: String) -> Bool {
@@ -72,7 +121,7 @@ final class MacClipboardSync: @unchecked Sendable {
         lock.lock()
         let delta = now - lastLocalCopyAt
         lock.unlock()
-        // Deterministic concurrent copy tie-break within 80ms: smaller nodeId wins
+        // Deterministic concurrent copy tie-break within 40ms: smaller nodeId wins
         return delta >= 0 && delta < Self.concurrentTieWindowSec && !localId.isEmpty && !fromNodeId.isEmpty && localId < fromNodeId
     }
 
@@ -80,11 +129,10 @@ final class MacClipboardSync: @unchecked Sendable {
         guard !text.isEmpty else { return }
         if shouldYieldToConcurrentLocalCopy(fromNodeId: fromNodeId) { return }
         let digest = sha256(Data(text.utf8))
+
         lock.lock()
-        if lastSyncedDigest == digest {
-            lock.unlock()
-            return
-        }
+        imageGen &+= 1
+        sendGen &+= 1
         lock.unlock()
 
         let srcLabel = fromName.isEmpty ? fromNodeId : fromName
@@ -93,9 +141,15 @@ final class MacClipboardSync: @unchecked Sendable {
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(text, forType: .string)
+            let curCount = pb.changeCount
+            let now = ProcessInfo.processInfo.systemUptime
             self.lock.lock()
-            self.lastChangeCount = pb.changeCount
+            self.seenChangeCount = curCount
+            self.processedChangeCount = curCount
+            self.emptyRetries = 0
             self.lastSyncedDigest = digest
+            self.lastSyncedIsRemote = true
+            self.lastSyncedAt = now
             self.lock.unlock()
             kmlog("已同步来自「\(srcLabel)」的文字剪贴板（\(text.utf8.count) 字节）")
         }
@@ -105,20 +159,21 @@ final class MacClipboardSync: @unchecked Sendable {
         if shouldYieldToConcurrentLocalCopy(fromNodeId: fromNodeId) { return }
         lock.lock()
         imageGen &+= 1
+        sendGen &+= 1
         let myGen = imageGen
         lock.unlock()
 
         let srcLabel = fromName.isEmpty ? fromNodeId : fromName
-        imageQueue.async { [weak self] in
+        workQueue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
             let stale = self.imageGen != myGen
             self.lock.unlock()
             if stale { return }
 
-            let result: (png: Data, digest: Data)? = autoreleasepool {
-                guard let png = DibCodec.dibToPNG(dib) else { return nil }
-                return (png, self.sha256(png))
+            let result: (png: Data, tiff: Data?, digest: Data)? = autoreleasepool {
+                guard let imgs = DibCodec.dibToPasteboardImages(dib) else { return nil }
+                return (imgs.png, imgs.tiff, self.sha256(imgs.png))
             }
             guard let result else {
                 kmlog("对端剪贴板图片 DIB 解码失败")
@@ -128,7 +183,7 @@ final class MacClipboardSync: @unchecked Sendable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.lock.lock()
-                if self.imageGen != myGen || self.lastSyncedDigest == result.digest {
+                if self.imageGen != myGen {
                     self.lock.unlock()
                     return
                 }
@@ -138,9 +193,18 @@ final class MacClipboardSync: @unchecked Sendable {
                     let pb = NSPasteboard.general
                     pb.clearContents()
                     pb.setData(result.png, forType: .png)
+                    if let tiff = result.tiff {
+                        pb.setData(tiff, forType: .tiff)
+                    }
+                    let curCount = pb.changeCount
+                    let now = ProcessInfo.processInfo.systemUptime
                     self.lock.lock()
-                    self.lastChangeCount = pb.changeCount
+                    self.seenChangeCount = curCount
+                    self.processedChangeCount = curCount
+                    self.emptyRetries = 0
                     self.lastSyncedDigest = result.digest
+                    self.lastSyncedIsRemote = true
+                    self.lastSyncedAt = now
                     self.lock.unlock()
                 }
                 kmlog("已同步来自「\(srcLabel)」的图片剪贴板（PNG \(result.png.count) 字节）")
@@ -153,36 +217,106 @@ final class MacClipboardSync: @unchecked Sendable {
         guard !urls.isEmpty else { return }
         if shouldYieldToConcurrentLocalCopy(fromNodeId: fromNodeId) { return }
         let digest = sha256(Data(urls.map(\.path).sorted().joined(separator: "\n").utf8))
+
+        lock.lock()
+        imageGen &+= 1
+        sendGen &+= 1
+        lock.unlock()
+
         let srcLabel = fromName.isEmpty ? fromNodeId : fromName
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.writeObjects(urls as [NSURL])
+            let curCount = pb.changeCount
+            let now = ProcessInfo.processInfo.systemUptime
             self.lock.lock()
-            self.lastChangeCount = pb.changeCount
+            self.seenChangeCount = curCount
+            self.processedChangeCount = curCount
+            self.emptyRetries = 0
             self.lastSyncedDigest = digest
+            self.lastSyncedIsRemote = true
+            self.lastSyncedAt = now
             self.lock.unlock()
             kmlog("已同步来自「\(srcLabel)」的文件剪贴板（\(urls.count) 项）")
         }
     }
 
+    private static func readImageData(from pb: NSPasteboard) -> Data? {
+        for type in [NSPasteboard.PasteboardType.png, .tiff, jpegType, heicType] {
+            if let data = pb.data(forType: type), !data.isEmpty {
+                return data
+            }
+        }
+        return nil
+    }
+
+    private static func isSingleStaticImageFile(_ urls: [URL]) -> Bool {
+        guard urls.count == 1, let u = urls.first else { return false }
+        if (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            return false
+        }
+        return staticImageExts.contains(u.pathExtension.lowercased())
+    }
+
     private func pollPasteboard() {
         let pb = NSPasteboard.general
         let curCount = pb.changeCount
+        let now = ProcessInfo.processInfo.systemUptime
 
         lock.lock()
-        if curCount == lastChangeCount {
+        if curCount == processedChangeCount {
             lock.unlock()
             return
         }
-        lastChangeCount = curCount
+        if curCount != seenChangeCount {
+            // macOS apps call `clearContents()` (which bumps changeCount while types is still empty)
+            // and then call `writeObjects` / `setData` / `setString` without bumping changeCount again.
+            // Wait one settle interval so multi-type writers finish before snapshotting the pasteboard.
+            seenChangeCount = curCount
+            seenChangeAt = now
+            emptyRetries = 0
+            lock.unlock()
+            return
+        }
+        if (now - seenChangeAt) < Self.settleDelaySec {
+            lock.unlock()
+            return
+        }
+        let curEmptyRetries = emptyRetries
         lock.unlock()
 
-        guard isConnectedAndActive?() == true else { return }
-        guard let cfg = currentConfig?(), cfg.enabled else { return }
-
         let types = pb.types ?? []
+        if types.isEmpty && curEmptyRetries < Self.maxEmptyRetries {
+            lock.lock()
+            if seenChangeCount == curCount {
+                emptyRetries = curEmptyRetries + 1
+            }
+            lock.unlock()
+            return
+        }
+
+        lock.lock()
+        if seenChangeCount != curCount || processedChangeCount == curCount {
+            lock.unlock()
+            return
+        }
+        processedChangeCount = curCount
+        emptyRetries = 0
+        lock.unlock()
+
+        guard isConnectedAndActive?() == true else {
+            forgetSynced()
+            onRetireLocalFiles?()
+            return
+        }
+        guard let cfg = currentConfig?(), cfg.enabled else {
+            forgetSynced()
+            onRetireLocalFiles?()
+            return
+        }
+
         if types.contains(where: { Self.concealedTypes.contains($0) }) {
             forgetSynced()
             onRetireLocalFiles?()
@@ -190,24 +324,39 @@ final class MacClipboardSync: @unchecked Sendable {
             return
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
-
-        // 1) Files priority (matches Windows clip.rs checking CF_HDROP before text)
-        if cfg.files && (peerSupportsFiles?() == true) {
-            if let objs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-               !objs.isEmpty {
-                let fileURLs = objs.filter { $0.isFileURL }
-                if !fileURLs.isEmpty {
-                    let digest = sha256(Data(fileURLs.map(\.path).sorted().joined(separator: "\n").utf8))
-                    lock.lock()
-                    if lastSyncedDigest == digest {
-                        lock.unlock()
-                        return
+        // 1) Files priority (matches Windows clip.rs checking CF_HDROP before text).
+        // When a non-Finder app (e.g. WeChat) puts BOTH a single static image temp file AND real image data,
+        // prefer image sync so the peer can paste directly into chat/editor; Finder copies always stay files.
+        var skipTextForImage = false
+        if let objs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !objs.isEmpty {
+            let fileURLs = objs
+                .map { u -> URL in
+                    let ns = u as NSURL
+                    return ns.isFileReferenceURL() ? (ns.filePathURL ?? u) : u
+                }
+                .filter { $0.isFileURL }
+            if !fileURLs.isEmpty {
+                let isFromFinder = types.contains(Self.finderNodeRefType)
+                let hasRealImage = (pb.data(forType: .png)?.isEmpty == false)
+                    || (pb.data(forType: Self.jpegType)?.isEmpty == false)
+                    || (pb.data(forType: Self.heicType)?.isEmpty == false)
+                let preferImage = cfg.images
+                    && !isFromFinder
+                    && Self.isSingleStaticImageFile(fileURLs)
+                    && hasRealImage
+                if preferImage {
+                    skipTextForImage = true
+                } else {
+                    if cfg.files && (peerSupportsFiles?() == true) {
+                        let digest = sha256(Data(fileURLs.map(\.path).sorted().joined(separator: "\n").utf8))
+                        guard tryBeginLocalSend(digest: digest, now: now) != nil else { return }
+                        onSendFiles?(fileURLs)
+                    } else {
+                        forgetSynced()
+                        onRetireLocalFiles?()
+                        onSendForget?()
                     }
-                    lastSyncedDigest = digest
-                    lastLocalCopyAt = now
-                    lock.unlock()
-                    onSendFiles?(fileURLs)
                     return
                 }
             }
@@ -215,62 +364,68 @@ final class MacClipboardSync: @unchecked Sendable {
 
         onRetireLocalFiles?()
 
-        // 2) Text
-        if let text = pb.string(forType: .string), !text.isEmpty {
+        // 2) Text (skipped when step 1 already selected image sync for a chat-app temp image file)
+        if !skipTextForImage, let text = pb.string(forType: .string), !text.isEmpty {
             let utf8 = Data(text.utf8)
             let maxBytes = Int(cfg.maxTextKB) * 1024
             guard utf8.count <= maxBytes else {
+                kmlog("本机剪贴板文字超过上限（\(utf8.count / 1024) KB > \(cfg.maxTextKB) KB），跳过同步")
                 forgetSynced()
                 onSendForget?()
                 return
             }
             let digest = sha256(utf8)
-            lock.lock()
-            if lastSyncedDigest == digest {
-                lock.unlock()
-                return
-            }
-            lastSyncedDigest = digest
-            lastLocalCopyAt = now
-            lock.unlock()
+            guard let mySendGen = tryBeginLocalSend(digest: digest, now: now) else { return }
 
             if utf8.count <= Self.streamTextThreshold {
                 onSendText?(text)
+                kmlog("已广播本机文字剪贴板（\(utf8.count) 字节）")
             } else {
-                let rawUTF16 = DibCodec.encodeUTF16LE(text)
-                onSendStream?(KMProto.cfUnicodeText, rawUTF16)
+                let byteCount = utf8.count
+                workQueue.async { [weak self] in
+                    guard let self, self.currentSendGen() == mySendGen else { return }
+                    let rawUTF16 = DibCodec.encodeUTF16LE(text)
+                    guard self.currentSendGen() == mySendGen else { return }
+                    self.onSendStream?(KMProto.cfUnicodeText, rawUTF16)
+                    kmlog("已广播本机长文字剪贴板（\(byteCount) 字节）")
+                }
             }
-            kmlog("已广播本机文字剪贴板（\(utf8.count) 字节）")
             return
         }
 
-        // 3) Image (PNG or TIFF -> Windows CF_DIB)
-        guard cfg.images else { return }
-        guard let imgData = pb.data(forType: .png) ?? pb.data(forType: .tiff), !imgData.isEmpty else {
-            return
-        }
-        let digest = sha256(imgData)
-        lock.lock()
-        if lastSyncedDigest == digest {
-            lock.unlock()
-            return
-        }
-        lastSyncedDigest = digest
-        lastLocalCopyAt = now
-        lock.unlock()
+        // 3) Image (PNG / TIFF / JPEG / HEIC -> Windows CF_DIB)
+        if cfg.images, let imgData = Self.readImageData(from: pb) {
+            let digest = sha256(imgData)
+            guard let mySendGen = tryBeginLocalSend(digest: digest, now: now) else { return }
 
-        let maxImgBytes = Int(cfg.maxImageMB) * 1024 * 1024
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            guard let dib = DibCodec.imageDataToDIB(imgData) else { return }
-            guard dib.count <= maxImgBytes else {
-                self.forgetSynced()
-                self.onSendForget?()
-                return
+            let maxImgBytes = Int(cfg.maxImageMB) * 1024 * 1024
+            let maxImgMB = cfg.maxImageMB
+            workQueue.async { [weak self] in
+                guard let self, self.currentSendGen() == mySendGen else { return }
+                guard let dib = DibCodec.imageDataToDIB(imgData) else {
+                    if self.currentSendGen() == mySendGen {
+                        kmlog("本机剪贴板图片转换 DIB 失败，跳过同步")
+                        self.forgetSynced()
+                        self.onSendForget?()
+                    }
+                    return
+                }
+                guard self.currentSendGen() == mySendGen else { return }
+                guard dib.count <= maxImgBytes else {
+                    kmlog("本机剪贴板图片超过上限（\(dib.count / (1024 * 1024)) MB > \(maxImgMB) MB），跳过同步")
+                    self.forgetSynced()
+                    self.onSendForget?()
+                    return
+                }
+                self.onSendStream?(KMProto.cfDIB, dib)
+                kmlog("已广播本机图片剪贴板（DIB \(dib.count) 字节）")
             }
-            self.onSendStream?(KMProto.cfDIB, dib)
-            kmlog("已广播本机图片剪贴板（DIB \(dib.count) 字节）")
+            return
         }
+
+        // Unsupported format or image sync disabled: reset echo state so later re-copies always sync
+        forgetSynced()
+        onSendForget?()
     }
 
     private func sha256(_ data: Data) -> Data {

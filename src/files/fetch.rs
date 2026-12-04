@@ -284,11 +284,14 @@ impl Fetcher {
         let man: Manifest = serde_json::from_slice(&raw).map_err(|_| "清单格式不对")?;
         drop(raw);
         super::validate(&man)?;
-        if man.count != s.count || man.bytes != s.bytes || man.digest() != s.digest {
+        let local_digest = man.digest();
+        if man.count != s.count || man.bytes != s.bytes || (local_digest != s.digest && man.digest_sha256() != s.digest) {
             return Err("清单和摘要对不上");
         }
         let desc = super::descriptor(&man);
-        let remote = Arc::new(Remote { mid, source_node_id: source_node_id.to_string(), man, desc, summary: s.clone() });
+        let mut normalized_summary = s.clone();
+        normalized_summary.digest = local_digest;
+        let remote = Arc::new(Remote { mid, source_node_id: source_node_id.to_string(), man, desc, summary: normalized_summary });
         let mut st = lock(&self.st);
         st.next_seq += 1;
         let seq = st.next_seq;

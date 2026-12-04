@@ -25,10 +25,15 @@ private final class ConfigBox: @unchecked Sendable {
     func isPaused() -> Bool { lock.lock(); defer { lock.unlock() }; return paused }
     func setPaused(_ p: Bool) { lock.lock(); paused = p; lock.unlock() }
     func isConnected() -> Bool { lock.lock(); defer { lock.unlock() }; return !peerCaps.isEmpty }
+    func hasUnpausedConnectedPeer() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return peerCaps.keys.contains { !cfg.isPeerPaused($0) }
+    }
     func anyPeerSupportsFiles() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return peerCaps.values.contains { ($0 & KMProto.capFiles) != 0 }
+        return peerCaps.contains { ($0.value & KMProto.capFiles) != 0 && !cfg.isPeerPaused($0.key) }
     }
     func setPeerConnected(nodeId: String, name: String, caps: UInt32) {
         lock.lock()
@@ -313,10 +318,10 @@ final class KMLinkController {
             }
         }
 
-        // Clipboard (direct origin-to-all broadcast + 80ms nodeId tie-break)
+        // Clipboard (direct origin-to-all broadcast + 40ms nodeId tie-break)
         clipboard.currentConfig = { [box] in box.getConfig().clipboard }
         clipboard.currentLocalNodeId = { [box] in box.getConfig().nodeId }
-        clipboard.isConnectedAndActive = { [box] in box.isConnected() && !box.isPaused() }
+        clipboard.isConnectedAndActive = { [box] in box.hasUnpausedConnectedPeer() && !box.isPaused() }
         clipboard.peerSupportsFiles = { [box] in box.anyPeerSupportsFiles() }
         clipboard.onSendText = { [weak net] text in
             net?.cancelAllClips()
@@ -325,13 +330,17 @@ final class KMLinkController {
         clipboard.onSendStream = { [weak net] fmt, raw in
             net?.broadcastClipStream(format: fmt, raw: raw, skipPaused: true)
         }
-        clipboard.onSendFiles = { [weak files, weak net] urls in
+        clipboard.onSendFiles = { [weak files, weak net, weak clipboard] urls in
             let filesRef = files
             let netRef = net
+            let clipRef = clipboard
             DispatchQueue.global(qos: .userInitiated).async {
                 if let summary = filesRef?.registerLocalFiles(urls: urls) {
                     netRef?.cancelAllClips()
                     netRef?.broadcast(summary.toMsg(), requireCaps: KMProto.capFiles, skipPaused: true)
+                } else {
+                    clipRef?.forgetSynced()
+                    netRef?.broadcast(.clipForget, skipPaused: true)
                 }
             }
         }
@@ -408,6 +417,8 @@ final class KMLinkController {
         input.updateConfig(config)
         if value {
             injector.evictPeer(nodeId: id)
+        } else {
+            clipboard.forgetSynced()
         }
         if let live = connectedPeers[id], (live.caps & KMProto.capPeerPause) != 0 {
             net.send(to: id, msg: .peerPause(paused: value, rev: rev))
@@ -425,6 +436,8 @@ final class KMLinkController {
         input.setPaused(paused)
         if paused {
             injector.releaseAll()
+        } else {
+            clipboard.forgetSynced()
         }
         kmlog(paused ? "已暂停共享" : "已恢复共享")
         onStatusVisualChanged?()
@@ -1256,8 +1269,9 @@ final class KMLinkController {
             PeerCacheStore.savePrimaryLegacy(cached)
         }
 
-        // Backfill nodeId/name into matching configured peer entry & migrate cfg:<addr> canvas key if present
+        // Backfill nodeId/name into matching configured peer entry & migrate cfg:<addr> canvas/pause keys if present
         var cfgChanged = false
+        var migratedPause = false
         if config.isPeerBlocked(nodeId: peer.nodeId, addr: peer.peerIP) {
             config.unblockPeer(nodeId: peer.nodeId, addr: peer.peerIP)
             cfgChanged = true
@@ -1269,6 +1283,16 @@ final class KMLinkController {
                 let oldSynthKey = "cfg:\(p.addr)"
                 if let oldPos = config.canvas.nodes.removeValue(forKey: oldSynthKey), config.canvas.nodes[peer.nodeId] == nil {
                     config.canvas.nodes[peer.nodeId] = oldPos
+                    cfgChanged = true
+                }
+                if config.pausedPeers.remove(oldSynthKey) != nil {
+                    let oldRev = config.pausedPeerRevs.removeValue(forKey: oldSynthKey) ?? 0
+                    if !config.isPeerPaused(peer.nodeId) {
+                        config.setPeerPaused(id: peer.nodeId, paused: true, rev: max(oldRev, config.peerPauseRev(peer.nodeId)))
+                    }
+                    migratedPause = true
+                    cfgChanged = true
+                } else if config.pausedPeerRevs.removeValue(forKey: oldSynthKey) != nil {
                     cfgChanged = true
                 }
                 if config.peers[i].nodeId != peer.nodeId || config.peers[i].name != peer.name {
@@ -1316,6 +1340,9 @@ final class KMLinkController {
         if (peer.caps & KMProto.capMulti) != 0 {
             net.send(to: peer.nodeId, msg: .canvas(rev: config.canvas.rev, nodes: config.canvas.nodes))
         }
+        if migratedPause, (peer.caps & KMProto.capPeerPause) != 0 {
+            net.send(to: peer.nodeId, msg: .peerPause(paused: true, rev: config.peerPauseRev(peer.nodeId)))
+        }
 
         syncPrimaryPeerFields()
         onStatusVisualChanged?()
@@ -1329,6 +1356,7 @@ final class KMLinkController {
         input.setPeerDown(nodeId: nodeId)
         audio.sessionDown(nodeId: nodeId, sid: sid)
         files.sessionDown(nodeId: nodeId, sid: sid)
+        clipboard.forgetSynced()
 
         if drivingTargetId == nodeId { drivingTargetId = nil; driving = false }
         if drivenByNodeId == nodeId { drivenByNodeId = nil; driven = false }
@@ -1379,7 +1407,10 @@ final class KMLinkController {
         for p in list {
             let nid = KMProto.sanitizeName(p.nodeId.trimmingCharacters(in: .whitespacesAndNewlines))
             if nid.isEmpty || nid == config.nodeId || connectedPeers[nid] != nil { continue }
-            if config.isPeerBlocked(nodeId: nid, addr: p.addrs.first ?? "") { continue }
+            let blocked = p.addrs.isEmpty
+                ? config.isPeerBlocked(nodeId: nid)
+                : p.addrs.contains { config.isPeerBlocked(nodeId: nid, addr: $0) }
+            if blocked { continue }
             if config.peers.contains(where: { $0.nodeId == nid }) { continue }
             if var existing = discoveredPeers[nid] {
                 if existing.name != p.name || existing.addrs != p.addrs {
@@ -1514,6 +1545,8 @@ final class KMLinkController {
             input.updateConfig(config)
             if paused {
                 injector.evictPeer(nodeId: fromNodeId)
+            } else {
+                clipboard.forgetSynced()
             }
             kmlog("已同步对端单机暂停：\(fromNodeId) → \(paused ? "已暂停" : "已恢复")")
             onStatusVisualChanged?()
@@ -1580,8 +1613,18 @@ final class KMLinkController {
         audio.handleIncomingPacket(nodeId: nodeId, sid: sid, plain: plain, arriveUs: arriveUs)
     }
 
+    fileprivate nonisolated func dispatchSessionUp(_ peer: PeerInfo) {
+        box.setPeerConnected(nodeId: peer.nodeId, name: peer.name, caps: peer.caps)
+        files.sessionUp(peer: peer)
+    }
+
     fileprivate nonisolated func dispatchClipFiles(fromNodeId: String, summary: FileSummary) {
-        guard !box.isPaused() && !box.getConfig().isPeerPaused(fromNodeId) else { return }
+        guard !box.getConfig().isPeerPaused(fromNodeId) else { return }
+        if box.isPaused() {
+            clipboard.forgetSynced()
+            net.send(to: fromNodeId, msg: .clipForget)
+            return
+        }
         files.handleRemoteClipFiles(fromNodeId: fromNodeId, summary: summary)
     }
 
@@ -1603,13 +1646,23 @@ final class KMLinkController {
     }
 
     fileprivate nonisolated func dispatchClipText(fromNodeId: String, text: String) {
-        guard !box.isPaused() && !box.getConfig().isPeerPaused(fromNodeId) else { return }
+        guard !box.getConfig().isPeerPaused(fromNodeId) else { return }
+        if box.isPaused() {
+            clipboard.forgetSynced()
+            net.send(to: fromNodeId, msg: .clipForget)
+            return
+        }
         let name = box.peerName(for: fromNodeId)
         clipboard.applyIncomingText(fromNodeId: fromNodeId, fromName: name, text: text)
     }
 
     fileprivate nonisolated func dispatchClipImage(fromNodeId: String, dib: Data) {
-        guard !box.isPaused() && !box.getConfig().isPeerPaused(fromNodeId) else { return }
+        guard !box.getConfig().isPeerPaused(fromNodeId) else { return }
+        if box.isPaused() {
+            clipboard.forgetSynced()
+            net.send(to: fromNodeId, msg: .clipForget)
+            return
+        }
         let name = box.peerName(for: fromNodeId)
         clipboard.applyIncomingImage(fromNodeId: fromNodeId, fromName: name, dib: dib)
     }
@@ -1631,6 +1684,7 @@ private final class NetBridge: NetSessionDelegate, @unchecked Sendable {
     func currentConfig() -> KMConfig { box.getConfig() }
 
     func netDidConnect(_ peer: PeerInfo) {
+        owner?.dispatchSessionUp(peer)
         Task { @MainActor [weak owner] in owner?.handleNetConnect(peer) }
     }
 

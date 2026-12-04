@@ -361,7 +361,7 @@ impl Fanout {
 pub fn fanout_stream(limit: usize) -> (FanoutTx, FanoutRx) {
     let f = Arc::new(Fanout {
         limit,
-        hard_limit: limit.saturating_mul(4).max(limit),
+        hard_limit: limit.saturating_mul(16).max(limit),
         st: Mutex::new(FanoutState {
             pending: VecDeque::new(),
             pending_bytes: 0,

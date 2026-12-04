@@ -298,6 +298,7 @@ final class MacInputController: @unchecked Sendable {
     /// Issue #2 invariant: NEVER interrupt active `Driving` (no cursor bounce, no kbdOut split, no epoch==0 eviction).
     func handlePeerActive(nodeId: String, epoch _: UInt32) {
         let now = ProcessInfo.processInfo.systemUptime
+        let curFlags = CGEventSource.flagsState(.combinedSessionState).rawValue
         lock.lock()
         if drivingTargetId != nil {
             lock.unlock()
@@ -326,6 +327,7 @@ final class MacInputController: @unchecked Sendable {
         kbdOutTargetId = nodeId
         kbdOutEpoch = newEpoch
         peerKeysHeld.removeAll()
+        lastModifierFlags = curFlags
         lock.unlock()
 
         if let oldId = oldKbdTarget {
@@ -735,6 +737,19 @@ final class MacInputController: @unchecked Sendable {
             lastModifierFlags = newFlags
             lock.unlock()
 
+            if kc == KeyMap.kVK_CapsLock {
+                let alphaMask = CGEventFlags.maskAlphaShift.rawValue
+                guard (newFlags & alphaMask) != (prevFlags & alphaMask),
+                      let wk = KeyMap.macToWin(macKeyCode: kc, smartModifiers: cfg.input.smartModifiers) else {
+                    return
+                }
+                // macOS emits a single flagsChanged per CapsLock state flip; Windows toggles on KEY_DOWN.
+                // Send a complete tap without storing CapsLock in peerKeysHeld so it never gets stuck.
+                onSendMsg?(targetId, .key(epoch: curEpoch, scan: wk.scan, ext: wk.ext, vk: wk.vk, down: true))
+                onSendMsg?(targetId, .key(epoch: curEpoch, scan: wk.scan, ext: wk.ext, vk: wk.vk, down: false))
+                return
+            }
+
             let down = modifierIsDown(keyCode: kc, newFlags: newFlags, prevFlags: prevFlags)
             guard let wk = KeyMap.macToWin(macKeyCode: kc, smartModifiers: cfg.input.smartModifiers) else { return }
             lock.lock()
@@ -878,6 +893,17 @@ final class MacInputController: @unchecked Sendable {
             lastModifierFlags = newFlags
             lock.unlock()
 
+            if kc == KeyMap.kVK_CapsLock {
+                if !cfg.share.keyboard { return false }
+                let alphaMask = CGEventFlags.maskAlphaShift.rawValue
+                if (newFlags & alphaMask) != (prevFlags & alphaMask),
+                   let wk = KeyMap.macToWin(macKeyCode: kc, smartModifiers: cfg.input.smartModifiers) {
+                    onSendMsg?(targetId, .key(epoch: curEpoch, scan: wk.scan, ext: wk.ext, vk: wk.vk, down: true))
+                    onSendMsg?(targetId, .key(epoch: curEpoch, scan: wk.scan, ext: wk.ext, vk: wk.vk, down: false))
+                }
+                return true
+            }
+
             let down = modifierIsDown(keyCode: kc, newFlags: newFlags, prevFlags: prevFlags)
             guard let wk = KeyMap.macToWin(macKeyCode: kc, smartModifiers: cfg.input.smartModifiers) else {
                 return cfg.share.keyboard
@@ -932,9 +958,7 @@ final class MacInputController: @unchecked Sendable {
         case KeyMap.kVK_RightControl:
             return (newFlags & Self.maskRControl) != 0
         case KeyMap.kVK_CapsLock:
-            return (newFlags & CGEventFlags.maskAlphaShift.rawValue) != (prevFlags & CGEventFlags.maskAlphaShift.rawValue)
-                ? (newFlags & CGEventFlags.maskAlphaShift.rawValue) != 0
-                : true
+            return (newFlags & CGEventFlags.maskAlphaShift.rawValue) != 0
         default:
             return newFlags > prevFlags
         }
