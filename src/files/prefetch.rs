@@ -166,7 +166,7 @@ pub fn start() {
 pub fn begin(r: Arc<Remote>) {
     let g = GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let Some(f) = super::get() else { return };
-    if r.man.bytes > super::PREFETCH_MAX || !f.via_cable() || r.man.files() == 0 {
+    if r.man.bytes > super::PREFETCH_MAX || !f.via_cable(&r.source_node_id) || r.man.files() == 0 {
         return;
     }
     if let Some(tx) = TX.get() {
@@ -219,7 +219,8 @@ fn filetime_to_system(ft: u64) -> SystemTime {
 
 fn run(r: &Arc<Remote>, g: u64) {
     let Some(files) = super::get() else { return };
-    let live = || !STOP.load(Ordering::SeqCst) && GEN.load(Ordering::SeqCst) == g && files.fetch.alive(&r.mid) && files.via_cable();
+    let live =
+        || !STOP.load(Ordering::SeqCst) && GEN.load(Ordering::SeqCst) == g && files.fetch.alive(&r.mid) && files.via_cable(&r.source_node_id);
     let Some(base) = root() else { return };
     let need = r.man.bytes + MIN_FREE.max(r.man.bytes / 20);
     if free_space(&base).is_some_and(|f| f < need) {

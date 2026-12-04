@@ -7,6 +7,227 @@
 //! 对方电脑保存的是镜像后的同一个排布（见 `Layout::mirrored`）。
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+/// 画布拼接缝容差（画布单位）：容忍 `w * scale` 浮点取整误差。
+pub const SEAM_TOL: f64 = 2.0;
+
+/// 一台电脑在共享 2D 画布上的位置与缩放：
+/// `(x, y)` 是该电脑桌面外接矩形左上角在画布中的坐标；
+/// 每块显示器 `m` 映射到 `[x + (m.l - b.l) * scale, ...]`。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodePos {
+    pub x: i32,
+    pub y: i32,
+    pub scale: f64,
+}
+
+impl Default for NodePos {
+    fn default() -> Self {
+        Self { x: 0, y: 0, scale: 1.0 }
+    }
+}
+
+impl NodePos {
+    pub fn clean_scale(self) -> f64 {
+        if self.scale.is_finite() && self.scale > 0.01 {
+            self.scale.clamp(0.25, 4.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// 桌面外接矩形在共享画布中的位置：(l, t, r, b)。
+    pub fn canvas_rect(self, desk: &Desk) -> (f64, f64, f64, f64) {
+        let b = desk.bounds();
+        let s = self.clean_scale();
+        let l = self.x as f64;
+        let t = self.y as f64;
+        (l, t, l + b.w() as f64 * s, t + b.h() as f64 * s)
+    }
+
+    /// 检查位置和缩放是否在合理范围内（校验来自网络的 Canvas 消息）。
+    pub fn sane(self) -> bool {
+        self.x.unsigned_abs() <= (1 << 20)
+            && self.y.unsigned_abs() <= (1 << 20)
+            && self.scale.is_finite()
+            && self.scale > 0.01
+            && self.scale <= 16.0
+    }
+}
+
+/// 画布上的一个参与节点（用于多机跨屏判定）。
+#[derive(Clone, Copy, Debug)]
+pub struct CanvasNode<'a> {
+    pub id: &'a str,
+    pub desk: &'a Desk,
+    pub pos: NodePos,
+}
+
+/// 从 `from` 的外边缘点 `p` 往 `side` 方向越界：在 `candidates` 中找到目标机器及其入口像素点。
+///
+/// 优先级：
+/// 1. 候选节点与 `from` 在该边相接（缝隙 ≤ `SEAM_TOL`）且精确覆盖 `p` 映射后的沿边坐标；
+/// 2. 若 `p` 位于 `from` 外接矩形边缘（`edge_on_bounds`），在所有与 `from` 该边有非空重合段的相接候选中，
+///    选离 `along` 最近的那个并钳到其边界（保留 2-PC 错位悬出区也能顺滑跨屏的手感）。
+pub fn find_crossing(from: &CanvasNode<'_>, side: Side, p: Point, candidates: &[CanvasNode<'_>]) -> Option<(String, Point)> {
+    if from.desk.is_empty() || !from.desk.on_outer_edge(side, p) {
+        return None;
+    }
+    let m = from.desk.monitors.iter().find(|m| m.contains(p))?;
+    let fb = from.desk.bounds();
+    let fs = from.pos.clean_scale();
+    let (fl, ft, fr, fb_b) = from.pos.canvas_rect(from.desk);
+    let edge_coord = match side {
+        Side::Left => fl + (m.l - fb.l) as f64 * fs,
+        Side::Right => fl + (m.r - fb.l) as f64 * fs,
+        Side::Top => ft + (m.t - fb.t) as f64 * fs,
+        Side::Bottom => ft + (m.b - fb.t) as f64 * fs,
+    };
+    let (along, from_lo, from_hi) = if side.horizontal() {
+        (ft + (p.y - fb.t) as f64 * fs, ft, fb_b)
+    } else {
+        (fl + (p.x - fb.l) as f64 * fs, fl, fr)
+    };
+    let on_bounds = from.desk.edge_on_bounds(side, p);
+
+    let map_into = |cand: &CanvasNode<'_>, c_lo: f64| -> Option<Point> {
+        let cb = cand.desk.bounds();
+        let cs = cand.pos.clean_scale();
+        let (len_c, base) = if side.horizontal() { (cb.h(), cb.t) } else { (cb.w(), cb.l) };
+        if len_c <= 0 {
+            return None;
+        }
+        let raw = (along - c_lo) / cs;
+        let rel = raw.clamp(0.0, (len_c - 1) as f64);
+        let a = base.saturating_add(rel.floor() as i32);
+        let probe = match side {
+            Side::Right => Point::new(cb.l, a),
+            Side::Left => Point::new(cb.r.saturating_sub(1), a),
+            Side::Bottom => Point::new(a, cb.t),
+            Side::Top => Point::new(a, cb.b.saturating_sub(1)),
+        };
+        edge_point_facing(cand.desk, side.opposite(), probe)
+    };
+
+    // Priority 1: 精确覆盖 along 的相接邻居（若多个都在缝容差内，取缝最近、id 最小者）
+    let mut exact: Option<(f64, &str, Option<Point>)> = None;
+    // Priority 2: 有非空重合段的相接邻居，按到 along 的距离选最近
+    let mut overhang: Option<(f64, f64, &str, Point)> = None;
+
+    for cand in candidates {
+        if cand.id == from.id || cand.desk.is_empty() {
+            continue;
+        }
+        let (cl, ct, cr, cb) = cand.pos.canvas_rect(cand.desk);
+        let (c_edge, c_lo, c_hi) = match side {
+            Side::Right => (cl, ct, cb),
+            Side::Left => (cr, ct, cb),
+            Side::Bottom => (ct, cl, cr),
+            Side::Top => (cb, cl, cr),
+        };
+        let seam_gap = (c_edge - edge_coord).abs();
+        if seam_gap > SEAM_TOL {
+            continue;
+        }
+        let overlap = from_hi.min(c_hi) - from_lo.max(c_lo);
+        if overlap <= 0.0 {
+            continue;
+        }
+        if along >= c_lo && along < c_hi {
+            let entry = map_into(cand, c_lo);
+            let better = match exact {
+                None => true,
+                Some((g, id, _)) => seam_gap < g - 1e-6 || ((seam_gap - g).abs() <= 1e-6 && cand.id < id),
+            };
+            if better {
+                exact = Some((seam_gap, cand.id, entry));
+            }
+        } else if on_bounds {
+            let dist = if along < c_lo { c_lo - along } else { along - c_hi };
+            if let Some(entry) = map_into(cand, c_lo) {
+                let better = match overhang {
+                    None => true,
+                    Some((d, g, id, _)) => {
+                        dist < d - 1e-6
+                            || ((dist - d).abs() <= 1e-6 && (seam_gap < g - 1e-6 || ((seam_gap - g).abs() <= 1e-6 && cand.id < id)))
+                    }
+                };
+                if better {
+                    overhang = Some((dist, seam_gap, cand.id, entry));
+                }
+            }
+        }
+    }
+
+    if let Some((_, id, entry)) = exact {
+        return entry.map(|pt| (id.to_string(), pt));
+    }
+    overhang.map(|(_, _, id, pt)| (id.to_string(), pt))
+}
+
+/// 旧版 2-PC `Layout`（以本机视角）换算成对方在画布中的 `NodePos`。
+pub fn layout_to_peer_pos(mine: &Desk, peer: &Desk, layout: &Layout, my_pos: NodePos) -> NodePos {
+    let ms = my_pos.clean_scale();
+    let ps = (ms * layout.scale()).clamp(0.25, 4.0);
+    let (ml, mt, mr, mb) = my_pos.canvas_rect(mine);
+    let pb = peer.bounds();
+    let (pw, ph) = (pb.w() as f64 * ps, pb.h() as f64 * ps);
+    let off = layout.offset as f64 * ms;
+    let (x, y) = match layout.side {
+        Side::Right => (mr, mt + off),
+        Side::Left => (ml - pw, mt + off),
+        Side::Bottom => (ml + off, mb),
+        Side::Top => (ml + off, mt - ph),
+    };
+    NodePos { x: x.round() as i32, y: y.round() as i32, scale: ps }
+}
+
+/// 两个画布节点反算为旧版 2-PC `Layout`（本机视角，供兼容旧版对端与快照字段使用）。
+pub fn canvas_to_layout(mine: &Desk, my_pos: NodePos, peer: &Desk, peer_pos: NodePos) -> Layout {
+    let ms = my_pos.clean_scale();
+    let rel_scale = (peer_pos.clean_scale() / ms).clamp(0.25, 4.0);
+    let (ml, mt, mr, mb) = my_pos.canvas_rect(mine);
+    let (pl, pt, pr, pb) = peer_pos.canvas_rect(peer);
+    let sides = [
+        (Side::Right, (pl - mr).abs(), mb.min(pb) - mt.max(pt)),
+        (Side::Left, (pr - ml).abs(), mb.min(pb) - mt.max(pt)),
+        (Side::Bottom, (pt - mb).abs(), mr.min(pr) - ml.max(pl)),
+        (Side::Top, (pb - mt).abs(), mr.min(pr) - ml.max(pl)),
+    ];
+    let side = sides
+        .iter()
+        .filter(|(_, gap, ov)| *gap <= SEAM_TOL && *ov > 0.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(s, _, _)| *s)
+        .unwrap_or_else(|| {
+            sides.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(s, _, _)| *s).unwrap_or(Side::Right)
+        });
+    let offset = if side.horizontal() {
+        ((pt - mt) / ms).round() as i32
+    } else {
+        ((pl - ml) / ms).round() as i32
+    };
+    Layout { side, offset, scale: rel_scale }
+}
+
+/// 新节点加入画布时的自动排布：紧贴现有所有节点的最右端（`y = 0, scale = 1.0`）。
+pub fn auto_place_node(nodes: &BTreeMap<String, NodePos>, desks: &HashMap<String, Desk>, default_w: i32) -> NodePos {
+    if nodes.is_empty() {
+        return NodePos::default();
+    }
+    let mut max_r = i32::MIN as f64;
+    for (id, pos) in nodes {
+        let w = desks.get(id).filter(|d| !d.is_empty()).map(|d| d.bounds().w()).unwrap_or(default_w);
+        let r = pos.x as f64 + w as f64 * pos.clean_scale();
+        if r > max_r {
+            max_r = r;
+        }
+    }
+    let x = if max_r.is_finite() && max_r > i32::MIN as f64 { max_r.round() as i32 } else { 0 };
+    NodePos { x, y: 0, scale: 1.0 }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Point {
@@ -227,6 +448,7 @@ impl Layout {
     /// 两边屏幕高矮不同、错开时，超出相接区段的那部分边也能过去：进到对方那条边上最近的一点
     /// （不然顶着那段边怎么推都过不去，像是“失灵”）。但只限朝向对方的那一侧（p 所在显示器顶到桌面外接矩形那一边）——
     /// 多屏时别的显示器在同方向的外边缘不跨。不在外边缘时返回 None。
+    #[allow(dead_code)]
     pub fn exit_to_peer(&self, mine: &Desk, peer: &Desk, p: Point) -> Option<Point> {
         if mine.is_empty() || peer.is_empty() || !mine.on_outer_edge(self.side, p) {
             return None;
@@ -262,6 +484,7 @@ impl Layout {
 
     /// 对方桌面上的虚拟光标想从 p 继续往本机方向移动（已在对方朝向本机的外边缘）：算出回到本机的落点。
     /// 超出相接区段时同样钳到本机那条边上最近的一点；那一行/列本机没有屏幕（多屏有缺口）时返回 None。
+    #[allow(dead_code)]
     pub fn return_to_me(&self, mine: &Desk, peer: &Desk, p: Point) -> Option<Point> {
         if mine.is_empty() || peer.is_empty() || !peer.on_outer_edge(self.side.opposite(), p) {
             return None;
@@ -311,11 +534,23 @@ pub struct VirtualCursor {
     rem_y: f64,
 }
 
+#[allow(dead_code)]
 pub enum Step {
     /// 光标仍在对方桌面上，新位置。
     Moved(Point),
     /// 越过朝向本机的边：回到本机这个点。
     Return(Point),
+}
+
+/// 多机模式下的虚拟光标单步结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepMulti {
+    /// 仍在当前目标桌面上。
+    Moved(Point),
+    /// 跨回本机：`pos` 是本机落点，`local_side` 是本机被跨入的那条边（用于向内挪 1px 与 disarm）。
+    ReturnHome { pos: Point, local_side: Side },
+    /// 直接从当前被控机 B 跨到另一台已连接机器 C（A→B→C 串联）。
+    SwitchPeer { target_id: String, entry: Point },
 }
 
 impl VirtualCursor {
@@ -324,6 +559,7 @@ impl VirtualCursor {
     }
 
     /// 应用一次相对移动（本机像素 × speed）。
+    #[allow(dead_code)]
     pub fn step(&mut self, dx: i32, dy: i32, speed: f64, layout: &Layout, mine: &Desk, peer: &Desk) -> Step {
         let fx = dx as f64 * speed + self.rem_x;
         let fy = dy as f64 * speed + self.rem_y;
@@ -355,6 +591,78 @@ impl VirtualCursor {
         }
         self.pos = clamped;
         Step::Moved(clamped)
+    }
+
+    /// 多机画布模式：检查当前被控机四条外边缘，支持回到本机或直接串联切往另一台已连接电脑（A→B→C）。
+    /// `allow_cross == false`（如鼠标键按着拖动中）时绝不跨屏，贴边停住。
+    pub fn step_multi(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        speed: f64,
+        current: &CanvasNode<'_>,
+        local_id: &str,
+        all_nodes: &[CanvasNode<'_>],
+        allow_cross: bool,
+    ) -> StepMulti {
+        let fx = dx as f64 * speed + self.rem_x;
+        let fy = dy as f64 * speed + self.rem_y;
+        let ix = fx.trunc();
+        let iy = fy.trunc();
+        self.rem_x = fx - ix;
+        self.rem_y = fy - iy;
+        let want = Point::new(self.pos.x.saturating_add(ix as i32), self.pos.y.saturating_add(iy as i32));
+        let clamped = current.desk.clamp_from(self.pos, want);
+        if allow_cross && clamped != want {
+            let ox = want.x as i64 - clamped.x as i64;
+            let oy = want.y as i64 - clamped.y as i64;
+            let mut sides = Vec::with_capacity(2);
+            let h_side = if ox < 0 {
+                Some(Side::Left)
+            } else if ox > 0 {
+                Some(Side::Right)
+            } else {
+                None
+            };
+            let v_side = if oy < 0 {
+                Some(Side::Top)
+            } else if oy > 0 {
+                Some(Side::Bottom)
+            } else {
+                None
+            };
+            if ox.abs() >= oy.abs() {
+                if let Some(s) = h_side {
+                    sides.push(s);
+                }
+                if let Some(s) = v_side {
+                    sides.push(s);
+                }
+            } else {
+                if let Some(s) = v_side {
+                    sides.push(s);
+                }
+                if let Some(s) = h_side {
+                    sides.push(s);
+                }
+            }
+            for side in sides {
+                let edge = match side {
+                    Side::Left | Side::Right => current.desk.clamp_from(self.pos, Point::new(want.x, clamped.y)),
+                    Side::Top | Side::Bottom => current.desk.clamp_from(self.pos, Point::new(clamped.x, want.y)),
+                };
+                if let Some((target_id, entry)) = find_crossing(current, side, edge, all_nodes) {
+                    self.rem_x = 0.0;
+                    self.rem_y = 0.0;
+                    if target_id == local_id {
+                        return StepMulti::ReturnHome { pos: entry, local_side: side.opposite() };
+                    }
+                    return StepMulti::SwitchPeer { target_id, entry };
+                }
+            }
+        }
+        self.pos = clamped;
+        StepMulti::Moved(clamped)
     }
 }
 

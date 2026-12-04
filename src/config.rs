@@ -7,33 +7,72 @@
 //!   rename_peer.json 设置窗口写（给对方改名）：{name, t}。主程序每秒看一次，读了就删；连着且 t 在 10 秒内才发给对方。
 //! 名字（本机、对方）：去掉首尾空白，不能为空，最多 NAME_MAX 个字符。
 
-use crate::geom::{Desk, Layout, Side};
+use crate::geom::{Desk, Layout, NodePos, Rect, Side};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 pub const DEFAULT_PORT: u16 = 47900;
 
+/// 配置里的单台对端记录（支持多机配置与节点 ID 绑定）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerCfg {
+    pub addr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+/// 多机 2D 画布排布（LWW 同步）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CanvasCfg {
+    pub rev: u64,
+    #[serde(default)]
+    pub nodes: BTreeMap<String, NodePos>,
+}
+
+/// `peers.json` 缓存中的单台对端显示器与地址信息。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CachedPeer {
+    pub name: String,
+    pub monitors: Vec<Rect>,
+    pub dpis: Vec<u32>,
+    pub last_addr: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// 持久节点 ID（16 位小写十六进制），首次启动自动生成并持久化；区别于每次启动随机的 instance_id。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node_id: String,
     /// 本机名字（显示用），默认计算机名。
     pub name: String,
     /// 本机监听端口（TCP 和 UDP 同号）。
     pub port: u16,
-    /// 对方地址（IP 或 IP:端口）。留空则只等对方连进来。两台里至少一台要填。
+    /// 旧版单对端地址（向后兼容：保存时自动镜像 `peers[0].addr`）。
     pub peer: String,
-    /// 配对密钥：64 个十六进制字符（32 字节），两台必须一样。
+    /// 多机对端配置列表（最多 8 台）。
+    #[serde(default)]
+    pub peers: Vec<PeerCfg>,
+    /// 配对密钥：64 个十六进制字符（32 字节），所有电脑须相同。
     pub key: String,
     pub layout: LayoutCfg,
+    /// 多机 2D 画布排布。
+    #[serde(default)]
+    pub canvas: CanvasCfg,
     pub input: InputCfg,
     pub clipboard: ClipCfg,
     pub audio: AudioCfg,
-    /// 鼠标、键盘各自的开关（两台同步）。
+    /// 鼠标、键盘各自的开关（所有电脑同步）。
     pub share: ShareCfg,
     /// 开机自启（写 HKCU\...\Run）。
     pub autostart: bool,
-    /// 本机编号（设置窗口舞台上的大数字、声音“1 / 2”）：1 或 2，0 = 还没定。第一次连上时按当时的排布定
-    /// （左边或上边那台是 1），之后不再跟着排布变；两台在 Hello 里互报，对不上时自动纠正（resolve_num）。
+    /// 本机编号（2-PC 兼容编号：1 或 2，0 = 还没定）。
     pub num: u8,
 }
 
@@ -158,7 +197,13 @@ pub struct AudioCfg {
     pub mode: AudioMode,
     /// 最近一次开着的模式（不会是 off，本机视角）：声音开关重新打开时恢复它。
     pub last: AudioMode,
-    /// 修改时间（毫秒，同排布的 rev）：两台同步模式，较新的覆盖较旧的。
+    /// 多机声音目标：`"off"` | `"all"` | `<node_id>`（为空时按旧版 `mode` 兼容换算）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
+    /// 多机最近一次非 `"off"` 的声音目标（`"all"` | `<node_id>`）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_target: String,
+    /// 修改时间（毫秒，同排布的 rev）：多机/两台同步模式，较新的覆盖较旧的。
     pub rev: u64,
     /// rev 是给哪个模式发的：和 mode 不一样 = 有人手改了 config.toml（哪怕 kmlink 当时没在跑），要发新 rev。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,7 +224,19 @@ pub struct AudioCfg {
 
 impl Default for AudioCfg {
     fn default() -> Self {
-        Self { mode: AudioMode::Off, last: AudioMode::Both, rev: 0, rev_mode: None, volume: 1.0, buffer_q: None, buffer_min_ms: None, buffer_max_ms: None, buffer_window_s: None }
+        Self {
+            mode: AudioMode::Off,
+            last: AudioMode::Both,
+            target: String::new(),
+            last_target: String::new(),
+            rev: 0,
+            rev_mode: None,
+            volume: 1.0,
+            buffer_q: None,
+            buffer_min_ms: None,
+            buffer_max_ms: None,
+            buffer_window_s: None,
+        }
     }
 }
 
@@ -190,6 +247,35 @@ impl AudioCfg {
         if m != AudioMode::Off {
             self.last = m;
         }
+    }
+
+    /// 多机设置声音路由目标（`"off"` | `"all"` | `<node_id>`），同时镜像到旧版 `mode`/`last`。
+    pub fn set_target(&mut self, target: &str, local_id: &str) {
+        let t = normalize_audio_target(target);
+        self.target = t.clone();
+        if t != "off" {
+            self.last_target = t.clone();
+        }
+        let m = target_to_mode(&t, local_id);
+        self.set_mode(m);
+    }
+
+    /// 有效的当前多机声音目标（`"off"` | `"all"` | `<node_id>`）。
+    pub fn effective_target(&self, local_id: &str, primary_peer_id: Option<&str>) -> String {
+        if !self.target.trim().is_empty() {
+            return normalize_audio_target(&self.target);
+        }
+        mode_to_target(self.mode, local_id, primary_peer_id)
+    }
+
+    /// 有效的最近非 `"off"` 多机声音目标（`"all"` | `<node_id>`）。
+    pub fn effective_last_target(&self, local_id: &str, primary_peer_id: Option<&str>) -> String {
+        let lt = self.last_target.trim();
+        if !lt.is_empty() && !lt.eq_ignore_ascii_case("off") {
+            return normalize_audio_target(lt);
+        }
+        let t = mode_to_target(self.on_mode(), local_id, primary_peer_id);
+        if t == "off" { "all".into() } else { t }
     }
 
     /// 声音开关打开时用的模式：上次开着的那个。
@@ -298,11 +384,14 @@ mode = \"party\"
 impl Default for Config {
     fn default() -> Self {
         Self {
+            node_id: String::new(),
             name: computer_name(),
             port: DEFAULT_PORT,
             peer: String::new(),
+            peers: Vec::new(),
             key: String::new(),
             layout: LayoutCfg::default(),
+            canvas: CanvasCfg::default(),
             input: InputCfg::default(),
             clipboard: ClipCfg::default(),
             audio: AudioCfg::default(),
@@ -311,6 +400,113 @@ impl Default for Config {
             num: 0,
         }
     }
+}
+
+/// 规范化声音路由目标字符串：`"off"` / `"all"` / 清洗后的 `<node_id>`（非法退回 `"off"`）。
+pub fn normalize_audio_target(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("off") {
+        return "off".into();
+    }
+    if t.eq_ignore_ascii_case("all") {
+        return "all".into();
+    }
+    let clean = crate::proto::sanitize_node_id(t);
+    if clean.is_empty() { "off".into() } else { clean }
+}
+
+/// 将多机声音路由目标转为本机视角的旧版 `AudioMode`（用于镜像保存与兼容显示）。
+pub fn target_to_mode(target: &str, local_id: &str) -> AudioMode {
+    match target.trim() {
+        "" | "off" => AudioMode::Off,
+        "all" => AudioMode::Both,
+        t if !local_id.is_empty() && t == local_id => AudioMode::Here,
+        _ => AudioMode::There,
+    }
+}
+
+/// 将本机视角旧版 `AudioMode` 换算成多机路由目标。
+pub fn mode_to_target(mode: AudioMode, local_id: &str, peer_id: Option<&str>) -> String {
+    match mode {
+        AudioMode::Off => "off".into(),
+        AudioMode::Both => "all".into(),
+        AudioMode::Here => {
+            if local_id.is_empty() {
+                "all".into()
+            } else {
+                local_id.to_string()
+            }
+        }
+        AudioMode::There => match peer_id.filter(|s| !s.is_empty()) {
+            Some(pid) => pid.to_string(),
+            None => "all".into(),
+        },
+    }
+}
+
+/// 将多机声音路由目标翻译成发给旧版 2-PC 对端（无 `CAP_MULTI`）的 `Msg::Audio.mode`（本机视角）。
+pub fn target_for_legacy_peer(target: &str, local_id: &str, peer_id: &str) -> AudioMode {
+    match target.trim() {
+        "" | "off" => AudioMode::Off,
+        "all" => AudioMode::Both,
+        t if !local_id.is_empty() && t == local_id => AudioMode::Here,
+        t if !peer_id.is_empty() && t == peer_id => AudioMode::There,
+        // 路由目标是第三台机器时，旧版对端既不播也不发（不打扰它）
+        _ => AudioMode::Off,
+    }
+}
+
+/// 生成 16 位小写十六进制持久节点 ID。
+pub fn new_node_id() -> String {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("getrandom");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// 确定性显示编号（1..=9）：
+/// - ≤ 1 台对端且经典编号有效（或 2-PC 场景）：保留 1/2 编号；
+/// - ≥ 2 台对端：所有参与节点按 `node_id` 字典序排列赋 1..=9，每台机器一致且拖拽不变。
+pub fn assign_display_nums(
+    local_id: &str,
+    cfg_num: u8,
+    layout_side: Side,
+    peer_ids: &[String],
+) -> (u8, HashMap<String, u8>) {
+    let mut map = HashMap::new();
+    let me_one = match cfg_num {
+        1 => true,
+        2 => false,
+        _ => matches!(layout_side, Side::Right | Side::Bottom),
+    };
+    if peer_ids.is_empty() {
+        return (if me_one { 1 } else { 2 }, map);
+    }
+    if peer_ids.len() == 1 {
+        let local_num = if me_one { 1 } else { 2 };
+        let peer_num = 3 - local_num;
+        map.insert(peer_ids[0].clone(), peer_num);
+        return (local_num, map);
+    }
+    let mut all: Vec<String> = Vec::with_capacity(peer_ids.len() + 1);
+    if !local_id.is_empty() {
+        all.push(local_id.to_string());
+    }
+    for id in peer_ids {
+        if !id.is_empty() && !all.contains(id) {
+            all.push(id.clone());
+        }
+    }
+    all.sort();
+    let mut local_num = 1u8;
+    for (idx, id) in all.into_iter().enumerate() {
+        let n = (idx + 1).min(9) as u8;
+        if id == local_id {
+            local_num = n;
+        } else {
+            map.insert(id, n);
+        }
+    }
+    (local_num, map)
 }
 
 impl Config {
@@ -406,6 +602,46 @@ pub fn peer_desk_path() -> PathBuf {
     dir().join("peer.json")
 }
 
+/// 多机缓存：所有已连过对端的显示器、DPI、名字和最后地址（node_id -> CachedPeer）。
+pub fn peers_cache_path() -> PathBuf {
+    dir().join("peers.json")
+}
+
+pub fn load_peers_cache() -> BTreeMap<String, CachedPeer> {
+    let Ok(s) = std::fs::read_to_string(peers_cache_path()) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str(&s).unwrap_or_default()
+}
+
+pub fn save_peer_cache_entry(node_id: &str, entry: CachedPeer) {
+    if node_id.trim().is_empty() {
+        return;
+    }
+    let _g = FileLock::acquire();
+    let mut map = load_peers_cache();
+    if map.get(node_id) == Some(&entry) {
+        return;
+    }
+    map.insert(node_id.to_string(), entry);
+    if let Ok(s) = serde_json::to_string_pretty(&map) {
+        let _ = write_atomic(&peers_cache_path(), &s);
+    }
+}
+
+pub fn remove_peer_cache_entry(node_id: &str) {
+    if node_id.trim().is_empty() {
+        return;
+    }
+    let _g = FileLock::acquire();
+    let mut map = load_peers_cache();
+    if map.remove(node_id).is_some()
+        && let Ok(s) = serde_json::to_string_pretty(&map)
+    {
+        let _ = write_atomic(&peers_cache_path(), &s);
+    }
+}
+
 /// 主程序的连接状态（设置窗口读）。
 pub fn status_path() -> PathBuf {
     dir().join("status.json")
@@ -442,17 +678,24 @@ pub fn take_update_cmd(now: u64) -> Option<String> {
 }
 
 impl Config {
-    /// 读取配置；不存在就创建一个带新密钥的默认配置。返回 (配置, 是否新建)。
-    /// 文件存在但解析失败：备份为 config.bad-<时间>.toml，尽量保留其中的 key/peer，绝不悄悄换掉密钥。
+    /// 读取配置；不存在就创建一个带新密钥与新 `node_id` 的默认配置。返回 (配置, 是否新建)。
+    /// 文件存在但解析失败：备份为 config.bad-<时间>.toml，尽量保留其中的 key/peer/node_id，绝不悄悄换掉密钥。
     pub fn load_or_create() -> (Config, bool) {
         let _g = FileLock::acquire();
         let p = path();
         match std::fs::read_to_string(&p) {
             Ok(s) => match toml::from_str::<Config>(&s) {
                 Ok(mut c) => {
+                    let mut dirty = false;
                     if c.key_bytes().is_none() {
-                        crate::log!("config.toml 里的 key 无效，已生成新密钥（两台需重新配对）");
+                        crate::log!("config.toml 里的 key 无效，已生成新密钥（所有电脑需重新配对）");
                         c.key = new_key_hex();
+                        dirty = true;
+                    }
+                    if c.ensure_identity_and_migrate() {
+                        dirty = true;
+                    }
+                    if dirty {
                         let _ = c.save_locked();
                     }
                     (c, false)
@@ -465,25 +708,98 @@ impl Config {
                     crate::log!("config.toml 解析失败（{e}），已备份到 {}", bak.display());
                     let mut c = Config::default();
                     c.key = salvage(&s, "key").filter(|k| parse_key(k).is_some()).unwrap_or_else(new_key_hex);
+                    if let Some(nid) = salvage(&s, "node_id").map(|x| crate::proto::sanitize_node_id(&x)).filter(|x| !x.is_empty()) {
+                        c.node_id = nid;
+                    }
                     if let Some(peer) = salvage(&s, "peer") {
                         c.peer = peer;
                     }
+                    c.ensure_identity_and_migrate();
                     let _ = c.save_locked();
                     (c, false)
                 }
             },
             Err(_) => {
-                let c = Config { key: new_key_hex(), ..Default::default() };
+                let mut c = Config { key: new_key_hex(), node_id: new_node_id(), ..Default::default() };
+                c.ensure_identity_and_migrate();
                 let _ = c.save_locked();
                 (c, true)
             }
         }
     }
 
+    /// 补齐 `node_id`、迁移旧 `peer` 到 `peers`、去重并限制上限、初始化 `canvas.nodes[node_id]`。
+    /// 返回是否修改了配置字段。
+    pub fn ensure_identity_and_migrate(&mut self) -> bool {
+        let mut changed = false;
+        let clean_id = crate::proto::sanitize_node_id(&self.node_id);
+        if clean_id.is_empty() {
+            self.node_id = new_node_id();
+            changed = true;
+        } else if clean_id != self.node_id {
+            self.node_id = clean_id;
+            changed = true;
+        }
+        if self.migrate_peers() {
+            changed = true;
+        }
+        if !self.canvas.nodes.contains_key(&self.node_id) {
+            self.canvas.nodes.insert(self.node_id.clone(), NodePos::default());
+            changed = true;
+        }
+        changed
+    }
+
+    /// 迁移旧 `peer` 到 `peers`、去重并保持 `peer == peers[0].addr`。
+    pub fn migrate_peers(&mut self) -> bool {
+        let before_peer = self.peer.clone();
+        let before_peers = self.peers.clone();
+        let legacy = self.peer.trim().to_string();
+        if self.peers.is_empty() && !legacy.is_empty() {
+            self.peers.push(PeerCfg { addr: legacy, node_id: String::new(), name: String::new() });
+        }
+        let mut dedup: Vec<PeerCfg> = Vec::with_capacity(self.peers.len());
+        for mut p in std::mem::take(&mut self.peers) {
+            p.addr = p.addr.trim().to_string();
+            p.node_id = crate::proto::sanitize_node_id(&p.node_id);
+            p.name = p.name.trim().to_string();
+            if p.addr.is_empty() && p.node_id.is_empty() {
+                continue;
+            }
+            if let Some(existing) = dedup.iter_mut().find(|e| {
+                (!p.node_id.is_empty() && e.node_id == p.node_id)
+                    || (!p.addr.is_empty() && e.addr.eq_ignore_ascii_case(&p.addr))
+            }) {
+                if existing.node_id.is_empty() {
+                    existing.node_id = p.node_id;
+                }
+                if existing.name.is_empty() {
+                    existing.name = p.name;
+                }
+                if existing.addr.is_empty() {
+                    existing.addr = p.addr;
+                }
+                continue;
+            }
+            dedup.push(p);
+            if dedup.len() >= crate::proto::MAX_PEERS {
+                break;
+            }
+        }
+        self.peers = dedup;
+        self.peer = self.peers.first().map(|p| p.addr.clone()).unwrap_or_default();
+        self.peer != before_peer || self.peers != before_peers
+    }
+
     /// 只读不写；解析失败返回 None。
     pub fn load() -> Option<Config> {
         let s = std::fs::read_to_string(path()).ok()?;
-        toml::from_str::<Config>(&s).ok().map(Config::fill_name)
+        let mut c = toml::from_str::<Config>(&s).ok()?.fill_name();
+        let legacy = c.peer.trim().to_string();
+        if c.peers.is_empty() && !legacy.is_empty() {
+            c.peers.push(PeerCfg { addr: legacy, node_id: String::new(), name: String::new() });
+        }
+        Some(c)
     }
 
     /// 没自定义名字（空的）：用 Windows 的计算机名。
@@ -530,7 +846,25 @@ impl Config {
 pub fn update(fallback: &Config, f: impl FnOnce(&mut Config)) -> std::io::Result<Config> {
     let _g = FileLock::acquire();
     let mut c = Config::load().unwrap_or_else(|| fallback.clone());
+    let old_peer = c.peer.clone();
+    let old_peers = c.peers.clone();
     f(&mut c);
+    if c.peer != old_peer && c.peers == old_peers {
+        let p = c.peer.trim().to_string();
+        if p.is_empty() {
+            if !c.peers.is_empty() {
+                c.peers.remove(0);
+            }
+        } else if let Some(first) = c.peers.first_mut() {
+            first.addr = p;
+            first.node_id.clear();
+        } else {
+            c.peers.push(PeerCfg { addr: p, node_id: String::new(), name: String::new() });
+        }
+    }
+    if c.peers != old_peers || c.peer != old_peer {
+        c.migrate_peers();
+    }
     c.save_locked()?;
     Ok(c)
 }

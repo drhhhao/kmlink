@@ -1,62 +1,40 @@
-//! 设置窗口（单独进程：`kmlink.exe settings`，关掉就退出，不占主程序内存）。全部自绘（src/ui.rs），
-//! 设计稿：设计\设置窗口\侧边栏\（方向 A：侧栏图标块点亮 + 页头总开关；说明.md 有坐标和配色）。
+//! 设置窗口（单独进程：`kmlink.exe settings`，关掉就退出，不占主程序内存）。
 //!
-//! 窗口客户区 960 x 540（按 DPI 缩放），不可调大小，标题“kmlink”。跟随系统浅色 / 深色
-//! （注册表 AppsUseLightTheme；收到 WM_SETTINGCHANGE "ImmersiveColorSet" 重画），标题栏用 DWMWA_CAPTION_COLOR 涂成背景顶色。
-//! 改了就生效，没有“保存 / 取消”。
+//! 采用定稿 **方案 A（760 × 500 逻辑像素）**：
+//! - 无系统原生标题栏（`WS_POPUP` + Windows 11 `DWMWCP_ROUND` 圆角，顶栏空白处原生拖拽，右上 3D 玻璃圆钮 `−` / `×`）；
+//! - 左上顶栏清晰露出 **`kmlink`** 品牌名 + 当前页名 + 实时连接状态；
+//! - **窗口底板背景（`render_window_bg`）为干净的非 Liquid Glass 画布**，独立成单函数方便后续替换为自定义背景；
+//! - 窗口内部所有组件（52px 悬浮 3D 水晶左轨、双屏 3D 厚水晶显示器体、2×2 凹凸磁贴、透明水滴透镜滑块、透明水晶拨钮开关、
+//!   3D 抛光按钮、立体热键键帽、R20 换新密钥确认浮层）均通过 `src/glass.rs` 逐像素 SDF 3D 光学折射合成在窗口底板画布上。
 //!
-//! 左边玻璃侧栏：顶上连接状态（已连接 / 未连接 / 已暂停 + 对方名字），下面 连接 /（分隔）鼠标、键盘、声音、剪贴板 / 通用。
-//! 鼠标、键盘、声音、剪贴板各有一个总开关（在页头右边），互不影响：开着侧栏图标块是绿的，关着变灰、右边写“关”；
-//! 关着时那一页的内容变淡但照样能改。鼠标、键盘开关两台同步（config [share]，改了写新 rev，主程序发给对方）；
-//! 声音开关 = audio.mode 关 / 上次开着的那档（audio.last）；剪贴板开关 = clipboard.enabled（只管本机收发）。
-//! 未连接时页头开关左边一颗“连上后生效”。
+//! 4 页紧凑零废白架构：
+//!   1. 空间（`Page::Space`）：双屏 3D 厚水晶舞台（拖动排布、点击改名、尺寸比例步进器、体积翡翠光缝）+ 底部 4 枚凹凸 3D 快捷共享磁贴；
+//!   2. 共享（`Page::Share`）：2×2 3D 水晶卡片收齐鼠标（开关+速度水滴滑杆）、键盘（开关+跟随鼠标）、声音（开关+1/2/两台分段+音量水滴滑杆）、剪贴板（开关+文件+复制提示）；
+//!   3. 连接（`Page::Conn`）：双机加密光学连桥 + 对方 IP / 配对密钥（复制/换新+R20 3D 确认浮层）/ 本机 IP（复制）；
+//!   4. 通用（`Page::General`）：开机自启 + 暂停热键 3D 键帽（点按录键）+ `kmlink` 版本与一键更新卡片。
 //!
-//! 1. 连接页：两台设备条（左 1 号、右 2 号，中间一条连线 + 链接图标；没连上时虚点、对方虚线框），
-//!    卡片：对方 IP（填一台即可）、配对密钥（两台须相同；只显示首尾，旁边复制 / 换新密钥，换之前弹小确认框）、
-//!    本机 IP（只列真实局域网 IPv4：去掉回环、169.254、Clash 的 198.18/15；有网关的优先）+ 复制。
-//!    页头右边“暂停 / 继续”（和托盘同一个动作，写 update_cmd.json 的 pause / resume，主程序每秒取走）。
-//! 2. 鼠标页：舞台——两台的显示器缩放到舞台区域里居中，每块屏幕是圆角矩形 + “壁纸”渐变（本机偏蓝、对方偏绿）+ 柔和投影；
-//!    主显示器左上角一颗玻璃编号圆（config num，定了不随排布变），底部玻璃胶囊：名字（本机带“本机”标签）+ 分辨率 · 缩放。
-//!    两台相接的区段画一条绿色细条（鼠标从这里过去；鼠标关着 / 没连上时是虚点，鼠标关着壁纸去色）。
-//!    右上“拖动摆放”，底行“机械革命 在本机左侧 · 下移 416 像素”、“尺寸比例 − 1.00 +”（0.25 ~ 4，步进 0.05）。
-//!    - 拖对方的屏幕：放大 2.5%、投影加深、94% 不透明，绿色虚线框标出松手后吸附的位置，底行文字实时变；拖动中画布比例不变。
-//!      松手后 240ms 滑进虚线框（cubic-bezier(.2,.8,.2,1)），然后写配置（rev = next_rev，排布真变了才写）。
-//!    - 改名：悬停名字出现浅底 + 铅笔、手形光标；点一下原地变输入框（绿圈），第二行变“回车保存”，Esc 取消，最多 16 字；
-//!      改好后名字旁绿勾 1.2 秒后淡出。本机名写 config.toml 的 name；对方名写 rename_peer.json（主程序约每秒取走，
-//!      连着时发给对方）。未连接时对方名字灰色、不能改，悬停提示“连上后可改”。
-//!    - 对方屏幕来自 peer.json；从没连上过：名字“对方”、尺寸“—”、1920×1080 灰色虚线占位。
-//!    卡片：移动速度滑杆（input.speed，0.5～2.0，步长 0.1；拖的时候只改内存，松手写配置）。
-//! 3. 键盘页：设备条 + “跟随鼠标”开关（input.kbd_follow；鼠标关着时键盘只能靠跟随过去，开关显示为开、不能点）。
-//! 4. 声音页：设备条（正在放的那台编号实心 + 屏幕中间喇叭；点屏幕 = 选在哪放），卡片：在哪放（1 / 2 / 两台，
-//!    1、2 = 标着这个编号的那台放，存成本机视角的 audio.mode here/there/both，改了写新 rev 由主程序同步给对方；
-//!    声音关着时点了只记进 audio.last），音量滑杆（audio.volume，0～100%，步长 5%）。
-//! 5. 剪贴板页：文件开关（clipboard.files，复制的文件也同步）、复制提示开关（clipboard.notify）。
-//! 6. 通用页：开机自启（直接改注册表）、暂停热键（只显示）；版本 + 更新卡片：左“kmlink 0.1.2”（对方不支持一键更新时带
-//!    “· 对方 0.1.0”），有新版时绿色小标签；右边一个动作：检查更新 / 正在检查… / 已是最新 / 更新两台（对方不支持：
-//!    “对方需手动更新”+ 更新本机）/ 正在更新 45% + 进度条 / 正在重启… / 已更新到 x / 更新失败 · 原因 + 重试。
-//!    状态来自 status.json 的 upd* 字段；点按钮写 update_cmd.json（"check" / "update"）。主程序没在运行时右边不放东西。
-//! 输入框（对方 IP、密钥、名字）按回车或失焦时校验：对就写入；不对则该行提示变红、输入框红圈。输入框用真的 EDIT 控件
-//! （光标、选择、中文输入法、粘贴都靠它），平时隐藏，点到哪个框才盖上去。
-//! 状态：每 500ms 读 status.json（主程序写；connected 为真、主程序互斥量在且 pid 还活着才算已连接）、peer.json、config.toml（改了就重新读入）。
-//!
-//! 只允许一个设置窗口（命名互斥量 Local\kmlink-settings），再打开就把已有的窗口提到前面。
-//! 所有窗口坐标是物理像素（进程已 PerMonitorV2）；布局常量是 96 DPI 下的逻辑像素，乘 s = dpi/96。
-//! 调试截图用：KMLINK_THEME=dark|light 强制主题；KMLINK_PAGE=conn|mouse|kbd|audio|clip|general 打开就在这一页；
-//! KMLINK_UI=hover|edit|drag|offhover|popover 直接呈现某个状态（hover/edit/drag/offhover 在鼠标页，popover 在连接页）。
+//! 调试环境变量：
+//!   - `KMLINK_THEME=dark|light` 强制深浅色；
+//!   - `KMLINK_PAGE=space|share|conn|general`（兼容旧名 `mouse|kbd|audio|clip`）指定打开页；
+//!   - `KMLINK_UI=hover|edit|drag|offhover|popover|hotkey|hotkey-bad` 直接呈现交互态；
+//!   - `KMLINK_UPD=状态[:参数]` 模拟更新状态；
+//!   - `KMLINK_DEMO=1` 强制在线示例态（离线截屏验证用）。
 
 use crate::config::{self, Config};
 use crate::geom::{Desk, Layout, Rect, Side};
+use crate::glass::{self, BoxSpec, Canvas, SeamSide, Tier};
 use crate::sys;
 use crate::ui::{self, Font, Painter, Rgba, Seg, Surface, hex, hexa};
 use std::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::{
-    CloseHandle, E_ACCESSDENIED, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    CloseHandle, E_ACCESSDENIED, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HBRUSH,
-    HDC, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, SetBkColor, SetTextColor,
+    HDC, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient, SetBkColor,
+    SetTextColor,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
@@ -69,12 +47,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
     GetClientRect, GetForegroundWindow, GetMessageW, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, ICONINFO, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IsIconic, KillTimer, LoadCursorW, MSG, MoveWindow, PostQuitMessage, RegisterClassExW, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_SYSKEYDOWN, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IsIconic, KillTimer, LoadCursorW, MSG, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::{BOOL, PCWSTR, s, w};
 
@@ -85,27 +63,20 @@ use windows::core::{BOOL, PCWSTR, s, w};
 const SCALE_MIN: f64 = 0.25;
 const SCALE_MAX: f64 = 4.0;
 const SCALE_STEP: f64 = 0.05;
-/// 名字最多几个字。
 const NAME_MAX: usize = 16;
 
-/// 把沿边错开量夹到“两块矩形沿边至少共享 1 像素”的范围内（否则没有可跨越的区段）。
-/// me：本机外接矩形；pw/ph：对方外接矩形缩放到本机像素后的宽高。
 fn clamp_offset(me: Rect, side: Side, pw: f64, ph: f64, offset: i32) -> i32 {
     let (mlen, plen) = if side.horizontal() { (me.h(), ph) } else { (me.w(), pw) };
-    // 对方区间 [o, o+plen) 与本机 [0, mlen) 相交：o <= mlen-1 且 o + plen > 0
     let hi = mlen - 1;
     let lo = (-plen).floor() as i32 + 1;
     if lo > hi { hi } else { offset.clamp(lo, hi) }
 }
 
-/// 松手吸附：对方矩形左上角放在 (l, t)（本机像素），大小 pw x ph。
-/// 选中心“最靠外”的一侧（按两者尺寸归一化），贴边，保留沿边位置，再夹紧。
 fn snap(me: Rect, pw: f64, ph: f64, l: f64, t: f64) -> (Side, i32) {
     let cx = l + pw / 2.0;
     let cy = t + ph / 2.0;
     let mcx = (me.l as f64 + me.r as f64) / 2.0;
     let mcy = (me.t as f64 + me.b as f64) / 2.0;
-    // 贴边且居中时 |nx| 或 |ny| 恰为 1
     let nx = (cx - mcx) / ((me.w() as f64 + pw) / 2.0).max(1.0);
     let ny = (cy - mcy) / ((me.h() as f64 + ph) / 2.0).max(1.0);
     let (side, raw) = if nx.abs() >= ny.abs() {
@@ -120,19 +91,16 @@ fn sanitize_scale(s: f64) -> f64 {
     if s.is_finite() && s > 0.01 { s.clamp(SCALE_MIN, SCALE_MAX) } else { 1.0 }
 }
 
-/// 比例按 0.05 的格子走 `steps` 步，夹在 0.25 ~ 4。
 fn step_scale(s: f64, steps: i32) -> f64 {
     let n = (sanitize_scale(s) / SCALE_STEP).round() as i32 + steps;
     let v = (n as f64 * SCALE_STEP).clamp(SCALE_MIN, SCALE_MAX);
     (v * 100.0).round() / 100.0
 }
 
-/// 两个排布是否不同。
 fn layout_changed(old: &Layout, now: &Layout) -> bool {
     old.side != now.side || old.offset != now.offset || (old.scale - now.scale).abs() > 1e-9
 }
 
-/// 写排布（对磁盘上最新的配置）：真变了才写，并递增 rev；没变就不动排布和 rev（不跟对方同步来的打架）。
 fn apply_layout(c: &mut Config, now: &Layout) {
     if layout_changed(&c.layout.layout, now) {
         c.layout.layout = *now;
@@ -140,8 +108,6 @@ fn apply_layout(c: &mut Config, now: &Layout) {
     }
 }
 
-/// 按 net 的规则解析对方地址：空 = 不主动连接（Ok(None)）；IP 或 IP:端口
-/// （IPv6 可写裸地址、[地址] 或 [地址]:端口），端口 1..=65535。其余（含主机名）Err。
 fn peer_ip(peer: &str) -> Result<Option<IpAddr>, ()> {
     let p = peer.trim();
     if p.is_empty() {
@@ -154,7 +120,6 @@ fn peer_ip(peer: &str) -> Result<Option<IpAddr>, ()> {
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return Ok(Some(ip));
     }
-    // 电脑名（net 会做名字解析）：主机名[:端口]。全是数字和点的必须是合法 IP（防 10.0.0 这种笔误被当成名字）。
     let (host, port) = match p.rsplit_once(':') {
         Some((h, ps)) => (h, Some(ps)),
         None => (p, None),
@@ -171,7 +136,6 @@ fn peer_ip(peer: &str) -> Result<Option<IpAddr>, ()> {
     Ok(None)
 }
 
-/// 对方地址是不是本机（回环、0.0.0.0/::、或本机网卡地址；IPv4 映射的 IPv6 按 IPv4 看）。
 fn is_own_addr(peer: &str, ips: &[String]) -> bool {
     let p = peer.trim();
     let host = p.rsplit_once(':').map_or(p, |(h, _)| h).trim();
@@ -186,7 +150,6 @@ fn is_own_addr(peer: &str, ips: &[String]) -> bool {
     ip.is_loopback() || ip.is_unspecified() || ips.iter().any(|s| *s == ip.to_string())
 }
 
-/// 舞台左下的说明（名字另画）：“在本机右侧 · 下移 120 像素” / “在本机左侧 · 对齐”。
 fn status_text(l: &Layout) -> String {
     let o = l.offset;
     let mv = if o == 0 {
@@ -203,13 +166,11 @@ fn status_text(l: &Layout) -> String {
     format!("在本机{} · {mv}", l.side.label_zh())
 }
 
-/// 名字校验：去掉首尾空白，非空，最多 16 个字。
 fn clean_name(s: &str) -> Option<String> {
     let t = s.trim();
     if t.is_empty() || t.chars().count() > NAME_MAX || t.chars().any(char::is_control) { None } else { Some(t.to_string()) }
 }
 
-/// 输入框提交时和打开时相比没改：按字段规范化后比较（名字按 clean_name、IP 去首尾空白、密钥去空白转小写）。
 fn edit_unchanged(f: Field, text: &str, orig: &str) -> bool {
     let key = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
     match f {
@@ -222,19 +183,16 @@ fn edit_unchanged(f: Field, text: &str, orig: &str) -> bool {
     }
 }
 
-/// 密钥只显示首尾：“982e0241…2895a8b”。
 fn short_key(k: &str) -> String {
     let c: Vec<char> = k.chars().collect();
     if c.len() <= 17 { k.to_string() } else { format!("{}…{}", c[..8].iter().collect::<String>(), c[c.len() - 7..].iter().collect::<String>()) }
 }
 
-/// 真实局域网地址：去掉回环、未指定、广播、169.254/16（自动地址）、198.18.0.0/15（Clash fake-ip 的 TUN 网卡）。
 fn usable_lan_ip(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     !(ip.is_loopback() || ip.is_unspecified() || ip.is_broadcast() || ip.is_link_local() || ip.is_multicast() || (o[0] == 198 && (o[1] & 0xFE) == 18))
 }
 
-/// 一块显示器的说明：“3840×2160 · 150%”（不知道 DPI 就只写分辨率）。
 fn res_text(r: &Rect, dpi: Option<u32>) -> String {
     match dpi {
         Some(d) if d > 0 => format!("{}×{} · {}%", r.w(), r.h(), (d * 100 + 48) / 96),
@@ -242,7 +200,6 @@ fn res_text(r: &Rect, dpi: Option<u32>) -> String {
     }
 }
 
-/// 一块显示器：位置（物理像素）、DPI（不知道为 None）、是否主显示器。
 #[derive(Clone, Debug, PartialEq)]
 struct Mon {
     r: Rect,
@@ -250,7 +207,6 @@ struct Mon {
     primary: bool,
 }
 
-/// 保证恰好一块主显示器：没标的话，取左上角在 (0,0) 的，再不行取第一块。
 fn fix_primary(ms: &mut [Mon]) {
     if ms.iter().filter(|m| m.primary).count() == 1 {
         return;
@@ -261,7 +217,6 @@ fn fix_primary(ms: &mut [Mon]) {
     }
 }
 
-/// peer.json：{"name", "monitors": [Rect...], "dpis": [u32...]}（dpis 可缺、可短）。
 fn parse_peer(s: &str) -> Option<(String, Vec<Mon>)> {
     let v: serde_json::Value = serde_json::from_str(s).ok()?;
     let name = v.get("name")?.as_str()?.to_string();
@@ -280,7 +235,6 @@ fn parse_peer(s: &str) -> Option<(String, Vec<Mon>)> {
     Some((name, ms))
 }
 
-/// status.json：{"pid", "connected", "peer_name", ...} → (pid, connected, peer_name)。
 fn parse_status(s: &str) -> Option<(u32, bool, String)> {
     let v: serde_json::Value = serde_json::from_str(s).ok()?;
     let pid = v.get("pid")?.as_u64()? as u32;
@@ -289,8 +243,6 @@ fn parse_status(s: &str) -> Option<(u32, bool, String)> {
     Some((pid, connected, name))
 }
 
-/// 两台相接的区段（本机像素）：返回 (边所在的坐标, [(沿边起, 止)...])。
-/// mine：本机各显示器；peer：对方各显示器已放到本机坐标系里的 (l, t, r, b)；pb：对方外接矩形（同坐标系）。
 fn contact_segments(mine: &[Rect], peer: &[(f64, f64, f64, f64)], pb: (f64, f64, f64, f64), side: Side) -> (f64, Vec<(f64, f64)>) {
     let me = Desk::new(mine.to_vec()).bounds();
     let near = |a: f64, b: f64| (a - b).abs() < 0.5;
@@ -329,147 +281,86 @@ fn contact_segments(mine: &[Rect], peer: &[(f64, f64, f64, f64)], pb: (f64, f64,
 }
 
 // ---------------------------------------------------------------------------
-// 外观
+// 配色与独立窗口底板背景（非 Liquid Glass，方便后续自由替换为自定义背景）
 // ---------------------------------------------------------------------------
 
-/// 一块“壁纸”：径向柔光（at gx 15%，半径 120% x 90%，0 → 60% 渐隐）叠在 135° 三段线性渐变上。
-#[derive(Clone, Copy)]
-struct Wall {
-    glow: Rgba,
-    gx: f32,
-    stops: [Rgba; 3],
-    mid: f32,
-}
-
-impl Wall {
-    /// (u, v)：在屏幕矩形内的位置（逻辑像素），w/h：矩形大小。
-    fn at(&self, u: f32, v: f32, w: f32, h: f32) -> Rgba {
-        let t = (((u - w / 2.0) + (v - h / 2.0)) / (w + h) + 0.5).clamp(0.0, 1.0);
-        let lin = if t < self.mid { self.stops[0].lerp(self.stops[1], t / self.mid) } else { self.stops[1].lerp(self.stops[2], (t - self.mid) / (1.0 - self.mid)) };
-        let dx = (u - self.gx * w) / (1.2 * w);
-        let dy = (v - 0.15 * h) / (0.9 * h);
-        let a = (1.0 - (dx * dx + dy * dy).sqrt() / 0.6).clamp(0.0, 1.0);
-        lin.lerp(self.glow, a)
-    }
-}
-
-/// 配色（照抄 proof.html 的 .light / .dark）。
 #[derive(Clone, Copy)]
 struct Theme {
     dark: bool,
-    bg: Rgba,
-    card: Rgba,
-    cardline: Rgba,
-    card_shadow: f32,
-    hair: Rgba,
+    /// 窗口底板纯色（顶/底微渐变，非 Liquid Glass）
+    bg_top: [f32; 3],
+    bg_bot: [f32; 3],
+    /// EDIT 输入框不透明底色（贴合内凹玻璃槽）
+    edit_bg: Rgba,
+    edit_name_bg: Rgba,
     fg: Rgba,
     fg2: Rgba,
-    mutd: Rgba,
-    mut2: Rgba,
-    fill: Rgba,
-    fillh: Rgba,
-    green: Rgba,
-    greenring: Rgba,
-    swoff: Rgba,
-    knob: Rgba,
-    stage_top: Rgba,
-    glass: Rgba,
-    glassline: Rgba,
-    glassedge: Rgba,
-    scrline: Rgba,
-    off: Rgba,
-    offline: Rgba,
-    tip: Rgba,
-    tipfg: Rgba,
-    tipline: Rgba,
-    tag: Rgba,
+    fg3: Rgba,
+    hair: Rgba,
     hov: Rgba,
+    emerald: Rgba,
+    emerald_rgb: [f32; 3],
+    amber: Rgba,
+    amber_rgb: [f32; 3],
     red: Rgba,
-    redring: Rgba,
-    /// 分段控件的槽和滑块
-    seg_track: Rgba,
-    seg_thumb: Rgba,
-    wa: Wall,
-    wb: Wall,
+    offline: Rgba,
+    seg_on_fg: Rgba,
 }
 
 const LIGHT: Theme = Theme {
     dark: false,
-    bg: hex(0xF3F3F3),
-    card: hex(0xFFFFFF),
-    cardline: hexa(0x000000, 0.06),
-    card_shadow: 0.05,
-    hair: hexa(0x000000, 0.07),
-    fg: hex(0x1C1C1E),
-    fg2: hex(0x3A3A3C),
-    mutd: hex(0x8E8E93),
-    mut2: hex(0xAEAEB2),
-    fill: hex(0xF2F2F4),
-    fillh: hex(0xE9E9EC),
-    green: hex(0x34C759),
-    greenring: hexa(0x34C759, 0.28),
-    swoff: hex(0xE3E3E7),
-    knob: hex(0xFFFFFF),
-    stage_top: hex(0xEEF1F6),
-    glass: hexa(0xFFFFFF, 0.66),
-    glassline: hexa(0xFFFFFF, 0.9),
-    glassedge: hexa(0x000000, 0.08),
-    scrline: hexa(0x000000, 0.10),
-    off: hexa(0xFFFFFF, 0.45),
-    offline: hexa(0x3C3C43, 0.32),
-    tip: hex(0xFFFFFF),
-    tipfg: hex(0x1C1C1E),
-    tipline: hexa(0x000000, 0.10),
-    tag: hexa(0x000000, 0.07),
-    hov: hexa(0x7F7F87, 0.16),
-    red: hex(0xFF3B30),
-    redring: hexa(0xFF3B30, 0.22),
-    seg_track: hex(0xECECEF),
-    seg_thumb: hex(0xFFFFFF),
-    wa: Wall { glow: hex(0xE3EEFF), gx: 0.2, stops: [hex(0xC7DBFF), hex(0xA6C4FB), hex(0xD3CBFB)], mid: 0.48 },
-    wb: Wall { glow: hex(0xE9FBEF), gx: 0.8, stops: [hex(0xCDF2DB), hex(0x9FDFBB), hex(0xC9E9F7)], mid: 0.5 },
+    bg_top: [0.918, 0.929, 0.948], // #EAEFF2
+    bg_bot: [0.953, 0.961, 0.976], // #F3F5F9
+    edit_bg: hex(0xE8ECF2),
+    edit_name_bg: hex(0xF3F6FA),
+    fg: hex(0x0B0D12),
+    fg2: hex(0x28303E),
+    fg3: hex(0x525D70),
+    hair: hexa(0x0B0D12, 0.08),
+    hov: hexa(0x0B0D12, 0.045),
+    emerald: hex(0x059669),
+    emerald_rgb: [0.06, 0.76, 0.45],
+    amber: hex(0xD97706),
+    amber_rgb: [0.92, 0.56, 0.08],
+    red: hex(0xDC2626),
+    offline: hexa(0x364052, 0.45),
+    seg_on_fg: hex(0xF8FAFC),
 };
 
 const DARK: Theme = Theme {
     dark: true,
-    bg: hex(0x202020),
-    card: hex(0x2B2B2B),
-    cardline: hexa(0xFFFFFF, 0.06),
-    card_shadow: 0.3,
-    hair: hexa(0xFFFFFF, 0.07),
-    fg: hex(0xF2F2F7),
-    fg2: hex(0xD1D1D6),
-    mutd: hex(0x98989F),
-    mut2: hex(0x636366),
-    fill: hex(0x383838),
-    fillh: hex(0x424242),
-    green: hex(0x30D158),
-    greenring: hexa(0x30D158, 0.30),
-    swoff: hex(0x48484A),
-    knob: hex(0xFFFFFF),
-    stage_top: hex(0x1B1E24),
-    glass: hexa(0x2C2C30, 0.62),
-    glassline: hexa(0xFFFFFF, 0.14),
-    glassedge: hexa(0x000000, 0.35),
-    scrline: hexa(0xFFFFFF, 0.10),
-    off: hexa(0xFFFFFF, 0.04),
-    offline: hexa(0xEBEBF5, 0.28),
-    tip: hex(0x2C2C2E),
-    tipfg: hex(0xF2F2F7),
-    tipline: hexa(0xFFFFFF, 0.12),
-    tag: hexa(0xFFFFFF, 0.12),
-    hov: hexa(0x7F7F87, 0.22),
-    red: hex(0xFF453A),
-    redring: hexa(0xFF453A, 0.28),
-    seg_track: hex(0x383838),
-    seg_thumb: hex(0x5C5C60),
-    wa: Wall { glow: hex(0x3A4F7A), gx: 0.2, stops: [hex(0x25365A), hex(0x1D2B4A), hex(0x2E2850)], mid: 0.5 },
-    wb: Wall { glow: hex(0x2C5A41), gx: 0.8, stops: [hex(0x1F3D2E), hex(0x183528), hex(0x1B3040)], mid: 0.5 },
+    bg_top: [0.055, 0.066, 0.090], // #0E1117
+    bg_bot: [0.078, 0.092, 0.124], // #141720
+    edit_bg: hex(0x161B25),
+    edit_name_bg: hex(0x1D2330),
+    fg: hex(0xF7F9FC),
+    fg2: hex(0xCFD8E8),
+    fg3: hex(0x8D9BB2),
+    hair: hexa(0xFFFFFF, 0.09),
+    hov: hexa(0xFFFFFF, 0.06),
+    emerald: hex(0x34D399),
+    emerald_rgb: [0.16, 0.92, 0.58],
+    amber: hex(0xFBBF24),
+    amber_rgb: [0.98, 0.72, 0.18],
+    red: hex(0xF87171),
+    offline: hexa(0x9BA9C2, 0.42),
+    seg_on_fg: hex(0x090C12),
 };
 
-/// 系统是不是深色（KMLINK_THEME=dark|light 可强制，调试截图用）。
+/// 窗口底板背景（**非 Liquid Glass**，独立抽离方便后续按安排替换为自定义壁纸/纹理/动态背景）。
+/// 窗口内所有 3D 液态玻璃组件会自动物理折射此画布。
+fn render_window_bg(c: &mut Canvas, th: &Theme) {
+    let h = c.h.max(1) as f32;
+    let [r0, g0, b0] = th.bg_top;
+    let [r1, g1, b1] = th.bg_bot;
+    for y in 0..c.h {
+        let t = y as f32 / h;
+        let row = [r0 + (r1 - r0) * t, g0 + (g1 - g0) * t, b0 + (b1 - b0) * t];
+        c.rgb[y * c.w..(y + 1) * c.w].fill(row);
+    }
+}
+
 fn system_dark() -> bool {
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     if let Ok(v) = std::env::var("KMLINK_THEME") {
         if v.eq_ignore_ascii_case("dark") {
             return true;
@@ -478,7 +369,8 @@ fn system_dark() -> bool {
             return false;
         }
     }
-    let mut v: u32 = 1;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let mut v = 1u32;
     let mut sz = 4u32;
     let r = unsafe {
         RegGetValueW(
@@ -493,84 +385,60 @@ fn system_dark() -> bool {
     };
     r.is_ok() && v == 0
 }
+
 // ---------------------------------------------------------------------------
-// 布局常量（逻辑像素，客户区坐标；客户区 960 x 540；设计稿 设计\设置窗口\侧边栏\说明.md）
+// 方案 A 布局常量（760 × 500 逻辑像素）
 // ---------------------------------------------------------------------------
 
-const CLIENT_W: f32 = 960.0;
-const CLIENT_H: f32 = 540.0;
+const CLIENT_W: f32 = 760.0;
+const CLIENT_H: f32 = 500.0;
 
-/// 侧栏里的一页。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
+    Space,
+    Share,
     Conn,
-    Mouse,
-    Kbd,
-    Audio,
-    Clip,
     General,
 }
 
-const PAGES: [Page; 6] = [Page::Conn, Page::Mouse, Page::Kbd, Page::Audio, Page::Clip, Page::General];
+const PAGES: [Page; 4] = [Page::Space, Page::Share, Page::Conn, Page::General];
 
 impl Page {
     fn title(self) -> &'static str {
         match self {
+            Page::Space => "空间",
+            Page::Share => "共享",
             Page::Conn => "连接",
-            Page::Mouse => "鼠标",
-            Page::Kbd => "键盘",
-            Page::Audio => "声音",
-            Page::Clip => "剪贴板",
             Page::General => "通用",
-        }
-    }
-    /// 页头标题下的灰字（连接页按连接状态现写）。
-    fn desc(self) -> &'static str {
-        match self {
-            Page::Mouse => "推过屏幕边就过去",
-            Page::Kbd => "打字到对方",
-            Page::Audio => "两台声音互通",
-            Page::Clip => "两边复制粘贴",
-            _ => "",
         }
     }
     fn icon(self) -> Icon {
         match self {
+            Page::Space => Icon::Space,
+            Page::Share => Icon::Share,
             Page::Conn => Icon::Link,
-            Page::Mouse => Icon::Mouse,
-            Page::Kbd => Icon::Keyboard,
-            Page::Audio => Icon::Speaker,
-            Page::Clip => Icon::Clipboard,
             Page::General => Icon::Gear,
         }
     }
-    /// 有总开关的页（对应 Sw 的下标）。
-    fn sw(self) -> Option<Sw> {
-        match self {
-            Page::Mouse => Some(Sw::Mouse),
-            Page::Kbd => Some(Sw::Kbd),
-            Page::Audio => Some(Sw::Audio),
-            Page::Clip => Some(Sw::Clip),
-            _ => None,
-        }
-    }
-    /// 侧栏里这一项的顶。
     fn nav_top(self) -> f32 {
         match self {
-            Page::Conn => 72.0,
-            Page::Mouse => 130.0,
-            Page::Kbd => 174.0,
-            Page::Audio => 218.0,
-            Page::Clip => 262.0,
-            Page::General => 468.0,
+            Page::Space => 68.0,
+            Page::Share => 122.0,
+            Page::Conn => 176.0,
+            Page::General => 230.0,
         }
     }
     fn from_env(s: &str) -> Option<Page> {
-        PAGES.iter().copied().find(|p| format!("{p:?}").eq_ignore_ascii_case(s))
+        match s.to_ascii_lowercase().as_str() {
+            "space" | "mouse" => Some(Page::Space),
+            "share" | "kbd" | "audio" | "clip" => Some(Page::Share),
+            "conn" => Some(Page::Conn),
+            "general" => Some(Page::General),
+            _ => None,
+        }
     }
 }
 
-/// 开关（下标 = 动画数组的位置）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sw {
     Mouse,
@@ -584,105 +452,6 @@ enum Sw {
 }
 
 const SW_N: usize = 8;
-
-/// 侧栏玻璃板
-const SIDEBAR: R = R::new(10.0, 10.0, 200.0, 520.0);
-
-fn nav_rect(p: Page) -> R {
-    R::new(18.0, p.nav_top(), 182.0, 40.0)
-}
-
-/// 页头：图标块、总开关、连接页的暂停按钮（右对齐到 936，宽度量字）
-const HEAD_ICON: R = R::new(236.0, 24.0, 40.0, 40.0);
-const HEAD_SW: R = R::new(888.0, 32.0, 48.0, 28.0);
-/// 内容区左右、卡片里控件的右边
-const CX: f32 = 236.0;
-const CW: f32 = 700.0;
-const CTL_R: f32 = 916.0;
-const ROW_H: f32 = 50.0;
-
-// 连接 / 键盘 / 声音页：顶上的两台设备条，下面一张卡片
-const STRIP: R = R::new(236.0, 92.0, 700.0, 156.0);
-const CARD_Y: f32 = 264.0;
-/// 卡片第一行的顶（卡片上内边距 8）
-const ROW0: f32 = CARD_Y + 8.0;
-const IP_BOX: R = R::new(716.0, ROW0 + 9.0, 200.0, 32.0);
-const KEY_BOX: R = R::new(684.0, ROW0 + ROW_H + 9.0, 156.0, 32.0);
-const COPY_KEY: R = R::new(846.0, ROW0 + ROW_H + 9.0, 32.0, 32.0);
-const NEW_KEY: R = R::new(884.0, ROW0 + ROW_H + 9.0, 32.0, 32.0);
-const COPY_IP: R = R::new(888.0, ROW0 + ROW_H * 2.0 + 11.0, 28.0, 28.0);
-const POP: R = R::new(676.0, KEY_BOX.y - 8.0 - 80.0, 240.0, 80.0);
-const POP_OK: R = R::new(POP.x + 168.0, POP.y + 40.0, 60.0, 28.0);
-const POP_CANCEL: R = R::new(POP.x + 100.0, POP.y + 40.0, 60.0, 28.0);
-
-// 鼠标页：舞台 + 移动速度
-const STAGE: R = R::new(236.0, 92.0, 700.0, 330.0);
-/// 舞台里画屏幕的区域
-const AREA: R = R::new(266.0, 130.0, 640.0, 220.0);
-/// 两组屏幕之间各让开 3（中间放接缝绿条）
-const GAP: f32 = 3.0;
-const STEPPER: R = R::new(828.0, 382.0, 94.0, 28.0);
-const MINUS: R = R::new(832.0, 385.0, 24.0, 22.0);
-const PLUS: R = R::new(894.0, 385.0, 24.0, 22.0);
-const SPEED_CARD_Y: f32 = 438.0;
-const SPEED_MIN: f64 = 0.5;
-const SPEED_MAX: f64 = 2.0;
-
-// 声音页：在哪放（3 段 x 52，槽里留 2）、音量
-const AUDIO_SEG: R = R::new(CTL_R - 160.0, ROW0 + 11.0, 160.0, 28.0);
-/// 段 k 放第 k+1 档（audio_slot_mode 的 1 / 2 / 3；0 = 关 挪成了页头开关）。
-const AUDIO_LABELS: [&str; 3] = ["1", "2", "两台"];
-const AUDIO_HINTS: [&str; 3] = ["全在 1 号放", "全在 2 号放", "两台都放"];
-
-// 剪贴板 / 通用页：卡片从内容区顶开始
-const TOP_CARD_Y: f32 = 92.0;
-/// 通用页第二张卡片（版本 / 更新），一行
-const VER_CARD_Y: f32 = 224.0;
-const FOOT_CY: f32 = VER_CARD_Y + 8.0 + ROW_H / 2.0;
-
-/// 滑杆：轨道左边、宽（右边留 60 写数值）
-const SLIDER_X: f32 = CTL_R - 60.0 - 200.0;
-const SLIDER_W: f32 = 200.0;
-
-/// 第 row 行（从 top 起）里滑杆的点击区。
-fn slider_hit(top: f32) -> R {
-    R::new(SLIDER_X - 12.0, top + 8.0, SLIDER_W + 24.0, ROW_H - 16.0)
-}
-
-/// 滑杆上 x 处的比例（0～1）。
-fn slider_frac(x: f32) -> f32 {
-    ((x - SLIDER_X) / SLIDER_W).clamp(0.0, 1.0)
-}
-
-fn speed_frac(s: f64) -> f32 {
-    ((s.clamp(SPEED_MIN, SPEED_MAX) - SPEED_MIN) / (SPEED_MAX - SPEED_MIN)) as f32
-}
-
-/// 滑杆比例 → 速度（步长 0.1）。
-fn speed_at(frac: f32) -> f64 {
-    let v = SPEED_MIN + (SPEED_MAX - SPEED_MIN) * frac as f64;
-    ((v * 10.0).round() / 10.0).clamp(SPEED_MIN, SPEED_MAX)
-}
-
-/// 滑杆比例 → 音量（步长 5%）。
-fn volume_at(frac: f32) -> f32 {
-    ((frac * 20.0).round() / 20.0).clamp(0.0, 1.0)
-}
-
-/// 声音开着时选中的段（关着时 = 上次开着的那档）。
-fn audio_seg_index(c: &Config) -> usize {
-    let m = if c.audio.mode == config::AudioMode::Off { c.audio.on_mode() } else { c.audio.mode };
-    config::audio_mode_slot(m, c.me_one()).max(1) - 1
-}
-
-/// 分段控件里 x 落在第几段（两端的 2 像素边算进最近的段）。
-fn audio_hit(x: f32) -> usize {
-    (((x - AUDIO_SEG.x - 2.0) / 52.0).floor().max(0.0) as usize).min(2)
-}
-
-fn audio_seg(k: usize) -> R {
-    R::new(AUDIO_SEG.x + 2.0 + 52.0 * k as f32, AUDIO_SEG.y + 2.0, 52.0, AUDIO_SEG.h - 4.0)
-}
 
 /// 逻辑像素矩形。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -708,29 +477,145 @@ impl R {
     }
 }
 
-/// 卡片里第 i 行（从 top 起）的行矩形。
-fn row_rect(top: f32, i: usize) -> R {
-    R::new(CX + 20.0, top + 8.0 + ROW_H * i as f32, CW - 40.0, ROW_H)
+// 52px 悬浮 3D 水晶左轨
+const SIDEBAR: R = R::new(12.0, 12.0, 52.0, 476.0);
+fn nav_rect(p: Page) -> R {
+    R::new(17.0, p.nav_top(), 42.0, 46.0)
 }
 
-/// 行里右边的普通开关（40 x 24）。
-fn row_switch(row: R) -> R {
-    R::new(CTL_R - 40.0, row.y + (ROW_H - 24.0) / 2.0, 40.0, 24.0)
-}
+// 顶栏（x = 80..746, y = 12..44）
+const CX: f32 = 80.0;
+const CW: f32 = 666.0;
+const WIN_CLOSE: R = R::new(718.0, 14.0, 28.0, 28.0);
+const WIN_MIN: R = R::new(684.0, 14.0, 28.0, 28.0);
 
-/// 连接页的暂停 / 继续按钮（宽度量字后定）。
 fn pause_rect(w: f32) -> R {
-    R::new(CX + CW - w, 31.0, w, 30.0)
+    R::new(WIN_MIN.x - 10.0 - w, 14.0, w, 28.0)
 }
+
+// 1) 空间页：双屏 3D 舞台 + 4 枚凹凸快捷共享磁贴
+const STAGE: R = R::new(CX, 56.0, CW, 324.0);
+const AREA: R = R::new(CX + 24.0, 96.0, CW - 48.0, 232.0);
+const GAP: f32 = 4.0;
+const STEPPER: R = R::new(CX + CW - 18.0 - 94.0, 342.0, 94.0, 26.0);
+const MINUS: R = R::new(STEPPER.x + 4.0, STEPPER.y + 2.0, 22.0, 22.0);
+const PLUS: R = R::new(STEPPER.x + STEPPER.w - 26.0, STEPPER.y + 2.0, 22.0, 22.0);
+
+const TILE_Y: f32 = 392.0;
+const TILE_H: f32 = 94.0;
+const TILE_GAP: f32 = 12.0;
+const TILE_W: f32 = (CW - TILE_GAP * 3.0) / 4.0;
+
+fn quick_tile(k: usize) -> R {
+    R::new(CX + (TILE_W + TILE_GAP) * k as f32, TILE_Y, TILE_W, TILE_H)
+}
+
+// 2) 共享页：2×2 3D 水晶卡片
+const SHARE_GAP: f32 = 14.0;
+const SHARE_W: f32 = (CW - SHARE_GAP) / 2.0; // 326
+const SHARE_H: f32 = 208.0;
+const SHARE_CARDS: [R; 4] = [
+    R::new(CX, 56.0, SHARE_W, SHARE_H),
+    R::new(CX + SHARE_W + SHARE_GAP, 56.0, SHARE_W, SHARE_H),
+    R::new(CX, 56.0 + SHARE_H + SHARE_GAP, SHARE_W, SHARE_H),
+    R::new(CX + SHARE_W + SHARE_GAP, 56.0 + SHARE_H + SHARE_GAP, SHARE_W, SHARE_H),
+];
+
+const SW_W: f32 = 44.0;
+const SW_H: f32 = 24.0;
+
+fn card_master_sw(card: R) -> R {
+    R::new(card.x + card.w - 18.0 - SW_W, card.y + 22.0, SW_W, SW_H)
+}
+
+// 鼠标速度滑杆（位于 SHARE_CARDS[0] 内）
+const SPEED_TRACK: R = R::new(SHARE_CARDS[0].x + 18.0, SHARE_CARDS[0].y + 150.0, SHARE_W - 86.0, 6.0);
+// 声音音量滑杆（位于 SHARE_CARDS[2] 内）
+const VOL_TRACK: R = R::new(SHARE_CARDS[2].x + 18.0, SHARE_CARDS[2].y + 178.0, SHARE_W - 86.0, 6.0);
+// 声音分段控件（位于 SHARE_CARDS[2] 内）
+const AUDIO_SEG: R = R::new(SHARE_CARDS[2].x + SHARE_W - 18.0 - 142.0, SHARE_CARDS[2].y + 92.0, 142.0, 28.0);
+const AUDIO_SEG_W: f32 = (AUDIO_SEG.w - 4.0) / 3.0;
+const AUDIO_LABELS: [&str; 3] = ["1", "2", "两台"];
+const AUDIO_HINTS: [&str; 3] = ["全在 1 号放", "全在 2 号放", "两台都放"];
+
+const SPEED_MIN: f64 = 0.5;
+const SPEED_MAX: f64 = 2.0;
+
+fn slider_hit_rect(tr: R) -> R {
+    R::new(tr.x - 10.0, tr.y - 14.0, tr.w + 20.0, tr.h + 28.0)
+}
+
+fn slider_frac_of(tr: R, x: f32) -> f32 {
+    ((x - tr.x) / tr.w).clamp(0.0, 1.0)
+}
+
+fn speed_frac(s: f64) -> f32 {
+    ((s.clamp(SPEED_MIN, SPEED_MAX) - SPEED_MIN) / (SPEED_MAX - SPEED_MIN)) as f32
+}
+
+fn speed_at(frac: f32) -> f64 {
+    let v = SPEED_MIN + (SPEED_MAX - SPEED_MIN) * frac as f64;
+    ((v * 10.0).round() / 10.0).clamp(SPEED_MIN, SPEED_MAX)
+}
+
+fn volume_at(frac: f32) -> f32 {
+    ((frac * 20.0).round() / 20.0).clamp(0.0, 1.0)
+}
+
+fn audio_seg_index(c: &Config) -> usize {
+    let m = if c.audio.mode == config::AudioMode::Off { c.audio.on_mode() } else { c.audio.mode };
+    config::audio_mode_slot(m, c.me_one()).max(1) - 1
+}
+
+fn audio_hit(x: f32) -> usize {
+    (((x - AUDIO_SEG.x - 2.0) / AUDIO_SEG_W).floor().max(0.0) as usize).min(2)
+}
+
+fn audio_seg(k: usize) -> R {
+    R::new(AUDIO_SEG.x + 2.0 + AUDIO_SEG_W * k as f32, AUDIO_SEG.y + 2.0, AUDIO_SEG_W, AUDIO_SEG.h - 4.0)
+}
+
+fn share_row_sw(card: R, row_cy: f32) -> R {
+    R::new(card.x + card.w - 18.0 - SW_W, row_cy - SW_H / 2.0, SW_W, SW_H)
+}
+
+const FOLLOW_ROW_CY: f32 = SHARE_CARDS[1].y + 118.0;
+const FILES_ROW_CY: f32 = SHARE_CARDS[3].y + 104.0;
+const NOTIFY_ROW_CY: f32 = SHARE_CARDS[3].y + 162.0;
+
+// 3) 连接页：双机连桥卡 + 配对三行卡
+const CONN_STRIP: R = R::new(CX, 56.0, CW, 148.0);
+const CONN_CARD: R = R::new(CX, 218.0, CW, 184.0);
+const CONN_ROW_H: f32 = 56.0;
+const CONN_ROW0: f32 = CONN_CARD.y + 8.0;
+const CTL_R: f32 = CX + CW - 20.0;
+
+const IP_BOX: R = R::new(CTL_R - 204.0, CONN_ROW0 + 12.0, 204.0, 32.0);
+const KEY_BOX: R = R::new(CTL_R - 246.0, CONN_ROW0 + CONN_ROW_H + 12.0, 170.0, 32.0);
+const COPY_KEY: R = R::new(CTL_R - 70.0, CONN_ROW0 + CONN_ROW_H + 12.0, 32.0, 32.0);
+const NEW_KEY: R = R::new(CTL_R - 32.0, CONN_ROW0 + CONN_ROW_H + 12.0, 32.0, 32.0);
+const COPY_IP: R = R::new(CTL_R - 60.0, CONN_ROW0 + CONN_ROW_H * 2.0 + 13.0, 60.0, 30.0);
+
+const POP: R = R::new(CTL_R - 252.0, KEY_BOX.y - 10.0 - 86.0, 252.0, 86.0);
+const POP_OK: R = R::new(POP.x + POP.w - 14.0 - 60.0, POP.y + 46.0, 60.0, 28.0);
+const POP_CANCEL: R = R::new(POP_OK.x - 8.0 - 60.0, POP.y + 46.0, 60.0, 28.0);
+
+// 4) 通用页：系统两行卡 + 版本更新卡
+const GEN_CARD: R = R::new(CX, 56.0, CW, 128.0);
+const GEN_ROW0: f32 = GEN_CARD.y + 8.0;
+const GEN_ROW_H: f32 = 56.0;
+const VER_CARD: R = R::new(CX, 198.0, CW, 94.0);
+const FOOT_CY: f32 = VER_CARD.y + VER_CARD.h / 2.0;
 
 // ---------------------------------------------------------------------------
 // 状态
 // ---------------------------------------------------------------------------
 
-/// 鼠标下面是什么。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hot {
     None,
+    WinMin,
+    WinClose,
     Peer,
     NameLocal,
     NamePeer,
@@ -743,34 +628,25 @@ enum Hot {
     NewKey,
     CopyIp,
     Switch(Sw),
-    /// 侧栏的一项
     Nav(Page),
-    /// 声音分段控件的第几段（0 = “1”）
     Audio(usize),
-    /// 滑杆：移动速度 / 音量
     Speed,
     Volume,
-    /// 连接页的暂停 / 继续
     Pause,
-    /// 通用页暂停热键的键帽（点了录新键）
     Hotkey,
     PopCancel,
     PopOk,
     Pop,
-    /// 底部的更新按钮
     Upd,
 }
 
-/// 底部一行的样子（由 status.json 的 upd* 字段得出）。
 #[derive(Clone, Debug, PartialEq)]
 enum UpdView {
-    /// 主程序没在运行
     None,
     Idle,
     Checking,
     Latest,
     Avail(String),
-    /// 有新版，但对方连着却不支持一键更新
     AvailSolo(String),
     Down(u8),
     Restarting,
@@ -778,7 +654,6 @@ enum UpdView {
     Done(String),
 }
 
-/// 可编辑的字段。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Ip,
@@ -788,7 +663,6 @@ enum Field {
 }
 
 impl Field {
-    /// 用哪个 EDIT（两个名字共用一个）。
     fn slot(self) -> usize {
         match self {
             Field::Ip => 0,
@@ -798,7 +672,6 @@ impl Field {
     }
 }
 
-/// 舞台坐标 = o + 本机像素 * k（逻辑像素）。
 #[derive(Clone, Copy, Debug)]
 struct View {
     k: f64,
@@ -813,17 +686,13 @@ impl View {
 }
 
 struct Drag {
-    /// 按下时鼠标（逻辑像素）
     m0: (f32, f32),
-    /// 按下时对方外接矩形左上角（本机像素）
     p0: (f64, f64),
     pos: (f64, f64),
     view: View,
-    /// 移动超过 3 像素才算开始拖
     active: bool,
 }
 
-/// 松手后滑进吸附位置的动画。
 struct DropAnim {
     from: (f64, f64),
     view0: View,
@@ -834,15 +703,17 @@ const DROP_MS: f32 = 240.0;
 const SWITCH_MS: f32 = 180.0;
 const FLASH_MS: f32 = 1200.0;
 const FADE_MS: f32 = 300.0;
-
 const TIMER_POLL: usize = 1;
 const TIMER_ANIM: usize = 2;
 
 struct Fonts {
+    brand: Font,
+    title: Font,
+    card: Font,
+    nav: Font,
     name: Font,
     res: Font,
     tag: Font,
-    chip: Font,
     small: Font,
     stat: Font,
     stat_b: Font,
@@ -852,53 +723,33 @@ struct Fonts {
     input: Font,
     mono: Font,
     btn: Font,
-    seg_on: Font,
-    /// 页头标题、侧栏项（选中加粗）、侧栏顶的连接状态
-    title: Font,
-    nav: Font,
-    nav_b: Font,
-    side_b: Font,
-    /// 底部一行
-    foot: Font,
-    foot_b: Font,
-    upchip: Font,
-    fbtn: Font,
-    fbtn_ink: Font,
+    btn_b: Font,
 }
 
-const SEGOE: &[&str] = &["Segoe UI"];
-
-/// 界面字体（中文 Km Rounded + 英文数字 Nunito，ui::Font::ui）。
 fn uf(px: f32, weight: i32, s: f32) -> Font {
-    Font::ui(px, weight, s, windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY)
+    Font::ui_smooth(px, weight, s)
 }
 
 impl Fonts {
     fn new(s: f32) -> Fonts {
         Fonts {
+            brand: uf(16.0, 700, s),
+            title: uf(14.5, 600, s),
+            card: uf(13.5, 700, s),
+            nav: uf(10.0, 600, s),
             name: uf(13.5, 700, s),
-            res: uf(11.5, 400, s),
-            tag: uf(10.5, 700, s),
-            chip: uf(12.0, 700, s),
-            small: uf(12.0, 400, s),
-            stat: uf(12.5, 400, s),
-            stat_b: uf(12.5, 700, s),
-            step: uf(12.5, 600, s),
-            label: uf(13.0, 400, s),
-            hint: uf(11.5, 400, s),
-            input: Font::new(SEGOE, 13.0, 400, s),
-            mono: Font::new(&["Cascadia Mono", "Consolas"], 12.0, 400, s),
-            btn: uf(12.5, 400, s),
-            seg_on: uf(12.5, 700, s),
-            title: uf(20.0, 700, s),
-            nav: uf(13.5, 400, s),
-            nav_b: uf(13.5, 700, s),
-            side_b: uf(14.0, 700, s),
-            foot: uf(12.5, 400, s),
-            foot_b: uf(12.5, 700, s),
-            upchip: uf(11.5, 700, s),
-            fbtn: uf(12.5, 600, s),
-            fbtn_ink: uf(12.5, 700, s),
+            res: Font::mono_smooth(10.5, 500, s),
+            tag: uf(10.0, 600, s),
+            small: uf(11.0, 500, s),
+            stat: uf(11.5, 400, s),
+            stat_b: uf(12.0, 700, s),
+            step: Font::mono_smooth(11.5, 600, s),
+            label: uf(12.5, 600, s),
+            hint: uf(11.0, 400, s),
+            input: Font::new(&["Cascadia Mono", "Consolas", "Segoe UI"], 12.0, 400, s),
+            mono: Font::mono_smooth(11.5, 500, s),
+            btn: uf(11.5, 600, s),
+            btn_b: uf(11.5, 700, s),
         }
     }
 }
@@ -909,25 +760,21 @@ struct App {
     th: Theme,
     fonts: Fonts,
     surf: Option<Surface>,
-    /// 量字用的 DC
+    /// 缓存的非 Liquid Glass 底板画布（随尺寸/主题更新）
+    bg_cache: Option<(usize, usize, bool, Canvas)>,
     mdc: HDC,
-    /// 三个 EDIT：对方 IP、密钥、名字
     edits: [HWND; 3],
-    /// EDIT 当前摆放（物理像素），None = 隐藏
     edit_pos: [Option<(i32, i32, i32, i32)>; 3],
     brush_fill: HBRUSH,
-    brush_card: HBRUSH,
+    brush_name: HBRUSH,
     cfg: Config,
     cfg_mtime: Option<SystemTime>,
     mine: Vec<Mon>,
     peer: Vec<Mon>,
-    /// peer.json 里的名字（没有为空）
     peer_file_name: String,
     peer_known: bool,
     connected: bool,
-    /// status.json 里的对方名字
     status_name: String,
-    /// 刚改的对方名字（等对方确认，最多 10 秒）
     rename_pending: Option<(String, Instant)>,
     layout: Layout,
     drag: Option<Drag>,
@@ -936,11 +783,8 @@ struct App {
     press: Hot,
     tracking: bool,
     edit: Option<Field>,
-    /// 名字输入框里当前的字（量宽度用）
     edit_text: String,
-    /// 打开输入框时框里的字：提交时没改就什么都不写（免得拿旧值盖掉期间别处改的新值）
     edit_orig: String,
-    /// 窗口是否在前台（WM_ACTIVATE）。切走时输入框失焦不算提交，留着草稿，切回来焦点还给它
     active: bool,
     draft_ip: Option<String>,
     draft_key: Option<String>,
@@ -949,37 +793,25 @@ struct App {
     err_name: bool,
     sw: [bool; SW_N],
     sw_t: [Option<Instant>; SW_N],
-    /// 当前页；侧栏选中块的滑动动画（起点的顶 y）
     page: Page,
     page_from: f32,
     page_t: Option<Instant>,
-    /// 正在拖的滑杆（Hot::Speed / Hot::Volume）
     slide: Option<Hot>,
-    /// 主程序报的“已暂停”
     paused: bool,
-    /// 刚点了暂停 / 继续：主程序取走命令前先按点的显示（最多 3 秒）
     pause_click: Option<(bool, Instant)>,
-    /// 正在录暂停热键；按了不能用的键的时间（灰字变红一会儿）
     hk_capture: bool,
     hk_bad: Option<Instant>,
-    /// 声音分段选中的段（0 = “1”）、滑块动画（起点位置，以段为单位）
     audio: usize,
     audio_from: f32,
     audio_t: Option<Instant>,
     flash: Option<(Field, Instant)>,
     copied: Option<(Hot, Instant)>,
     popover: bool,
-    /// 本机局域网 IPv4（有网关的在前）
     ips: Vec<String>,
-    /// 调试截图：悬停状态不随鼠标变
     frozen: bool,
-    /// status.json 里的版本 / 更新状态（upd* 等字段）；主程序没在运行时为默认值
     upd: config::StatusFile,
-    /// 主程序在运行（能检查更新）
     daemon: bool,
-    /// 刚点了“检查更新”：主程序取走命令前先显示“正在检查…”（最多 3 秒）
     upd_click: Option<Instant>,
-    /// 转圈动画的起点
     spin0: Instant,
 }
 
@@ -987,7 +819,6 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
-/// 短暂借用状态；重入（借用中又收到消息）时返回 None。不要在闭包里调用会重入窗口过程的 API。
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| {
         let mut g = a.try_borrow_mut().ok()?;
@@ -1003,16 +834,13 @@ impl App {
     fn mine_desk(&self) -> Desk {
         Desk::new(self.mine.iter().map(|m| m.r).collect())
     }
-
     fn peer_desk(&self) -> Desk {
         Desk::new(self.peer.iter().map(|m| m.r).collect())
     }
-
     fn local_name(&self) -> String {
         let n = self.cfg.name.trim();
         if n.is_empty() { std::env::var("COMPUTERNAME").unwrap_or_else(|_| "本机".into()) } else { n.to_string() }
     }
-
     fn peer_name(&self) -> String {
         if let Some((n, _)) = &self.rename_pending {
             return n.clone();
@@ -1025,20 +853,15 @@ impl App {
         }
         "对方".to_string()
     }
-
-    /// 对方外接矩形缩放后的宽高（本机像素）。
     fn peer_wh(&self) -> (f64, f64) {
         let pb = self.peer_desk().bounds();
         let s = sanitize_scale(self.layout.scale);
         (pb.w() as f64 * s, pb.h() as f64 * s)
     }
-
     fn layout_pos(&self, l: &Layout) -> (f64, f64) {
         let (x, y, _, _) = l.peer_rect_in_mine(&self.mine_desk(), &self.peer_desk());
         (x, y)
     }
-
-    /// 拖动中：松手后将得到的排布；否则当前排布。
     fn projected(&self) -> Layout {
         match &self.drag {
             Some(d) if d.active => {
@@ -1049,8 +872,6 @@ impl App {
             _ => self.layout,
         }
     }
-
-    /// 把本机和对方（左上角在 pos）整体缩放到舞台区域里居中。
     fn fit_view(&self, pos: (f64, f64)) -> View {
         let me = self.mine_desk().bounds();
         let (pw, ph) = self.peer_wh();
@@ -1063,8 +884,6 @@ impl App {
         let k = (aw / uw).min(ah / uh);
         View { k, ox: AREA.x as f64 + (aw - uw * k) / 2.0 - ul * k, oy: AREA.y as f64 + (ah - uh * k) / 2.0 - ut * k }
     }
-
-    /// 声音滑块当前位置（段，带动画）。
     fn audio_pos(&self) -> f32 {
         let to = self.audio as f32;
         match self.audio_t {
@@ -1076,8 +895,6 @@ impl App {
             None => to,
         }
     }
-
-    /// 选中声音第 k 段（带滑动动画）。
     fn set_audio(&mut self, k: usize) {
         if k != self.audio {
             self.audio_from = self.audio_pos();
@@ -1085,12 +902,9 @@ impl App {
             self.audio_t = Some(Instant::now());
         }
     }
-
     fn drop_t(&self) -> Option<f32> {
         self.drop.as_ref().map(|d| ui::cubic_bezier(0.2, 0.8, 0.2, 1.0, ms_since(d.t0) / DROP_MS))
     }
-
-    /// 侧栏选中块现在的顶（带滑动动画）。
     fn nav_y(&self) -> f32 {
         let to = self.page.nav_top();
         match self.page_t {
@@ -1101,7 +915,6 @@ impl App {
             None => to,
         }
     }
-
     fn go_page(&mut self, p: Page) {
         if p != self.page {
             self.page_from = self.nav_y();
@@ -1111,11 +924,9 @@ impl App {
             self.hk_capture = false;
         }
     }
-
     fn is_on(&self, s: Sw) -> bool {
         self.sw[s as usize]
     }
-
     fn set_sw(&mut self, s: Sw, v: bool) {
         let i = s as usize;
         if self.sw[i] != v {
@@ -1123,8 +934,6 @@ impl App {
             self.sw_t[i] = Some(Instant::now());
         }
     }
-
-    /// 配置里各开关的样子（开机自启以注册表为准，见 run）。
     fn sw_from(c: &Config, autostart: bool) -> [bool; SW_N] {
         [
             c.share.mouse,
@@ -1137,15 +946,12 @@ impl App {
             autostart,
         ]
     }
-
-    /// 显示的“已暂停”（刚点过按钮时先按点的显示）。
     fn paused_now(&self) -> bool {
         match self.pause_click {
             Some((v, t)) if t.elapsed() < Duration::from_secs(3) => v,
             _ => self.paused,
         }
     }
-
     fn switch_t(&self, s: Sw) -> f32 {
         let i = s as usize;
         let target = if self.sw[i] { 1.0 } else { 0.0 };
@@ -1158,8 +964,6 @@ impl App {
             None => target,
         }
     }
-
-    /// 名字旁绿勾的不透明度。
     fn flash_alpha(&self, f: Field) -> f32 {
         match self.flash {
             Some((g, t0)) if g == f => {
@@ -1169,11 +973,9 @@ impl App {
             _ => 0.0,
         }
     }
-
     fn copied_now(&self, h: Hot) -> bool {
         matches!(self.copied, Some((g, t0)) if g == h && ms_since(t0) < FLASH_MS)
     }
-
     fn animating(&self) -> bool {
         self.drop.is_some()
             || self.sw_t.iter().flatten().any(|t| ms_since(*t) < SWITCH_MS + 20.0)
@@ -1184,8 +986,6 @@ impl App {
             || self.copied.is_some_and(|(_, t)| ms_since(t) < FLASH_MS + 20.0)
             || matches!(self.upd_view(), UpdView::Checking | UpdView::Restarting)
     }
-
-    /// 底部一行现在该显示什么。
     fn upd_view(&self) -> UpdView {
         if !self.daemon {
             return UpdView::None;
@@ -1204,78 +1004,69 @@ impl App {
             _ => UpdView::Idle,
         }
     }
-
-    /// 底部右边按钮：(位置, 文字, 黑底)。没有按钮返回 None。
     fn upd_button(&self) -> Option<(R, &'static str, bool)> {
-        let (t, ink) = match self.upd_view() {
+        let (t, primary) = match self.upd_view() {
             UpdView::Idle => ("检查更新", false),
             UpdView::Avail(_) => ("更新两台", true),
             UpdView::AvailSolo(_) => ("更新本机", true),
             UpdView::Failed(_) => ("重试", false),
             _ => return None,
         };
-        let f = if ink { &self.fonts.fbtn_ink } else { &self.fonts.fbtn };
-        let w = self.measure(f, t) + 28.0;
-        Some((R::new(CTL_R - w, FOOT_CY - 15.0, w, 30.0), t, ink))
+        let f = if primary { &self.fonts.btn_b } else { &self.fonts.btn };
+        let w = (self.measure(f, t) + 30.0).max(78.0);
+        Some((R::new(CTL_R - w, FOOT_CY - 15.0, w, 30.0), t, primary))
     }
-
-    /// 暂停 / 继续按钮的宽。
     fn pause_w(&self) -> f32 {
         let t = if self.paused_now() { "继续" } else { "暂停" };
-        14.0 + 12.0 + 6.0 + self.measure(&self.fonts.fbtn_ink, t) + 16.0
+        12.0 + 11.0 + 5.0 + self.measure(&self.fonts.btn_b, t) + 14.0
     }
-
     fn measure(&self, f: &Font, t: &str) -> f32 {
         ui::text_w(self.mdc, f, self.s, t)
     }
+    fn bg_canvas(&mut self, w: usize, h: usize) -> Canvas {
+        let dark = self.th.dark;
+        let hit = self.bg_cache.as_ref().is_some_and(|(cw, ch, cd, _)| *cw == w && *ch == h && *cd == dark);
+        if !hit {
+            let mut c = Canvas::new(w, h);
+            render_window_bg(&mut c, &self.th);
+            self.bg_cache = Some((w, h, dark, c));
+        }
+        self.bg_cache.as_ref().unwrap().3.clone()
+    }
 }
 
 // ---------------------------------------------------------------------------
-// 场景：每次绘制 / 命中测试都现算（便宜）
+// 舞台场景计算
 // ---------------------------------------------------------------------------
-
-struct Pill {
-    r: R,
-    primary: bool,
-    glass: bool,
-    name: String,
-    /// 名字文字（悬停时含铅笔）的位置
-    name_r: R,
-    /// 名字的点击区（总含铅笔位置，悬停时不抖）
-    name_hit: R,
-    hovered: bool,
-    editing: bool,
-    tag_r: Option<R>,
-    check: Option<(R, f32)>,
-    line1_cy: f32,
-    line2: String,
-    line2_cy: f32,
-    dim: bool,
-}
 
 struct Scr {
     r: R,
     peer: bool,
+    primary: bool,
     offline: bool,
     lift: f32,
-    pill: Pill,
+    name: String,
+    res: String,
+    num: u8,
+    name_r: R,
+    name_hit: R,
+    editing: bool,
+    hovered: bool,
+    check: Option<f32>,
 }
 
 struct Scene {
     scr: Vec<Scr>,
-    /// 接缝绿条（舞台坐标）
     edges: Vec<R>,
     edge_vertical: bool,
     ghost: Option<R>,
     name_local: Option<R>,
     name_peer: Option<R>,
-    /// 名字输入框（编辑中）
     namebox: Option<R>,
     tip: Option<R>,
     layout_now: Layout,
 }
 
-/// 显示器矩形上与同组其它显示器相邻的边：(左, 上, 右, 下)。
 fn adjacent(m: &Rect, all: &[Rect]) -> [bool; 4] {
     let mut e = [false; 4];
     for o in all {
@@ -1292,70 +1083,44 @@ fn adjacent(m: &Rect, all: &[Rect]) -> [bool; 4] {
     e
 }
 
-fn pill(a: &App, sr: R, mon: &Mon, peer: bool, offline: bool) -> Pill {
-    let f = &a.fonts;
+fn build_scr(a: &App, r: R, mon: &Mon, peer: bool, offline: bool, lift: f32) -> Scr {
     let field = if peer { Field::PeerName } else { Field::LocalName };
-    let editing = a.edit == Some(field);
-    let hovered = !editing && ((peer && matches!(a.hover, Hot::NamePeer)) || (!peer && a.hover == Hot::NameLocal));
+    let editing = mon.primary && a.edit == Some(field);
+    let hovered = mon.primary && !editing && ((peer && a.hover == Hot::NamePeer) || (!peer && a.hover == Hot::NameLocal));
     let name = if peer { a.peer_name() } else { a.local_name() };
-    let line2 = if editing {
-        "回车保存".to_string()
+    let res = if editing {
+        "回车保存 · Esc 取消".to_string()
     } else if peer && !a.peer_known {
         "—".to_string()
     } else {
         res_text(&mon.r, mon.dpi)
     };
-    let glass = !offline;
-    if !mon.primary {
-        let w2 = a.measure(&f.res, &line2);
-        let r = R::new(sr.cx() - (w2 + 22.0) / 2.0, sr.y + sr.h - 10.0 - 25.0, w2 + 22.0, 25.0);
-        return Pill {
-            r,
-            primary: false,
-            glass,
-            name,
-            name_r: R::default(),
-            name_hit: R::default(),
-            hovered: false,
-            editing: false,
-            tag_r: None,
-            check: None,
-            line1_cy: 0.0,
-            line2,
-            line2_cy: r.cy(),
-            dim: offline,
-        };
-    }
-    let line1_h = if editing { 24.0 } else { 19.0 };
-    let name_w = if editing { a.measure(&f.name, &a.edit_text).max(24.0) + 3.0 + 16.0 } else { a.measure(&f.name, &name) };
-    let pencil = 4.0 + 12.0;
-    let mut l1w = name_w + if hovered { pencil } else { 0.0 };
-    let tag_w = a.measure(&f.tag, "本机") + 10.0;
-    if !peer {
-        l1w += 5.0 + tag_w;
-    }
+    let num = if peer { if a.cfg.me_one() { 2 } else { 1 } } else if a.cfg.me_one() { 1 } else { 2 };
+    let name_y = r.y + r.h - 40.0;
+    let nw = if editing {
+        (a.measure(&a.fonts.name, &a.edit_text).max(40.0) + 28.0).min((r.w - 24.0).max(56.0))
+    } else {
+        a.measure(&a.fonts.name, &name)
+    };
+    let x = r.x + 14.0;
+    let name_r = if editing { R::new(x - 4.0, name_y - 13.0, nw, 24.0) } else { R::new(x, name_y - 10.0, nw, 20.0) };
+    let name_hit = R::new(x - 6.0, name_y - 12.0, (nw + 24.0).min((r.w - 16.0).max(32.0)), 24.0);
     let fa = a.flash_alpha(field);
-    if fa > 0.0 {
-        l1w += 5.0 + 16.0;
+    Scr {
+        r,
+        peer,
+        primary: mon.primary,
+        offline,
+        lift,
+        name,
+        res,
+        num,
+        name_r,
+        name_hit,
+        editing,
+        hovered,
+        check: (fa > 0.0).then_some(fa),
     }
-    let l2w = if editing { a.measure(&f.hint, &line2) } else { a.measure(&f.res, &line2) };
-    let w = l1w.max(l2w) + 26.0;
-    let h = 6.0 + line1_h + 15.0 + 6.0 + 2.0;
-    let r = R::new(sr.cx() - w / 2.0, sr.y + sr.h - 10.0 - h, w, h);
-    let line1_cy = r.y + 7.0 + line1_h / 2.0;
-    let line2_cy = r.y + 7.0 + line1_h + 7.5;
-    let mut x = r.cx() - l1w / 2.0;
-    let name_r = R::new(x, line1_cy - if editing { 12.0 } else { 9.5 }, name_w + if hovered { pencil } else { 0.0 }, line1_h);
-    let name_hit = R::new(x - 5.0, line1_cy - 10.0, name_w + pencil + 10.0, 20.0);
-    x += name_r.w;
-    let mut tag_r = None;
-    if !peer {
-        x += 5.0;
-        tag_r = Some(R::new(x, line1_cy - 8.0, tag_w, 16.0));
-        x += tag_w;
-    }
-    let check = if fa > 0.0 { Some((R::new(x + 5.0, line1_cy - 8.0, 16.0, 16.0), fa)) } else { None };
-    Pill { r, primary: true, glass, name, name_r, name_hit, hovered, editing, tag_r, check, line1_cy, line2, line2_cy, dim: offline }
 }
 
 fn scene(a: &App) -> Scene {
@@ -1395,7 +1160,6 @@ fn scene(a: &App) -> Scene {
         layout_now: lay_now,
     };
 
-    // 本机
     let mine_rects: Vec<Rect> = a.mine.iter().map(|m| m.r).collect();
     for m in &a.mine {
         let adj = adjacent(&m.r, &mine_rects);
@@ -1403,17 +1167,16 @@ fn scene(a: &App) -> Scene {
         let (x0, y0) = (tx(m.r.l as f64) + gx + i(adj[0]), ty(m.r.t as f64) + gy + i(adj[1]));
         let (x1, y1) = (tx(m.r.r as f64) + gx - i(adj[2]), ty(m.r.b as f64) + gy - i(adj[3]));
         let r = R::new(x0, y0, x1 - x0, y1 - y0);
-        let p = pill(a, r, m, false, false);
-        if p.primary {
-            out.name_local = Some(p.name_hit);
-            if p.editing {
-                out.namebox = Some(p.name_r);
+        let s = build_scr(a, r, m, false, false, 0.0);
+        if s.primary {
+            out.name_local = Some(s.name_hit);
+            if s.editing {
+                out.namebox = Some(s.name_r);
             }
         }
-        out.scr.push(Scr { r, peer: false, offline: false, lift: 0.0, pill: p });
+        out.scr.push(s);
     }
 
-    // 对方
     let offline = !a.connected;
     let peer_rects: Vec<Rect> = a.peer.iter().map(|m| m.r).collect();
     let place = |m: &Rect, p: (f64, f64)| {
@@ -1433,21 +1196,20 @@ fn scene(a: &App) -> Scene {
             let k = 1.0 + 0.025 * lift;
             r = R::new(r.cx() - r.w * k / 2.0, r.cy() - r.h * k / 2.0, r.w * k, r.h * k);
         }
-        let p = pill(a, r, m, true, offline);
-        if p.primary {
-            out.name_peer = Some(p.name_hit);
-            if p.editing {
-                out.namebox = Some(p.name_r);
+        let s = build_scr(a, r, m, true, offline, lift);
+        if s.primary {
+            out.name_peer = Some(s.name_hit);
+            if s.editing {
+                out.namebox = Some(s.name_r);
             }
             if a.hover == Hot::NamePeerOff && offline && !dragging {
-                let tw = a.measure(&a.fonts.small, "连上后可改") + 20.0;
-                out.tip = Some(R::new(p.name_r.cx() - tw / 2.0, p.name_r.y - 8.0 - 28.0, tw, 28.0));
+                let tw = a.measure(&a.fonts.small, "连上后可改") + 18.0;
+                out.tip = Some(R::new(s.name_r.x, s.name_r.y - 30.0, tw, 24.0));
             }
         }
-        out.scr.push(Scr { r, peer: true, offline, lift, pill: p });
+        out.scr.push(s);
     }
 
-    // 拖动中：吸附位置的虚线框
     if dragging {
         let g = a.layout_pos(&lay_now);
         let (l, t) = (tx(g.0) - gx, ty(g.1) - gy);
@@ -1455,43 +1217,29 @@ fn scene(a: &App) -> Scene {
         out.ghost = Some(R::new(l, t, (pw * view.k) as f32, (ph * view.k) as f32));
     }
 
-    // 接缝：按吸附后的位置算
     let at = a.layout_pos(&lay_now);
     let placed: Vec<(f64, f64, f64, f64)> = a.peer.iter().map(|m| place(&m.r, at)).collect();
     let pbx = (at.0, at.1, at.0 + pb.w() as f64 * sc, at.1 + pb.h() as f64 * sc);
     let (line, segs) = contact_segments(&mine_rects, &placed, pbx, lay_now.side);
     for (lo, hi) in segs {
         let (a0, a1) = if lay_now.side.horizontal() { (ty(lo), ty(hi)) } else { (tx(lo), tx(hi)) };
-        let inset = ((a1 - a0) * 0.25).min(6.0);
+        let inset = ((a1 - a0) * 0.20).min(6.0);
         let (a0, a1) = (a0 + inset, a1 - inset);
         if a1 - a0 < 2.0 {
             continue;
         }
         out.edges.push(if lay_now.side.horizontal() {
-            R::new(tx(line) - 1.5, a0, 3.0, a1 - a0)
+            R::new(tx(line) - 2.0, a0, 4.0, a1 - a0)
         } else {
-            R::new(a0, ty(line) - 1.5, a1 - a0, 3.0)
+            R::new(a0, ty(line) - 2.0, a1 - a0, 4.0)
         });
     }
     out
 }
 
-/// 设备条（连接 / 键盘 / 声音页）上的两台屏幕：左边 1 号、右边 2 号。(屏幕矩形, 是对方, 编号)。
-fn strip_screens(a: &App) -> [(R, bool, u8); 2] {
-    let aspect = |ms: &[Mon]| {
-        let m = ms.iter().find(|m| m.primary).or(ms.first());
-        m.map(|m| m.r.w() as f32 / m.r.h().max(1) as f32).unwrap_or(16.0 / 9.0)
-    };
-    let h = 96.0;
-    let w_of = |ms: &[Mon]| (h * aspect(ms)).clamp(120.0, 190.0);
-    let me_one = a.cfg.me_one();
-    let (l_peer, r_peer) = if me_one { (false, true) } else { (true, false) };
-    let side_w = |peer: bool| if peer { w_of(&a.peer) } else { w_of(&a.mine) };
-    let (wl, wr) = (side_w(l_peer), side_w(r_peer));
-    let x0 = STRIP.x + (STRIP.w - (wl + 120.0 + wr)) / 2.0;
-    let top = STRIP.y + 18.0;
-    [(R::new(x0, top, wl, h), l_peer, 1), (R::new(x0 + wl + 120.0, top, wr, h), r_peer, 2)]
-}
+// ---------------------------------------------------------------------------
+// 命中测试
+// ---------------------------------------------------------------------------
 
 fn hit(a: &App, sc: &Scene, x: f32, y: f32) -> Hot {
     if a.popover && a.page == Page::Conn {
@@ -1508,44 +1256,31 @@ fn hit(a: &App, sc: &Scene, x: f32, y: f32) -> Hot {
     if a.drag.is_some() || a.drop.is_some() || a.slide.is_some() {
         return Hot::None;
     }
+    if WIN_CLOSE.contains(x, y) {
+        return Hot::WinClose;
+    }
+    if WIN_MIN.contains(x, y) {
+        return Hot::WinMin;
+    }
+    if a.daemon && pause_rect(a.pause_w()).contains(x, y) {
+        return Hot::Pause;
+    }
     if SIDEBAR.contains(x, y) {
         return PAGES.iter().find(|p| nav_rect(**p).contains(x, y)).map_or(Hot::None, |p| Hot::Nav(*p));
     }
-    if let Some(s) = a.page.sw()
-        && R::new(HEAD_SW.x - 4.0, HEAD_SW.y - 4.0, HEAD_SW.w + 8.0, HEAD_SW.h + 8.0).contains(x, y)
-    {
-        return Hot::Switch(s);
-    }
+
     match a.page {
-        Page::Conn => {
-            if a.daemon && pause_rect(a.pause_w()).contains(x, y) {
-                return Hot::Pause;
-            }
-            if IP_BOX.contains(x, y) {
-                return Hot::Ip;
-            }
-            if KEY_BOX.contains(x, y) {
-                return Hot::Key;
-            }
-            if COPY_KEY.contains(x, y) {
-                return Hot::CopyKey;
-            }
-            if NEW_KEY.contains(x, y) {
-                return Hot::NewKey;
-            }
-            if !a.ips.is_empty() && COPY_IP.contains(x, y) {
-                return Hot::CopyIp;
-            }
-        }
-        Page::Mouse => {
+        Page::Space => {
             if MINUS.contains(x, y) {
                 return Hot::Minus;
             }
             if PLUS.contains(x, y) {
                 return Hot::Plus;
             }
-            if slider_hit(row_rect(SPEED_CARD_Y, 0).y).contains(x, y) {
-                return Hot::Speed;
+            for (k, sw) in [Sw::Mouse, Sw::Kbd, Sw::Audio, Sw::Clip].into_iter().enumerate() {
+                if quick_tile(k).contains(x, y) {
+                    return Hot::Switch(sw);
+                }
             }
             if !STAGE.contains(x, y) {
                 return Hot::None;
@@ -1566,34 +1301,56 @@ fn hit(a: &App, sc: &Scene, x: f32, y: f32) -> Hot {
                 return Hot::Peer;
             }
         }
-        Page::Kbd => {
-            if row_rect(CARD_Y, 0).contains(x, y) && a.cfg.share.mouse {
-                return Hot::Switch(Sw::Follow);
+        Page::Share => {
+            for (k, sw) in [Sw::Mouse, Sw::Kbd, Sw::Audio, Sw::Clip].into_iter().enumerate() {
+                let r = card_master_sw(SHARE_CARDS[k]);
+                if R::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0).contains(x, y) {
+                    return Hot::Switch(sw);
+                }
             }
-        }
-        Page::Audio => {
+            if slider_hit_rect(SPEED_TRACK).contains(x, y) {
+                return Hot::Speed;
+            }
+            if a.cfg.share.mouse {
+                let r = share_row_sw(SHARE_CARDS[1], FOLLOW_ROW_CY);
+                if R::new(SHARE_CARDS[1].x + 12.0, FOLLOW_ROW_CY - 20.0, SHARE_W - 24.0, 40.0).contains(x, y)
+                    || r.contains(x, y)
+                {
+                    return Hot::Switch(Sw::Follow);
+                }
+            }
             if AUDIO_SEG.contains(x, y) {
                 return Hot::Audio(audio_hit(x));
             }
-            if slider_hit(row_rect(CARD_Y, 1).y).contains(x, y) {
+            if slider_hit_rect(VOL_TRACK).contains(x, y) {
                 return Hot::Volume;
             }
-            for (r, _, n) in strip_screens(a) {
-                if r.contains(x, y) {
-                    return Hot::Audio(n as usize - 1);
-                }
-            }
-        }
-        Page::Clip => {
-            if row_rect(TOP_CARD_Y, 0).contains(x, y) {
+            if R::new(SHARE_CARDS[3].x + 12.0, FILES_ROW_CY - 22.0, SHARE_W - 24.0, 44.0).contains(x, y) {
                 return Hot::Switch(Sw::Files);
             }
-            if row_rect(TOP_CARD_Y, 1).contains(x, y) {
+            if R::new(SHARE_CARDS[3].x + 12.0, NOTIFY_ROW_CY - 22.0, SHARE_W - 24.0, 44.0).contains(x, y) {
                 return Hot::Switch(Sw::Notify);
             }
         }
+        Page::Conn => {
+            if IP_BOX.contains(x, y) {
+                return Hot::Ip;
+            }
+            if KEY_BOX.contains(x, y) {
+                return Hot::Key;
+            }
+            if COPY_KEY.contains(x, y) {
+                return Hot::CopyKey;
+            }
+            if NEW_KEY.contains(x, y) {
+                return Hot::NewKey;
+            }
+            if !a.ips.is_empty() && COPY_IP.contains(x, y) {
+                return Hot::CopyIp;
+            }
+        }
         Page::General => {
-            if row_rect(TOP_CARD_Y, 0).contains(x, y) {
+            if R::new(GEN_CARD.x + 14.0, GEN_ROW0, GEN_CARD.w - 28.0, GEN_ROW_H).contains(x, y) {
                 return Hot::Switch(Sw::Autostart);
             }
             if hotkey_rect(a).contains(x, y) {
@@ -1608,17 +1365,21 @@ fn hit(a: &App, sc: &Scene, x: f32, y: f32) -> Hot {
 }
 
 // ---------------------------------------------------------------------------
-// 绘制
+// 矢量图标（24 格，单色纤细线性）
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 pub(crate) enum Icon {
+    Brand,
+    Space,
+    Share,
     Copy,
     Refresh,
     Pencil,
     Check,
     Minus,
     Plus,
+    Close,
     Link,
     Mouse,
     Keyboard,
@@ -1627,9 +1388,9 @@ pub(crate) enum Icon {
     Gear,
     Pause,
     Play,
+    Power,
 }
 
-/// 图标（24 格的 viewBox，照设计稿的 SVG），中心 (cx, cy)，边长 size，线宽 sw（viewBox 单位）。
 pub(crate) fn icon(p: &mut Painter, which: Icon, cx: f32, cy: f32, size: f32, sw: f32, c: Rgba) {
     use std::f32::consts::PI;
     let k = size / 24.0;
@@ -1638,6 +1399,24 @@ pub(crate) fn icon(p: &mut Painter, which: Icon, cx: f32, cy: f32, size: f32, sw
     let ln = |a: (f32, f32), b: (f32, f32)| Seg::Line(a.0, a.1, b.0, b.1);
     let w = sw * k;
     match which {
+        Icon::Brand => {
+            let (lx, ly) = m(2.5, 6.5);
+            let (rx, ry) = m(13.0, 5.0);
+            p.ring(lx, ly, 8.5 * k, 11.0 * k, 2.4 * k, -w / 2.0, w / 2.0, c);
+            p.ring(rx, ry, 8.5 * k, 14.0 * k, 2.4 * k, -w / 2.0, w / 2.0, c);
+        }
+        Icon::Space => {
+            let (lx, ly) = m(2.5, 7.0);
+            let (rx, ry) = m(12.5, 5.0);
+            p.ring(lx, ly, 8.0 * k, 10.0 * k, 2.2 * k, -w / 2.0, w / 2.0, c);
+            p.ring(rx, ry, 9.0 * k, 14.0 * k, 2.2 * k, -w / 2.0, w / 2.0, c);
+        }
+        Icon::Share => {
+            for (ox, oy) in [(3.5, 3.5), (13.5, 3.5), (3.5, 13.5), (13.5, 13.5)] {
+                let (x, y) = m(ox, oy);
+                p.ring(x, y, 7.0 * k, 7.0 * k, 2.0 * k, -w / 2.0, w / 2.0, c);
+            }
+        }
         Icon::Copy => {
             let (rx, ry) = m(9.0, 9.0);
             p.ring(rx, ry, 12.0 * k, 12.0 * k, 2.5 * k, -w / 2.0, w / 2.0, c);
@@ -1648,14 +1427,14 @@ pub(crate) fn icon(p: &mut Painter, which: Icon, cx: f32, cy: f32, size: f32, sw
             let (ccx, ccy) = m(12.0, 12.0);
             let d = |deg: f32| deg * PI / 180.0;
             let segs = [
-                Seg::Arc(ccx, ccy, 9.0 * k, d(0.0), d(136.36)),
-                ln(m(5.5, 18.2), m(3.0, 16.0)),
-                Seg::Arc(ccx, ccy, 9.0 * k, d(180.0), d(316.36)),
-                ln(m(18.5, 5.8), m(21.0, 8.0)),
-                ln(m(21.0, 3.0), m(21.0, 8.0)),
-                ln(m(21.0, 8.0), m(16.0, 8.0)),
-                ln(m(3.0, 21.0), m(3.0, 16.0)),
-                ln(m(3.0, 16.0), m(8.0, 16.0)),
+                Seg::Arc(ccx, ccy, 8.5 * k, d(0.0), d(138.0)),
+                ln(m(5.8, 17.8), m(3.4, 15.8)),
+                Seg::Arc(ccx, ccy, 8.5 * k, d(180.0), d(318.0)),
+                ln(m(18.2, 6.2), m(20.6, 8.2)),
+                ln(m(20.6, 3.5), m(20.6, 8.2)),
+                ln(m(20.6, 8.2), m(16.0, 8.2)),
+                ln(m(3.4, 20.5), m(3.4, 15.8)),
+                ln(m(3.4, 15.8), m(8.0, 15.8)),
             ];
             p.stroke(&segs, w, c);
         }
@@ -1671,18 +1450,19 @@ pub(crate) fn icon(p: &mut Painter, which: Icon, cx: f32, cy: f32, size: f32, sw
             p.stroke(&segs, w, c);
         }
         Icon::Check => p.polyline(&[m(5.0, 12.5), m(9.5, 17.0), m(19.0, 7.5)], w, c),
-        Icon::Minus => p.polyline(&[m(5.0, 12.0), m(19.0, 12.0)], w, c),
-        Icon::Plus => p.stroke(&[ln(m(5.0, 12.0), m(19.0, 12.0)), ln(m(12.0, 5.0), m(12.0, 19.0))], w, c),
+        Icon::Minus => p.polyline(&[m(5.5, 12.0), m(18.5, 12.0)], w, c),
+        Icon::Plus => p.stroke(&[ln(m(5.5, 12.0), m(18.5, 12.0)), ln(m(12.0, 5.5), m(12.0, 18.5))], w, c),
+        Icon::Close => p.stroke(&[ln(m(6.5, 6.5), m(17.5, 17.5)), ln(m(17.5, 6.5), m(6.5, 17.5))], w, c),
         Icon::Link => {
             let (l, r) = (m(7.0, 12.0), m(17.0, 12.0));
             let segs = [
-                Seg::Arc(l.0, l.1, 5.0 * k, PI / 2.0, PI * 1.5),
-                ln(m(7.0, 7.0), m(9.5, 7.0)),
-                ln(m(7.0, 17.0), m(9.5, 17.0)),
-                Seg::Arc(r.0, r.1, 5.0 * k, -PI / 2.0, PI / 2.0),
-                ln(m(14.5, 7.0), m(17.0, 7.0)),
-                ln(m(14.5, 17.0), m(17.0, 17.0)),
-                ln(m(8.5, 12.0), m(15.5, 12.0)),
+                Seg::Arc(l.0, l.1, 4.8 * k, PI / 2.0, PI * 1.5),
+                ln(m(7.0, 7.2), m(9.6, 7.2)),
+                ln(m(7.0, 16.8), m(9.6, 16.8)),
+                Seg::Arc(r.0, r.1, 4.8 * k, -PI / 2.0, PI / 2.0),
+                ln(m(14.4, 7.2), m(17.0, 7.2)),
+                ln(m(14.4, 16.8), m(17.0, 16.8)),
+                ln(m(8.6, 12.0), m(15.4, 12.0)),
             ];
             p.stroke(&segs, w, c);
         }
@@ -1704,12 +1484,11 @@ pub(crate) fn icon(p: &mut Painter, which: Icon, cx: f32, cy: f32, size: f32, sw
             p.polyline(&[m(11.0, 5.0), m(6.0, 9.0), m(3.0, 9.0), m(3.0, 15.0), m(6.0, 15.0), m(11.0, 19.0), m(11.0, 5.0)], w, c);
             let (ccx, ccy) = m(12.0, 12.0);
             p.stroke(&[Seg::Arc(ccx, ccy, 4.9 * k, -PI / 4.0, PI / 4.0)], w, c);
-            p.stroke(&[Seg::Arc(ccx, ccy, 9.2 * k, -PI / 4.0, PI / 4.0)], w, c);
+            p.stroke(&[Seg::Arc(ccx, ccy, 9.0 * k, -PI / 4.0, PI / 4.0)], w, c);
         }
         Icon::Clipboard => {
             let (x, y) = m(8.0, 2.5);
             p.ring(x, y, 8.0 * k, 4.0 * k, 1.0 * k, -w / 2.0, w / 2.0, c);
-            // 外框：顶边中间（夹子处）不画
             let segs = [
                 ln(m(8.0, 4.5), m(6.0, 4.5)),
                 Seg::Arc(x0 + 6.0 * k, y0 + 6.5 * k, 2.0 * k, PI, -PI / 2.0),
@@ -1725,308 +1504,57 @@ pub(crate) fn icon(p: &mut Painter, which: Icon, cx: f32, cy: f32, size: f32, sw
         }
         Icon::Gear => {
             let (ccx, ccy) = m(12.0, 12.0);
-            for r in [7.0 * k, 2.6 * k] {
+            for r in [6.8 * k, 2.5 * k] {
                 p.ring(ccx - r, ccy - r, 2.0 * r, 2.0 * r, r, -w / 2.0, w / 2.0, c);
             }
             let mut segs = Vec::with_capacity(8);
             for i in 0..8 {
                 let t = i as f32 * PI / 4.0;
                 let (s, co) = t.sin_cos();
-                segs.push(Seg::Line(ccx + co * 7.0 * k, ccy + s * 7.0 * k, ccx + co * 10.0 * k, ccy + s * 10.0 * k));
+                segs.push(Seg::Line(ccx + co * 6.8 * k, ccy + s * 6.8 * k, ccx + co * 9.8 * k, ccy + s * 9.8 * k));
             }
             p.stroke(&segs, w * 1.1, c);
         }
         Icon::Pause => {
-            for x in [6.5, 13.9] {
-                let (px, py) = m(x, 5.0);
-                p.rrect(px, py, 3.6 * k, 14.0 * k, 1.0 * k, c);
+            for x in [6.8, 13.8] {
+                let (px, py) = m(x, 5.2);
+                p.rrect(px, py, 3.4 * k, 13.6 * k, 1.0 * k, c);
             }
         }
         Icon::Play => {
-            p.polyline(&[m(7.0, 5.0), m(19.0, 12.0), m(7.0, 19.0), m(7.0, 5.0)], w, c);
+            p.polyline(&[m(7.2, 5.2), m(18.8, 12.0), m(7.2, 18.8), m(7.2, 5.2)], w, c);
+        }
+        Icon::Power => {
+            let (ccx, ccy) = m(12.0, 12.6);
+            p.stroke(&[Seg::Arc(ccx, ccy, 7.2 * k, -PI * 0.28, PI * 1.28), ln(m(12.0, 3.8), m(12.0, 11.4))], w, c);
         }
     }
 }
 
-/// 玻璃胶囊底：投影 + 半透明白 + 白描边 + 外细边 + 顶部内高光。
-fn glass(p: &mut Painter, th: &Theme, r: R, rad: f32) {
-    p.shadow(r.x, r.y, r.w, r.h, rad, 0.0, 6.0, 16.0, -6.0, hexa(0, 0.22));
-    p.rrect(r.x, r.y, r.w, r.h, rad, th.glass);
-    p.ring(r.x, r.y, r.w, r.h, rad, -1.0, 0.0, th.glassline);
-    p.ring(r.x, r.y, r.w, r.h, rad, 0.0, 0.5, th.glassedge);
-    if !th.dark {
-        p.ring(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, rad - 1.0, -1.0, 0.0, hexa(0xFFFFFF, 0.2));
-    }
-}
-
-/// 文字水平居中在 cx、竖直居中在 cy。
 fn text_c(p: &mut Painter, cx: f32, cy: f32, t: &str, f: &Font, c: Rgba) {
     let w = p.measure(f, t);
     p.text_mid(cx - w / 2.0, cy, t, f, c);
 }
 
-/// 文字右对齐到 rx。
 fn text_r(p: &mut Painter, rx: f32, cy: f32, t: &str, f: &Font, c: Rgba) {
     let w = p.measure(f, t);
     p.text_mid(rx - w, cy, t, f, c);
 }
 
-fn draw_pill(p: &mut Painter, a: &App, pl: &Pill) {
-    let th = &a.th;
-    let f = &a.fonts;
-    let r = pl.r;
-    if pl.glass {
-        glass(p, th, r, 12.0);
-    }
-    let dimc = th.mutd;
-    if !pl.primary {
-        let c = if pl.dim { dimc } else { th.fg2 };
-        text_c(p, r.cx(), pl.line2_cy, &pl.line2, &f.res, c);
-        return;
-    }
-    let nr = pl.name_r;
-    if pl.editing {
-        let red = a.err_name;
-        let (ring, halo) = if red { (th.red, th.redring) } else { (th.green, th.greenring) };
-        p.ring(nr.x, nr.y, nr.w, nr.h, 7.0, 1.5, 4.5, halo);
-        p.ring(nr.x, nr.y, nr.w, nr.h, 7.0, 0.0, 1.5, ring);
-        p.rrect(nr.x, nr.y, nr.w, nr.h, 7.0, th.card);
-    } else {
-        if pl.hovered {
-            p.rrect(nr.x - 5.0, nr.y, nr.w + 10.0, nr.h, 6.0, th.hov);
-        }
-        let c = if pl.dim { dimc } else { th.fg };
-        let w = p.text_mid(nr.x, pl.line1_cy, &pl.name, &f.name, c);
-        if pl.hovered {
-            icon(p, Icon::Pencil, nr.x + w + 4.0 + 6.0, pl.line1_cy, 12.0, 2.1, th.mutd);
-        }
-    }
-    if let Some(t) = pl.tag_r {
-        p.rrect(t.x, t.y, t.w, t.h, 5.0, th.tag);
-        text_c(p, t.cx(), t.cy(), "本机", &f.tag, th.fg2);
-    }
-    if let Some((c, al)) = pl.check {
-        p.circle(c.cx(), c.cy(), 8.0, th.green.alpha(al));
-        icon(p, Icon::Check, c.cx(), c.cy(), 10.0, 3.4, hexa(0xFFFFFF, al));
-    }
-    if pl.editing {
-        text_c(p, r.cx(), pl.line2_cy, &pl.line2, &f.hint, th.mutd);
-    } else {
-        let c = if pl.dim { dimc } else { th.fg2.alpha(0.85) };
-        text_c(p, r.cx(), pl.line2_cy, &pl.line2, &f.res, c);
-    }
-}
-
-fn draw_screen(p: &mut Painter, a: &App, s: &Scr) {
-    let th = &a.th;
-    let r = s.r;
-    if s.offline {
-        p.rrect(r.x, r.y, r.w, r.h, 10.0, th.off);
-        p.dashed(r.x, r.y, r.w, r.h, 10.0, 1.5, 5.0, 4.0, th.offline);
-    } else {
-        let l = s.lift;
-        if l < 1.0 {
-            p.shadow(r.x, r.y, r.w, r.h, 10.0, 0.0, 1.0, 2.0, 0.0, hexa(0, 0.08 * (1.0 - l)));
-            p.shadow(r.x, r.y, r.w, r.h, 10.0, 0.0, 10.0, 24.0, -10.0, hexa(0, 0.30 * (1.0 - l)));
-        }
-        if l > 0.0 {
-            p.shadow(r.x, r.y, r.w, r.h, 10.0, 0.0, 2.0, 4.0, 0.0, hexa(0, 0.10 * l));
-            p.shadow(r.x, r.y, r.w, r.h, 10.0, 0.0, 22.0, 40.0, -12.0, hexa(0, 0.42 * l));
-        }
-        let wall = if s.peer { th.wb } else { th.wa };
-        // 鼠标关着：壁纸去色（排布照样能拖）
-        let gray = if a.is_on(Sw::Mouse) { 0.0 } else { 0.85 };
-        p.rrect_with(r.x, r.y, r.w, r.h, 10.0, |x, y| desat(wall.at(x - r.x, y - r.y, r.w, r.h), gray));
-        p.ring(r.x, r.y, r.w, r.h, 10.0, -1.0, 0.0, th.scrline);
-    }
-    if s.pill.primary {
-        // 编号：主显示器左上角一颗玻璃小圆
-        let n = if a.cfg.me_one() != s.peer { 1 } else { 2 };
-        num_badge(p, a, r.x + 7.0, r.y + 7.0, n, false, s.offline);
-    }
-    draw_pill(p, a, &s.pill);
-}
-
-/// 去色：和自己的灰度混 t。
-fn desat(c: Rgba, t: f32) -> Rgba {
-    if t <= 0.0 {
-        return c;
-    }
-    let l = 0.3 * c.r + 0.59 * c.g + 0.11 * c.b;
-    c.lerp(Rgba { r: l, g: l, b: l, a: c.a }, t)
-}
-
-/// 屏幕左上角的编号圆（直径 22，左上角在 x, y）。solid：实心深色（声音页正在放的那台）。
-fn num_badge(p: &mut Painter, a: &App, x: f32, y: f32, n: u8, solid: bool, dim: bool) {
-    let th = &a.th;
-    let r = R::new(x, y, 22.0, 22.0);
-    let t = if n == 1 { "1" } else { "2" };
-    if solid {
-        let ink = if th.dark { hex(0xF2F2F7) } else { hex(0x1C1C1E) };
-        let ink_fg = if th.dark { hex(0x1C1C1E) } else { hex(0xFFFFFF) };
-        p.shadow(r.x, r.y, r.w, r.h, 11.0, 0.0, 1.0, 3.0, 0.0, hexa(0, 0.18));
-        p.circle(r.cx(), r.cy(), 11.0, ink);
-        text_c(p, r.cx(), r.cy(), t, &a.fonts.chip, ink_fg);
-    } else {
-        glass(p, th, r, 11.0);
-        text_c(p, r.cx(), r.cy(), t, &a.fonts.chip, if dim { th.mutd } else { th.fg });
-    }
-}
-
-/// 设备条上的一块屏幕（壁纸 + 投影；对方没连上时虚线框）。dim：整块变淡（这一项关着）。
-fn strip_screen(p: &mut Painter, a: &App, r: R, peer: bool, offline: bool) {
-    let th = &a.th;
-    if offline {
-        p.rrect(r.x, r.y, r.w, r.h, 10.0, th.off);
-        p.dashed(r.x, r.y, r.w, r.h, 10.0, 1.5, 5.0, 4.0, th.offline);
-        return;
-    }
-    p.shadow(r.x, r.y, r.w, r.h, 10.0, 0.0, 1.0, 2.0, 0.0, hexa(0, 0.08));
-    p.shadow(r.x, r.y, r.w, r.h, 10.0, 0.0, 8.0, 18.0, -8.0, hexa(0, 0.22));
-    let wall = if peer { th.wb } else { th.wa };
-    p.rrect_with(r.x, r.y, r.w, r.h, 10.0, |x, y| wall.at(x - r.x, y - r.y, r.w, r.h));
-    p.ring(r.x, r.y, r.w, r.h, 10.0, -1.0, 0.0, th.scrline);
-}
-
-/// 卡片里一个输入框的底和描边（focus：绿圈；err：红圈；hover：深一点）。
-fn field_box(p: &mut Painter, th: &Theme, r: R, focus: bool, err: bool, hover: bool) {
-    if err {
-        p.ring(r.x, r.y, r.w, r.h, 8.0, 1.5, 4.0, th.redring);
-        p.ring(r.x, r.y, r.w, r.h, 8.0, 0.0, 1.5, th.red);
-    } else if focus {
-        p.ring(r.x, r.y, r.w, r.h, 8.0, 1.5, 4.0, th.greenring);
-        p.ring(r.x, r.y, r.w, r.h, 8.0, 0.0, 1.5, th.green);
-    }
-    p.rrect(r.x, r.y, r.w, r.h, 8.0, if hover && !focus { th.fillh } else { th.fill });
-}
-
-/// 卡片底（白 / 深灰，圆角 14，细描边 + 淡阴影）。
-fn card(p: &mut Painter, th: &Theme, r: R) {
-    p.shadow(r.x, r.y, r.w, r.h, 14.0, 0.0, 1.0, 3.0, 0.0, hexa(0, th.card_shadow));
-    p.rrect(r.x, r.y, r.w, r.h, 14.0, th.card);
-    p.ring(r.x, r.y, r.w, r.h, 14.0, 0.0, 1.0, th.cardline);
-}
-
-/// 舞台 / 设备条的底：圆角 16，竖直渐变 + 内描边。
-fn stage_bg(p: &mut Painter, th: &Theme, r: R) {
-    let (top, bot) = if th.dark { (hex(0x1D2129), hex(0x232427)) } else { (hex(0xE9EEF6), hex(0xF1F3F7)) };
-    p.rrect_with(r.x, r.y, r.w, r.h, 16.0, |_, y| top.lerp(bot, ((y - r.y) / r.h).clamp(0.0, 1.0)));
-    p.ring(r.x, r.y, r.w, r.h, 16.0, -1.0, 0.0, th.cardline);
-}
-
-/// 开关（t：0 关 ～ 1 开，带动画）。圆钮直径 = 高 - 4。
-fn draw_switch(p: &mut Painter, th: &Theme, r: R, t: f32) {
-    let rad = r.h / 2.0;
-    p.rrect(r.x, r.y, r.w, r.h, rad, th.swoff.lerp(th.green, t));
-    let d = r.h - 4.0;
-    let kx = r.x + 2.0 + d / 2.0 + (r.w - 4.0 - d) * t;
-    p.shadow(kx - d / 2.0, r.y + 2.0, d, d, d / 2.0, 0.0, 1.0, 3.0, 0.0, hexa(0, 0.22));
-    p.ring(kx - d / 2.0, r.y + 2.0, d, d, d / 2.0, 0.0, 0.5, hexa(0, 0.04));
-    p.circle(kx, r.cy(), d / 2.0, th.knob);
-}
-
-/// 滑杆：轨道 + 已填部分 + 圆钮，右边写数值。
-fn draw_slider(p: &mut Painter, a: &App, row: R, frac: f32, val: &str, txt: Rgba) {
-    let th = &a.th;
-    let cy = row.cy();
-    p.rrect(SLIDER_X, cy - 2.0, SLIDER_W, 4.0, 2.0, th.swoff);
-    let fx = SLIDER_X + SLIDER_W * frac.clamp(0.0, 1.0);
-    p.rrect(SLIDER_X, cy - 2.0, (fx - SLIDER_X).max(4.0), 4.0, 2.0, th.green);
-    p.shadow(fx - 11.0, cy - 11.0, 22.0, 22.0, 11.0, 0.0, 1.0, 3.0, 0.0, hexa(0, 0.22));
-    p.ring(fx - 11.0, cy - 11.0, 22.0, 22.0, 11.0, 0.0, 0.5, hexa(0, 0.06));
-    p.circle(fx, cy, 11.0, th.knob);
-    text_r(p, CTL_R, cy, val, &a.fonts.label, txt);
-}
-
-/// 侧栏 / 页头的图标块：开 = 绿，关 = 灰（图标也灰），连接 / 通用 = 中性灰。
-fn icon_block(p: &mut Painter, th: &Theme, r: R, pg: Page, on: bool, rad: f32, size: f32) {
-    let (bg, fg) = match (pg.sw(), on) {
-        (None, _) => (if th.dark { hex(0x636366) } else { hex(0x8E8E93) }, hex(0xFFFFFF)),
-        (Some(_), true) => (th.green, hex(0xFFFFFF)),
-        (Some(_), false) => {
-            if th.dark {
-                (hex(0x3A3A3C), hex(0x7C7C80))
-            } else {
-                (hex(0xE6E6EA), hex(0xA1A1A6))
-            }
-        }
-    };
-    p.rrect(r.x, r.y, r.w, r.h, rad, bg);
-    icon(p, pg.icon(), r.cx(), r.cy(), size, 2.0, fg);
-}
-
-/// 卡片里的一行：名字 + 灰字说明（没有说明时名字竖直居中）。
-fn row_text(p: &mut Painter, a: &App, row: R, name: &str, hint: &str, name_c: Rgba, hint_c: Rgba) {
-    let f = &a.fonts;
-    if hint.is_empty() {
-        p.text_mid(row.x, row.cy(), name, &f.label, name_c);
-    } else {
-        p.text_mid(row.x, row.y + 16.5, name, &f.label, name_c);
-        p.text_mid(row.x, row.y + 34.0, hint, &f.hint, hint_c);
-    }
-}
-
-/// 卡片里 n 行之间的细线。
-fn row_lines(p: &mut Painter, th: &Theme, top: f32, n: usize) {
-    for i in 1..n {
-        let r = row_rect(top, i);
-        p.rrect(r.x, r.y, r.w, 1.0, 0.0, th.hair);
-    }
-}
-
-/// 设备条：两台屏幕 + 编号 + 屏下名字。dim：整条变淡（这一项关着）。返回两块屏幕。
-fn draw_strip(p: &mut Painter, a: &App, dim: bool) -> [(R, bool, u8); 2] {
-    let th = &a.th;
-    let f = &a.fonts;
-    stage_bg(p, th, STRIP);
-    let ss = strip_screens(a);
-    for (r, peer, n) in ss {
-        let off = peer && !a.connected;
-        p.alpha = if dim { 0.45 } else { 1.0 };
-        strip_screen(p, a, r, peer, off);
-        num_badge(p, a, r.x + 7.0, r.y + 7.0, n, false, off || dim);
-        p.alpha = 1.0;
-        let name = if peer { a.peer_name() } else { a.local_name() };
-        let c = if off || dim { th.mutd } else { th.fg };
-        let cy = r.y + r.h + 20.0;
-        let nw = p.measure(&f.name, &name);
-        let tag_w = if peer { 0.0 } else { a.measure(&f.tag, "本机") + 10.0 };
-        let total = nw + if peer { 0.0 } else { 6.0 + tag_w };
-        let x = r.cx() - total / 2.0;
-        p.text_mid(x, cy, &name, &f.name, c);
-        if !peer {
-            let t = R::new(x + nw + 6.0, cy - 8.0, tag_w, 16.0);
-            p.rrect(t.x, t.y, t.w, t.h, 5.0, th.tag);
-            text_c(p, t.cx(), t.cy(), "本机", &f.tag, th.fg2);
-        }
-    }
-    ss
-}
-
-/// 屏幕中间的玻璃圆 + 图标（声音页的喇叭、连接线中间的链接）。
-fn glass_icon(p: &mut Painter, th: &Theme, cx: f32, cy: f32, d: f32, ic: Icon, size: f32, c: Rgba) {
-    glass(p, th, R::new(cx - d / 2.0, cy - d / 2.0, d, d), d / 2.0);
-    icon(p, ic, cx, cy, size, 2.0, c);
-}
-
-/// 能当暂停热键的键：功能键和几个平时不打字的锁定键（热键会被全局吞掉，字母数字回车这些不行）。
 fn hotkey_ok(vk: u32) -> bool {
-    matches!(vk, 0x13 | 0x14 | 0x2D | 0x90 | 0x91 | 0x70..=0x87)
+    matches!(vk, 0x91 | 0x13 | 0x2D | 0x90 | 0x70..=0x87)
 }
 
-/// 通用页暂停热键的键帽（录键时宽度按“按下新键”）。
 fn hotkey_rect(a: &App) -> R {
-    let t = if a.hk_capture { "按下新键".to_string() } else { hotkey_name(a.cfg.input.hotkey_vk) };
-    let w = a.measure(&a.fonts.fbtn, &t) + 20.0;
-    let r1 = row_rect(TOP_CARD_Y, 1);
-    R::new(CTL_R - w, r1.cy() - 12.0, w, 24.0)
+    let text = if a.hk_capture { "按下新键".to_string() } else { hotkey_name(a.cfg.input.hotkey_vk) };
+    let w = (a.measure(&a.fonts.mono, &text) + 26.0).max(86.0);
+    R::new(CTL_R - w, GEN_ROW0 + GEN_ROW_H + (GEN_ROW_H - 28.0) / 2.0, w, 28.0)
 }
 
 fn hotkey_name(vk: u32) -> String {
-    match vk & 0xFF {
+    match vk {
         0x91 => "Scroll Lock".into(),
         0x13 => "Pause".into(),
-        0x14 => "Caps Lock".into(),
         0x2D => "Insert".into(),
         0x90 => "Num Lock".into(),
         v @ 0x70..=0x87 => format!("F{}", v - 0x6F),
@@ -2034,324 +1562,314 @@ fn hotkey_name(vk: u32) -> String {
     }
 }
 
-fn render(p: &mut Painter, a: &App, sc: &Scene) {
-    let th = &a.th;
-    let f = &a.fonts;
-    p.clear(th.bg);
-    p.vgrad(0.0, 0.0, CLIENT_W, 324.0, th.stage_top, th.bg);
-    // 两团很淡的光（给侧栏的玻璃板透出点颜色）
-    let glows: [(f32, f32, f32, f32, Rgba, f32); 2] = if th.dark {
-        [(60.0, 40.0, 420.0, 320.0, hex(0x3A4F7A), 0.45), (120.0, 520.0, 380.0, 300.0, hex(0x2C5A41), 0.35)]
+// ---------------------------------------------------------------------------
+// 3D 液态玻璃组件辅助（先向 Canvas 写入物理折射玻璃，再由 Painter 画文字与图标）
+// ---------------------------------------------------------------------------
+
+fn render_glass_switch(c: &mut Canvas, r: R, t: f32, alpha: f32, dark: bool, s: f32) {
+    let tier = if t > 0.5 { Tier::SwTrackOn } else { Tier::SwTrackOff };
+    glass::render_box(c, BoxSpec::new(r.x, r.y, r.w, r.h, r.h / 2.0, tier).alpha(alpha), dark, s);
+    let kw = 24.0;
+    let kh = r.h - 6.0;
+    let kx = r.x + 3.0 + (r.w - 6.0 - kw) * t;
+    let ky = r.y + 3.0;
+    glass::render_box(c, BoxSpec::new(kx, ky, kw, kh, kh / 2.0, Tier::Knob).alpha(alpha), dark, s);
+}
+
+fn render_glass_slider(c: &mut Canvas, tr: R, frac: f32, alpha: f32, th: &Theme, s: f32) {
+    let frac = frac.clamp(0.0, 1.0);
+    glass::render_box(c, BoxSpec::new(tr.x, tr.y, tr.w, tr.h, tr.h / 2.0, Tier::Well).alpha(alpha), th.dark, s);
+    let fw = (tr.w * frac).max(tr.h);
+    glass::paint_emissive_bar(c, tr.x, tr.y + 0.5, fw, tr.h - 1.0, (tr.h - 1.0) / 2.0, th.emerald_rgb, 5.5, if th.dark { 0.44 } else { 0.28 } * alpha, 0.92 * alpha, s);
+    let (kw, kh) = (22.0, 15.0);
+    let kx = tr.x + tr.w * frac - kw / 2.0;
+    let ky = tr.cy() - kh / 2.0;
+    glass::render_box(c, BoxSpec::new(kx, ky, kw, kh, kh / 2.0, Tier::Drop).alpha(alpha), th.dark, s);
+}
+
+fn render(surf: &mut Surface, a: &mut App, sc: &Scene) {
+    let s = a.s;
+    let th = a.th;
+    let (pw, ph) = (surf.w as usize, surf.h as usize);
+    let mut c = a.bg_canvas(pw, ph);
+
+    let paused = a.daemon && a.paused_now();
+    let status_rgb = if !a.connected {
+        if th.dark { [0.55, 0.62, 0.72] } else { [0.46, 0.52, 0.62] }
+    } else if paused {
+        th.amber_rgb
     } else {
-        [(60.0, 40.0, 420.0, 320.0, hex(0xA6C4FB), 0.35), (120.0, 520.0, 380.0, 300.0, hex(0x9FDFBB), 0.30)]
+        th.emerald_rgb
     };
-    for (gx, gy, rx, ry, c, al) in glows {
-        let (x0, y0) = ((gx - rx).max(0.0), (gy - ry).max(0.0));
-        let (x1, y1) = ((gx + rx).min(CLIENT_W), (gy + ry).min(CLIENT_H));
-        p.rrect_with(x0, y0, x1 - x0, y1 - y0, 0.0, |x, y| {
-            let (dx, dy) = ((x - gx) / rx, (y - gy) / ry);
-            let t = (1.0 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
-            c.alpha(al * t * t)
-        });
+
+    // ── Pass 1: 52px 悬浮 3D 水晶左轨 + 激活水晶透镜 + 顶栏 3D 玻璃钮 ──
+    glass::render_box(&mut c, BoxSpec::new(SIDEBAR.x, SIDEBAR.y, SIDEBAR.w, SIDEBAR.h, 18.0, Tier::Rail), th.dark, s);
+    let ny = a.nav_y();
+    glass::render_box(&mut c, BoxSpec::new(17.0, ny, 42.0, 46.0, 13.0, Tier::Lens), th.dark, s);
+    // 左轨底部呼吸状态光珠
+    glass::paint_glow_dot(&mut c, SIDEBAR.cx(), SIDEBAR.y + SIDEBAR.h - 22.0, 3.8, status_rgb, if a.connected { 6.5 } else { 0.0 }, if a.connected { 0.45 } else { 0.0 }, s);
+
+    // 顶栏右侧：暂停/继续 3D 胶囊 + 最小化/关闭 3D 玻璃圆钮
+    if a.daemon {
+        let pr = pause_rect(a.pause_w());
+        let tier = if paused { Tier::BtnEmerald } else { Tier::Btn };
+        glass::render_box(&mut c, BoxSpec::new(pr.x, pr.y, pr.w, pr.h, pr.h / 2.0, tier), th.dark, s);
+    }
+    for wr in [WIN_MIN, WIN_CLOSE] {
+        glass::render_box(&mut c, BoxSpec::new(wr.x, wr.y, wr.w, wr.h, wr.h / 2.0, Tier::Btn), th.dark, s);
     }
 
-    // ── 侧栏 ──
-    let sb = SIDEBAR;
-    p.shadow(sb.x, sb.y, sb.w, sb.h, 16.0, 0.0, 10.0, 28.0, -14.0, hexa(0, 0.22));
-    p.rrect(sb.x, sb.y, sb.w, sb.h, 16.0, if th.dark { hexa(0x2C2C30, 0.55) } else { hexa(0xFFFFFF, 0.52) });
-    p.ring(sb.x, sb.y, sb.w, sb.h, 16.0, -1.0, 0.0, if th.dark { hexa(0xFFFFFF, 0.10) } else { hexa(0xFFFFFF, 0.95) });
-    p.ring(sb.x, sb.y, sb.w, sb.h, 16.0, 0.0, 0.5, if th.dark { hexa(0, 0.40) } else { hexa(0, 0.07) });
-    let paused = a.daemon && a.paused_now();
-    let orange = hex(0xFF9F0A);
-    let (st, dot) = if !a.connected {
-        ("未连接", th.mut2)
-    } else if paused {
-        ("已暂停", orange)
-    } else {
-        ("已连接", th.green)
-    };
-    if a.connected && !paused {
-        p.circle(30.0, 36.0, 6.5, th.greenring);
+    // ── Pass 2: 各页面 3D 液态玻璃实体 ──
+    match a.page {
+        Page::Space => {
+            let mouse_on = a.is_on(Sw::Mouse);
+            glass::render_box(&mut c, BoxSpec::new(STAGE.x, STAGE.y, STAGE.w, STAGE.h, 18.0, Tier::Card), th.dark, s);
+
+            // 体积翡翠光缝（先写入帧缓冲，供两块 3D 厚水晶显示器物理浸染折射！）
+            let seam_active = a.connected && mouse_on;
+            if seam_active {
+                for e in &sc.edges {
+                    glass::paint_emissive_bar(&mut c, e.x, e.y, e.w, e.h, e.w.min(e.h) / 2.0, th.emerald_rgb, 13.0, if th.dark { 0.56 } else { 0.40 }, 0.94, s);
+                }
+            }
+
+            let (mine_seam, peer_seam) = if seam_active {
+                match sc.layout_now.side {
+                    Side::Left => (SeamSide::Left, SeamSide::Right),
+                    Side::Right => (SeamSide::Right, SeamSide::Left),
+                    Side::Top => (SeamSide::Top, SeamSide::Bottom),
+                    Side::Bottom => (SeamSide::Bottom, SeamSide::Top),
+                }
+            } else {
+                (SeamSide::None, SeamSide::None)
+            };
+
+            // 本机 3D 厚水晶屏
+            for scr in sc.scr.iter().filter(|s| !s.peer) {
+                glass::render_box(
+                    &mut c,
+                    BoxSpec::new(scr.r.x, scr.r.y, scr.r.w, scr.r.h, 14.0, Tier::Screen).seam(mine_seam),
+                    th.dark,
+                    s,
+                );
+            }
+            // 对方 3D 厚水晶屏（未连接用内凹蚀刻槽，拖动中抬高为 ScreenDrag）
+            for scr in sc.scr.iter().filter(|s| s.peer) {
+                let tier = if scr.offline {
+                    Tier::TileOff
+                } else if scr.lift > 0.05 {
+                    Tier::ScreenDrag
+                } else {
+                    Tier::Screen
+                };
+                let mut sp = BoxSpec::new(scr.r.x, scr.r.y, scr.r.w, scr.r.h, 14.0, tier);
+                if !scr.offline && scr.lift < 0.05 {
+                    sp = sp.seam(peer_seam);
+                }
+                glass::render_box(&mut c, sp, th.dark, s);
+            }
+            // 尺寸比例 3D 玻璃步进器
+            glass::render_box(&mut c, BoxSpec::new(STEPPER.x, STEPPER.y, STEPPER.w, STEPPER.h, 13.0, Tier::Btn), th.dark, s);
+
+            // 底部 4 枚凹凸纵深 3D 快捷共享磁贴
+            for (k, sw) in [Sw::Mouse, Sw::Kbd, Sw::Audio, Sw::Clip].into_iter().enumerate() {
+                let r = quick_tile(k);
+                let on = a.is_on(sw);
+                let tier = if on { Tier::TileOn } else { Tier::TileOff };
+                glass::render_box(&mut c, BoxSpec::new(r.x, r.y, r.w, r.h, 15.0, tier), th.dark, s);
+                if on {
+                    let dot_rgb = if paused { th.amber_rgb } else { th.emerald_rgb };
+                    glass::paint_glow_dot(&mut c, r.x + r.w - 15.0, r.y + 15.0, 3.2, dot_rgb, 5.5, 0.45, s);
+                }
+            }
+        }
+        Page::Share => {
+            for (k, sw) in [Sw::Mouse, Sw::Kbd, Sw::Audio, Sw::Clip].into_iter().enumerate() {
+                let card = SHARE_CARDS[k];
+                glass::render_box(&mut c, BoxSpec::new(card.x, card.y, card.w, card.h, 18.0, Tier::Card), th.dark, s);
+                // 图标小凹槽
+                glass::render_box(&mut c, BoxSpec::new(card.x + 16.0, card.y + 18.0, 32.0, 32.0, 10.0, Tier::Well), th.dark, s);
+                render_glass_switch(&mut c, card_master_sw(card), a.switch_t(sw), 1.0, th.dark, s);
+            }
+            // 鼠标速度 3D 水滴滑杆
+            let ma = if a.is_on(Sw::Mouse) { 1.0 } else { 0.45 };
+            render_glass_slider(&mut c, SPEED_TRACK, speed_frac(a.cfg.input.speed), ma, &th, s);
+
+            // 键盘跟随开关
+            let ka = if a.is_on(Sw::Kbd) && a.cfg.share.mouse { 1.0 } else { 0.45 };
+            let follow_t = if a.cfg.share.mouse { a.switch_t(Sw::Follow) } else { 1.0 };
+            render_glass_switch(&mut c, share_row_sw(SHARE_CARDS[1], FOLLOW_ROW_CY), follow_t, ka, th.dark, s);
+
+            // 声音分段 + 音量 3D 水滴滑杆
+            let aa = if a.is_on(Sw::Audio) { 1.0 } else { 0.45 };
+            glass::render_box(&mut c, BoxSpec::new(AUDIO_SEG.x, AUDIO_SEG.y, AUDIO_SEG.w, AUDIO_SEG.h, 9.0, Tier::Well).alpha(aa), th.dark, s);
+            let s0 = audio_seg(0);
+            let sx = s0.x + AUDIO_SEG_W * a.audio_pos();
+            glass::render_box(&mut c, BoxSpec::new(sx, s0.y, s0.w, s0.h, 7.0, Tier::SegOn).alpha(aa), th.dark, s);
+            render_glass_slider(&mut c, VOL_TRACK, a.cfg.audio.volume.clamp(0.0, 1.0), aa, &th, s);
+
+            // 剪贴板子开关
+            let ca = if a.is_on(Sw::Clip) { 1.0 } else { 0.45 };
+            render_glass_switch(&mut c, share_row_sw(SHARE_CARDS[3], FILES_ROW_CY), a.switch_t(Sw::Files), ca, th.dark, s);
+            render_glass_switch(&mut c, share_row_sw(SHARE_CARDS[3], NOTIFY_ROW_CY), a.switch_t(Sw::Notify), ca, th.dark, s);
+        }
+        Page::Conn => {
+            glass::render_box(&mut c, BoxSpec::new(CONN_STRIP.x, CONN_STRIP.y, CONN_STRIP.w, CONN_STRIP.h, 18.0, Tier::Card), th.dark, s);
+            let (l_node, r_node) = (R::new(CONN_STRIP.x + 22.0, CONN_STRIP.y + 28.0, 214.0, 92.0), R::new(CONN_STRIP.x + CONN_STRIP.w - 22.0 - 214.0, CONN_STRIP.y + 28.0, 214.0, 92.0));
+            let me_one = a.cfg.me_one();
+            let (l_off, r_off) = if me_one { (false, !a.connected) } else { (!a.connected, false) };
+            // 光学连线
+            if a.connected {
+                let lx0 = l_node.x + l_node.w + 8.0;
+                let rx0 = r_node.x - 8.0;
+                glass::paint_emissive_bar(&mut c, lx0, l_node.cy() - 1.5, rx0 - lx0, 3.0, 1.5, th.emerald_rgb, 10.0, if th.dark { 0.50 } else { 0.34 }, 0.92, s);
+            }
+            glass::render_box(&mut c, BoxSpec::new(l_node.x, l_node.y, l_node.w, l_node.h, 14.0, if l_off { Tier::TileOff } else { Tier::Screen }), th.dark, s);
+            glass::render_box(&mut c, BoxSpec::new(r_node.x, r_node.y, r_node.w, r_node.h, 14.0, if r_off { Tier::TileOff } else { Tier::Screen }), th.dark, s);
+            // 中间链接徽标
+            let mcx = CONN_STRIP.cx();
+            let mcy = l_node.cy();
+            glass::render_box(
+                &mut c,
+                BoxSpec::new(mcx - 16.0, mcy - 16.0, 32.0, 32.0, 11.0, if a.connected { Tier::BtnEmerald } else { Tier::Btn }),
+                th.dark,
+                s,
+            );
+
+            // 下方配对卡片
+            glass::render_box(&mut c, BoxSpec::new(CONN_CARD.x, CONN_CARD.y, CONN_CARD.w, CONN_CARD.h, 18.0, Tier::Card), th.dark, s);
+            glass::render_box(&mut c, BoxSpec::new(IP_BOX.x, IP_BOX.y, IP_BOX.w, IP_BOX.h, 9.0, Tier::Well), th.dark, s);
+            glass::render_box(&mut c, BoxSpec::new(KEY_BOX.x, KEY_BOX.y, KEY_BOX.w, KEY_BOX.h, 9.0, Tier::Well), th.dark, s);
+            glass::render_box(&mut c, BoxSpec::new(COPY_KEY.x, COPY_KEY.y, COPY_KEY.w, COPY_KEY.h, 9.0, Tier::Btn), th.dark, s);
+            glass::render_box(&mut c, BoxSpec::new(NEW_KEY.x, NEW_KEY.y, NEW_KEY.w, NEW_KEY.h, 9.0, Tier::Btn), th.dark, s);
+            if !a.ips.is_empty() {
+                glass::render_box(&mut c, BoxSpec::new(COPY_IP.x, COPY_IP.y, COPY_IP.w, COPY_IP.h, 9.0, Tier::Btn), th.dark, s);
+            }
+        }
+        Page::General => {
+            glass::render_box(&mut c, BoxSpec::new(GEN_CARD.x, GEN_CARD.y, GEN_CARD.w, GEN_CARD.h, 18.0, Tier::Card), th.dark, s);
+            render_glass_switch(&mut c, R::new(CTL_R - SW_W, GEN_ROW0 + (GEN_ROW_H - SW_H) / 2.0, SW_W, SW_H), a.switch_t(Sw::Autostart), 1.0, th.dark, s);
+            let hk = hotkey_rect(a);
+            if a.hk_capture {
+                glass::paint_emissive_bar(&mut c, hk.x - 1.5, hk.y - 1.5, hk.w + 3.0, hk.h + 3.0, 10.0, th.emerald_rgb, 7.0, if th.dark { 0.42 } else { 0.28 }, 0.0, s);
+            }
+            glass::render_box(&mut c, BoxSpec::new(hk.x, hk.y, hk.w, hk.h, 9.0, Tier::Btn), th.dark, s);
+
+            // 版本与更新 3D 卡片
+            glass::render_box(&mut c, BoxSpec::new(VER_CARD.x, VER_CARD.y, VER_CARD.w, VER_CARD.h, 18.0, Tier::Card), th.dark, s);
+            glass::render_box(&mut c, BoxSpec::new(VER_CARD.x + 18.0, FOOT_CY - 20.0, 40.0, 40.0, 12.0, Tier::Btn), th.dark, s);
+            if let Some((ur, _, primary)) = a.upd_button() {
+                let tier = if primary { Tier::BtnEmerald } else { Tier::Btn };
+                glass::render_box(&mut c, BoxSpec::new(ur.x, ur.y, ur.w, ur.h, 10.0, tier), th.dark, s);
+            }
+            if let UpdView::Down(pct) = a.upd_view() {
+                let bar = R::new(CTL_R - 130.0, FOOT_CY - 3.0, 130.0, 6.0);
+                glass::render_box(&mut c, BoxSpec::new(bar.x, bar.y, bar.w, bar.h, 3.0, Tier::Well), th.dark, s);
+                let fw = (bar.w * (pct as f32 / 100.0)).max(6.0);
+                glass::paint_emissive_bar(&mut c, bar.x, bar.y + 0.5, fw, bar.h - 1.0, 2.5, th.emerald_rgb, 5.0, 0.35, 0.92, s);
+            }
+        }
     }
-    p.circle(30.0, 36.0, 4.0, dot);
-    p.text_mid(42.0, 36.0, st, &f.side_b, th.fg);
-    let sub = if a.connected { a.peer_name() } else { "对方未开或不在同网".to_string() };
-    p.text_mid(42.0, 55.0, &sub, &f.small, th.mutd);
-    p.rrect(30.0, 121.0, 160.0, 1.0, 0.0, th.hair);
-    let sy = a.nav_y();
-    if th.dark {
-        p.rrect(18.0, sy, 182.0, 40.0, 11.0, hexa(0xFFFFFF, 0.11));
-    } else {
-        p.shadow(18.0, sy, 182.0, 40.0, 11.0, 0.0, 1.0, 3.0, 0.0, hexa(0, 0.10));
-        p.rrect(18.0, sy, 182.0, 40.0, 11.0, hex(0xFFFFFF));
-        p.ring(18.0, sy, 182.0, 40.0, 11.0, 0.0, 0.5, hexa(0, 0.08));
-    }
+
+    // ── Pass 3: 把 3D 玻璃帧缓冲写入 Surface，用 Painter 画锐利文字、图标与微交互提示 ──
+    let mut p = Painter::new(surf, s);
+    p.copy_from_rgb(&c.rgb, pw, ph);
+
+    // 窗口极细外边界描边（纯非玻璃窗体干净收口）
+    p.ring(0.5, 0.5, CLIENT_W - 1.0, CLIENT_H - 1.0, 10.0, -0.5, 0.5, th.hair);
+
+    let f = &a.fonts;
+
+    // 1) 左轨品牌图标 & 4 个导航项
+    icon(&mut p, Icon::Brand, SIDEBAR.cx(), 36.0, 19.0, 2.0, th.fg);
     for pg in PAGES {
         let r = nav_rect(pg);
         if a.hover == Hot::Nav(pg) && pg != a.page {
-            p.rrect(r.x, r.y, r.w, r.h, 11.0, th.hov);
+            p.rrect(r.x, r.y, r.w, r.h, 13.0, th.hov);
         }
-        let on = pg.sw().is_none_or(|s| a.is_on(s));
-        icon_block(p, th, R::new(25.0, r.y + 6.0, 28.0, 28.0), pg, on, 8.0, 17.0);
-        let font = if pg == a.page { &f.nav_b } else { &f.nav };
-        p.text_mid(63.0, r.cy(), pg.title(), font, if on { th.fg } else { th.mutd });
-        if !on {
-            text_r(p, 190.0, r.cy(), "关", &f.small, th.mutd);
-        }
+        let col = if pg == a.page { th.fg } else { th.fg3 };
+        icon(&mut p, pg.icon(), r.cx(), r.y + 16.0, 15.5, 1.85, col);
+        text_c(&mut p, r.cx(), r.y + 34.5, pg.title(), &f.nav, col);
     }
 
-    // ── 页头 ──
-    let pg = a.page;
-    let on = pg.sw().is_none_or(|s| a.is_on(s));
-    icon_block(p, th, HEAD_ICON, pg, on, 11.0, 22.0);
-    let desc = match pg {
-        Page::Conn if a.connected => format!("已连接 · {}", a.peer_name()),
-        Page::Conn => "未连接".to_string(),
-        _ => pg.desc().to_string(),
+    // 2) 顶栏：明确露出 `kmlink` 品牌名 + 当前页 + 连接状态 + 右侧按钮
+    let mut hx = CX;
+    hx += p.text_mid(hx, 28.0, "kmlink", &f.brand, th.fg) + 8.0;
+    hx += p.text_mid(hx, 28.0, "·", &f.title, th.fg3) + 8.0;
+    hx += p.text_mid(hx, 28.0, a.page.title(), &f.title, th.fg2) + 14.0;
+    let st_dot = if !a.connected { th.fg3 } else if paused { th.amber } else { th.emerald };
+    let st_txt = if !a.connected {
+        "未连接".to_string()
+    } else if paused {
+        format!("已暂停 · {}", a.peer_name())
+    } else {
+        format!("已连接 · {}", a.peer_name())
     };
-    if desc.is_empty() {
-        p.text_mid(288.0, 44.0, pg.title(), &f.title, th.fg);
-    } else {
-        p.text_mid(288.0, 36.0, pg.title(), &f.title, th.fg);
-        p.text_mid(288.0, 57.0, &desc, &f.stat, th.mutd);
-    }
-    if let Some(s) = pg.sw() {
-        draw_switch(p, th, HEAD_SW, a.switch_t(s));
-        if !a.connected && s != Sw::Clip {
-            let t = "连上后生效";
-            let w = a.measure(&f.upchip, t) + 20.0;
-            let r = R::new(HEAD_SW.x - 12.0 - w, HEAD_SW.cy() - 11.0, w, 22.0);
-            p.rrect(r.x, r.y, r.w, r.h, 11.0, th.fill);
-            text_c(p, r.cx(), r.cy(), t, &f.upchip, th.mutd);
+    p.circle(hx + 3.5, 28.0, 3.2, st_dot);
+    p.text_mid(hx + 11.0, 28.0, &st_txt, &f.small, th.fg3);
+
+    if a.daemon {
+        let pr = pause_rect(a.pause_w());
+        if a.hover == Hot::Pause {
+            p.rrect(pr.x, pr.y, pr.w, pr.h, pr.h / 2.0, th.hov);
         }
+        let fg = if paused { hex(0xFFFFFF) } else { th.fg };
+        let (ic, txt) = if paused { (Icon::Play, "继续") } else { (Icon::Pause, "暂停") };
+        icon(&mut p, ic, pr.x + 16.0, pr.cy(), 11.0, 2.2, fg);
+        p.text_mid(pr.x + 26.0, pr.cy(), txt, &f.btn_b, fg);
     }
-    if pg == Page::Conn && a.daemon {
-        let r = pause_rect(a.pause_w());
-        let hov = a.hover == Hot::Pause;
-        let ink = if th.dark { hex(0xF2F2F7) } else { hex(0x1C1C1E) };
-        let ink_fg = if th.dark { hex(0x1C1C1E) } else { hex(0xFFFFFF) };
-        let (t, ic, fg) = if paused {
-            p.rrect(r.x, r.y, r.w, r.h, 15.0, if hov { ink.lerp(th.bg, 0.15) } else { ink });
-            ("继续", Icon::Play, ink_fg)
-        } else {
-            glass(p, th, r, 15.0);
-            if hov {
-                p.rrect(r.x, r.y, r.w, r.h, 15.0, th.hov);
-            }
-            ("暂停", Icon::Pause, th.fg)
-        };
-        icon(p, ic, r.x + 14.0 + 6.0, r.cy(), 12.0, 2.4, fg);
-        p.text_mid(r.x + 14.0 + 12.0 + 6.0, r.cy(), t, &f.fbtn_ink, fg);
+    if a.hover == Hot::WinMin {
+        p.rrect(WIN_MIN.x, WIN_MIN.y, WIN_MIN.w, WIN_MIN.h, 14.0, th.hov);
+    }
+    icon(&mut p, Icon::Minus, WIN_MIN.cx(), WIN_MIN.cy(), 12.0, 2.0, th.fg2);
+    if a.hover == Hot::WinClose {
+        p.rrect(WIN_CLOSE.x, WIN_CLOSE.y, WIN_CLOSE.w, WIN_CLOSE.h, 14.0, hexa(0xEF4444, 0.18));
+    }
+    icon(&mut p, Icon::Close, WIN_CLOSE.cx(), WIN_CLOSE.cy(), 11.5, 2.0, if a.hover == Hot::WinClose { th.red } else { th.fg2 });
+
+    // 3) 各页前景文字、图标与交互细节
+    match a.page {
+        Page::Space => render_space_fg(&mut p, a, sc),
+        Page::Share => render_share_fg(&mut p, a),
+        Page::Conn => render_conn_fg(&mut p, a),
+        Page::General => render_general_fg(&mut p, a),
     }
 
-    // 这一项关着：行内容变淡（文字和卡片底色混，形状降不透明度），仍可改
-    let tc = |c: Rgba| if on { c } else { c.lerp(th.card, 0.55) };
-
-    match pg {
-        Page::Conn => render_conn(p, a),
-        Page::Mouse => render_mouse(p, a, sc),
-        Page::Kbd => {
-            draw_strip(p, a, !on);
-            card(p, th, R::new(CX, CARD_Y, CW, 66.0));
-            let row = row_rect(CARD_Y, 0);
-            let mouse = a.cfg.share.mouse;
-            let hint = if mouse { "跟最后用的鼠标" } else { "鼠标已关，靠它过去" };
-            row_text(p, a, row, "跟随鼠标", hint, tc(th.fg), tc(th.mutd));
-            p.alpha = if on && mouse { 1.0 } else { 0.45 };
-            draw_switch(p, th, row_switch(row), if mouse { a.switch_t(Sw::Follow) } else { 1.0 });
-            p.alpha = 1.0;
+    // Pass 4: 换新密钥 R20 3D 玻璃确认浮层（在所有底页文字之后叠加，真实折射并完全盖住下方内容）
+    if a.page == Page::Conn && a.popover {
+        p.read_to_rgb(&mut c.rgb, pw, ph);
+        let (pt_rgb, pt_a) = if th.dark { ([0.07, 0.09, 0.14], 0.64) } else { ([0.97, 0.985, 1.0], 0.62) };
+        glass::render_box(&mut c, BoxSpec::new(POP.x, POP.y, POP.w, POP.h, 18.0, Tier::Popover).tint(pt_rgb, pt_a), th.dark, s);
+        glass::render_box(&mut c, BoxSpec::new(POP_CANCEL.x, POP_CANCEL.y, POP_CANCEL.w, POP_CANCEL.h, 9.0, Tier::Btn), th.dark, s);
+        glass::render_box(&mut c, BoxSpec::new(POP_OK.x, POP_OK.y, POP_OK.w, POP_OK.h, 9.0, Tier::BtnEmerald), th.dark, s);
+        p.copy_from_rgb(&c.rgb, pw, ph);
+        p.text_mid(POP.x + 16.0, POP.y + 24.0, "换新后两台须重新粘贴", &f.label, th.fg);
+        if a.hover == Hot::PopCancel {
+            p.rrect(POP_CANCEL.x, POP_CANCEL.y, POP_CANCEL.w, POP_CANCEL.h, 9.0, th.hov);
         }
-        Page::Audio => {
-            let ss = draw_strip(p, a, !on);
-            if on {
-                for (r, peer, n) in ss {
-                    let playing = a.audio == n as usize - 1 || a.audio == 2;
-                    if playing {
-                        num_badge(p, a, r.x + 7.0, r.y + 7.0, n, true, false);
-                        let c = if peer && !a.connected { th.mutd } else { th.fg };
-                        glass_icon(p, th, r.cx(), r.cy(), 38.0, Icon::Speaker, 18.0, c);
-                    }
-                }
-            }
-            card(p, th, R::new(CX, CARD_Y, CW, 116.0));
-            row_lines(p, th, CARD_Y, 2);
-            let r0 = row_rect(CARD_Y, 0);
-            row_text(p, a, r0, "在哪放", AUDIO_HINTS[a.audio.min(2)], tc(th.fg), tc(th.mutd));
-            p.alpha = if on { 1.0 } else { 0.45 };
-            let g = AUDIO_SEG;
-            p.rrect(g.x, g.y, g.w, g.h, 8.0, th.seg_track);
-            let th_r = audio_seg(0);
-            let tx = th_r.x + 52.0 * a.audio_pos();
-            p.shadow(tx, th_r.y, th_r.w, th_r.h, 6.0, 0.0, 1.0, 2.0, 0.0, hexa(0, if th.dark { 0.35 } else { 0.12 }));
-            p.rrect(tx, th_r.y, th_r.w, th_r.h, 6.0, th.seg_thumb);
-            p.alpha = 1.0;
-            for (k, label) in AUDIO_LABELS.iter().enumerate() {
-                let r = audio_seg(k);
-                let sel = k == a.audio;
-                let col = if sel || a.hover == Hot::Audio(k) { th.fg } else { th.fg2 };
-                text_c(p, r.cx(), r.cy(), label, if sel { &f.seg_on } else { &f.btn }, tc(col));
-            }
-            let r1 = row_rect(CARD_Y, 1);
-            row_text(p, a, r1, "音量", "对方的声音", tc(th.fg), tc(th.mutd));
-            let v = a.cfg.audio.volume.clamp(0.0, 1.0);
-            p.alpha = if on { 1.0 } else { 0.45 };
-            draw_slider(p, a, r1, v, &format!("{:.0}%", v * 100.0), tc(th.fg2));
-            p.alpha = 1.0;
-        }
-        Page::Clip => {
-            card(p, th, R::new(CX, TOP_CARD_Y, CW, 116.0));
-            row_lines(p, th, TOP_CARD_Y, 2);
-            // 先管同步什么，再管提不提示
-            let r0 = row_rect(TOP_CARD_Y, 0);
-            row_text(p, a, r0, "文件", "复制的文件也同步", tc(th.fg), tc(th.mutd));
-            let r1 = row_rect(TOP_CARD_Y, 1);
-            row_text(p, a, r1, "复制提示", "复制后弹提示", tc(th.fg), tc(th.mutd));
-            p.alpha = if on { 1.0 } else { 0.45 };
-            draw_switch(p, th, row_switch(r0), a.switch_t(Sw::Files));
-            draw_switch(p, th, row_switch(r1), a.switch_t(Sw::Notify));
-            p.alpha = 1.0;
-        }
-        Page::General => {
-            card(p, th, R::new(CX, TOP_CARD_Y, CW, 116.0));
-            row_lines(p, th, TOP_CARD_Y, 2);
-            let r0 = row_rect(TOP_CARD_Y, 0);
-            row_text(p, a, r0, "开机自启", "", th.fg, th.mutd);
-            draw_switch(p, th, row_switch(r0), a.switch_t(Sw::Autostart));
-            let r1 = row_rect(TOP_CARD_Y, 1);
-            // 点键帽进入“按下新键”：只认功能键，按了别的灰字变红
-            let bad = a.hk_bad.is_some_and(|t| ms_since(t) < FLASH_MS);
-            let (hint, hc) = if bad { ("只能用功能键", th.red) } else { ("暂停跨屏，再按恢复", th.mutd) };
-            row_text(p, a, r1, "暂停热键", hint, th.fg, hc);
-            let k = hotkey_rect(a);
-            if a.hk_capture {
-                p.ring(k.x, k.y, k.w, k.h, 7.0, 1.5, 4.0, th.greenring);
-                p.ring(k.x, k.y, k.w, k.h, 7.0, 0.0, 1.5, th.green);
-                p.rrect(k.x, k.y, k.w, k.h, 7.0, th.card);
-                text_c(p, k.cx(), k.cy(), "按下新键", &f.fbtn, th.mutd);
-            } else {
-                p.rrect(k.x, k.y, k.w, k.h, 7.0, if a.hover == Hot::Hotkey { th.fillh } else { th.fill });
-                p.ring(k.x, k.y, k.w, k.h, 7.0, -1.0, 0.0, th.hair);
-                text_c(p, k.cx(), k.cy(), &hotkey_name(a.cfg.input.hotkey_vk), &f.fbtn, th.fg2);
-            }
-            card(p, th, R::new(CX, VER_CARD_Y, CW, 66.0));
-            draw_footer(p, a);
-        }
+        text_c(&mut p, POP_CANCEL.cx(), POP_CANCEL.cy(), "取消", &f.btn, th.fg2);
+        text_c(&mut p, POP_OK.cx(), POP_OK.cy(), "换新", &f.btn_b, hex(0xFFFFFF));
     }
 
-    // 提示 / 确认框
-    if let Some(t) = sc.tip.filter(|_| pg == Page::Mouse) {
-        p.shadow(t.x, t.y, t.w, t.h, 7.0, 0.0, 6.0, 16.0, -6.0, hexa(0, 0.25));
-        p.rrect(t.x, t.y, t.w, t.h, 7.0, th.tip);
-        p.ring(t.x, t.y, t.w, t.h, 7.0, -1.0, 0.0, th.tipline);
-        text_c(p, t.cx(), t.cy(), "连上后可改", &f.small, th.tipfg);
-    }
-    if a.popover && pg == Page::Conn {
-        let r = POP;
-        p.shadow(r.x, r.y, r.w, r.h, 10.0, 0.0, 10.0, 28.0, -6.0, hexa(0, 0.30));
-        p.rrect(r.x, r.y, r.w, r.h, 10.0, th.tip);
-        p.ring(r.x, r.y, r.w, r.h, 10.0, -1.0, 0.0, th.tipline);
-        p.text_mid(r.x + 14.0, r.y + 22.0, "换新密钥后两台都要重新粘贴", &f.btn, th.tipfg);
-        let cb = POP_CANCEL;
-        p.rrect(cb.x, cb.y, cb.w, cb.h, 7.0, if a.hover == Hot::PopCancel { th.fillh } else { th.fill });
-        text_c(p, cb.cx(), cb.cy(), "取消", &f.btn, th.fg);
-        let ok = POP_OK;
-        let g = if a.hover == Hot::PopOk { th.green.lerp(hex(0), 0.08) } else { th.green };
-        p.rrect(ok.x, ok.y, ok.w, ok.h, 7.0, g);
-        text_c(p, ok.cx(), ok.cy(), "更换", &f.btn, hex(0xFFFFFF));
+    // 悬停离线改名提示
+    if let Some(t) = sc.tip.filter(|_| a.page == Page::Space) {
+        p.rrect(t.x, t.y, t.w, t.h, 8.0, if th.dark { hexa(0x141822, 0.94) } else { hexa(0xFFFFFF, 0.95) });
+        p.ring(t.x, t.y, t.w, t.h, 8.0, -0.5, 0.5, th.hair);
+        text_c(&mut p, t.cx(), t.cy(), "连上后可改", &f.small, th.fg2);
     }
 }
 
-/// 连接页：设备条（两台之间一条连线）+ 对方 IP / 配对密钥 / 本机 IP。
-fn render_conn(p: &mut Painter, a: &App) {
+fn render_space_fg(p: &mut Painter, a: &App, sc: &Scene) {
     let th = &a.th;
     let f = &a.fonts;
-    let ss = draw_strip(p, a, false);
-    let (l, r) = (ss[0].0, ss[1].0);
-    let y = l.cy();
-    let (x0, x1) = (l.x + l.w + 10.0, r.x - 10.0);
-    let mid = (x0 + x1) / 2.0;
-    if a.connected {
-        p.glow(x0, y - 1.0, x1 - x0, 2.0, 1.0, 6.0, th.green.alpha(0.5));
-        p.rrect(x0, y - 1.0, x1 - x0, 2.0, 1.0, th.green);
-    } else {
-        let n = ((x1 - x0) / 6.0).floor().max(1.0) as i32;
-        let step = (x1 - x0) / n as f32;
-        for i in 0..=n {
-            p.circle(x0 + step * i as f32, y, 1.3, th.offline);
-        }
-    }
-    if a.connected {
-        p.ring(mid - 15.0, y - 15.0, 30.0, 30.0, 15.0, 0.0, 3.0, th.greenring);
-    }
-    glass_icon(p, th, mid, y, 30.0, Icon::Link, 16.0, if a.connected { th.green } else { th.mutd });
+    p.text_mid(STAGE.x + 18.0, STAGE.y + 20.0, "双屏空间排布", &f.small, th.fg3);
+    text_r(p, STAGE.x + STAGE.w - 18.0, STAGE.y + 20.0, "拖动摆放", &f.small, th.fg3);
 
-    card(p, th, R::new(CX, CARD_Y, CW, 166.0));
-    row_lines(p, th, CARD_Y, 3);
-    // 对方 IP
-    let r0 = row_rect(CARD_Y, 0);
-    row_text(p, a, r0, "对方 IP", a.err_ip.unwrap_or("填一台即可"), th.fg, if a.err_ip.is_some() { th.red } else { th.mutd });
-    let editing_ip = a.edit == Some(Field::Ip);
-    field_box(p, th, IP_BOX, editing_ip, a.err_ip.is_some(), a.hover == Hot::Ip);
-    if !editing_ip {
-        let v = a.draft_ip.clone().unwrap_or_else(|| a.cfg.peer.trim().to_string());
-        if v.is_empty() {
-            p.text_mid(IP_BOX.x + 10.0, IP_BOX.cy(), "未填", &f.label, th.mut2);
-        } else {
-            p.text_mid(IP_BOX.x + 10.0, IP_BOX.cy(), &v, &f.input, th.fg);
-        }
-    }
-    // 配对密钥
-    let r1 = row_rect(CARD_Y, 1);
-    row_text(p, a, r1, "配对密钥", a.err_key.unwrap_or("两台须相同"), th.fg, if a.err_key.is_some() { th.red } else { th.mutd });
-    let editing_key = a.edit == Some(Field::Key);
-    field_box(p, th, KEY_BOX, editing_key, a.err_key.is_some(), a.hover == Hot::Key);
-    if !editing_key {
-        let v = a.draft_key.clone().unwrap_or_else(|| a.cfg.key.clone());
-        p.text_mid(KEY_BOX.x + 10.0, KEY_BOX.cy(), &short_key(&v), &f.mono, th.fg);
-    }
-    for (r, h, ic) in [(COPY_KEY, Hot::CopyKey, Icon::Copy), (NEW_KEY, Hot::NewKey, Icon::Refresh)] {
-        let on = a.hover == h || (h == Hot::NewKey && a.popover);
-        p.rrect(r.x, r.y, r.w, r.h, 8.0, if on { th.fillh } else { th.fill });
-        if a.copied_now(h) {
-            icon(p, Icon::Check, r.cx(), r.cy(), 15.0, 2.4, th.green);
-        } else {
-            icon(p, ic, r.cx(), r.cy(), 15.0, 1.9, th.fg2);
-        }
-    }
-    // 本机 IP
-    let r2 = row_rect(CARD_Y, 2);
-    row_text(p, a, r2, "本机 IP", "", th.fg, th.mutd);
-    match a.ips.first() {
-        Some(ip) => {
-            text_r(p, COPY_IP.x - 6.0, r2.cy(), ip, &f.input, th.fg2);
-            if a.hover == Hot::CopyIp {
-                p.rrect(COPY_IP.x, COPY_IP.y, COPY_IP.w, COPY_IP.h, 8.0, th.fill);
-            }
-            if a.copied_now(Hot::CopyIp) {
-                icon(p, Icon::Check, COPY_IP.cx(), COPY_IP.cy(), 15.0, 2.4, th.green);
-            } else {
-                icon(p, Icon::Copy, COPY_IP.cx(), COPY_IP.cy(), 15.0, 1.9, th.mutd);
-            }
-        }
-        None => text_r(p, CTL_R, r2.cy(), "无", &f.label, th.mutd),
-    }
-}
-
-/// 鼠标页：舞台（拖动摆放）+ 移动速度。
-fn render_mouse(p: &mut Painter, a: &App, sc: &Scene) {
-    let th = &a.th;
-    let f = &a.fonts;
-    let on = a.is_on(Sw::Mouse);
-    stage_bg(p, th, STAGE);
-    text_r(p, STAGE.x + STAGE.w - 16.0, STAGE.y + 20.0, "拖动摆放", &f.small, th.mutd);
-    // 接缝：连着且鼠标开着是绿条，否则虚点
-    for e in &sc.edges {
-        if a.connected && on {
-            p.glow(e.x, e.y, e.w, e.h, 1.5, 8.0, th.green.alpha(0.55));
-            p.rrect(e.x, e.y, e.w, e.h, 1.5, th.green);
-        } else {
+    // 未连接或鼠标关着时画虚点接缝
+    if !(a.connected && a.is_on(Sw::Mouse)) {
+        for e in &sc.edges {
             let (len, along) = if sc.edge_vertical { (e.h, e.y) } else { (e.w, e.x) };
-            let n = (len / 6.0).floor().max(1.0) as i32;
+            let n = (len / 6.5).floor().max(1.0) as i32;
             let step = len / n as f32;
             for i in 0..=n {
                 let t = along + step * i as f32;
@@ -2360,142 +1878,391 @@ fn render_mouse(p: &mut Painter, a: &App, sc: &Scene) {
             }
         }
     }
-    for s in sc.scr.iter().filter(|s| !s.peer) {
-        draw_screen(p, a, s);
-    }
+
+    // 拖动吸附虚线目标框
     if let Some(g) = sc.ghost {
-        p.rrect(g.x, g.y, g.w, g.h, 10.0, th.green.alpha(0.10));
-        p.dashed(g.x, g.y, g.w, g.h, 10.0, 1.5, 5.0, 4.0, th.green);
+        p.rrect(g.x, g.y, g.w, g.h, 14.0, th.emerald.alpha(0.08));
+        p.dashed(g.x, g.y, g.w, g.h, 14.0, 1.5, 5.0, 4.0, th.emerald);
     }
-    for s in sc.scr.iter().filter(|s| s.peer) {
-        p.alpha = 1.0 - 0.06 * s.lift;
-        draw_screen(p, a, s);
-        p.alpha = 1.0;
+
+    // 屏幕内部文字与角标
+    for scr in &sc.scr {
+        if scr.offline {
+            p.dashed(scr.r.x + 1.0, scr.r.y + 1.0, scr.r.w - 2.0, scr.r.h - 2.0, 13.0, 1.2, 4.5, 4.0, th.offline);
+        }
+        let chip_bg = if th.dark { hexa(0xFFFFFF, 0.08) } else { hexa(0x0B0D12, 0.06) };
+        if scr.primary {
+            // 左上等宽编号 01 / 02
+            let num_s = format!("{:02}", scr.num);
+            let nb = R::new(scr.r.x + 12.0, scr.r.y + 12.0, 26.0, 20.0);
+            p.rrect(nb.x, nb.y, nb.w, nb.h, 6.0, chip_bg);
+            text_c(p, nb.cx(), nb.cy(), &num_s, &f.res, if scr.offline { th.fg3 } else { th.fg2 });
+
+            // 右上状态微标
+            let (tag_t, tag_col, has_dot) = if !scr.peer {
+                ("本机", th.fg2, false)
+            } else if scr.offline {
+                ("离线", th.fg3, false)
+            } else if scr.lift > 0.05 {
+                ("拖动中", th.emerald, false)
+            } else {
+                ("已连接", th.emerald, true)
+            };
+            let tw = p.measure(&f.tag, tag_t) + if has_dot { 20.0 } else { 14.0 };
+            let tb = R::new(scr.r.x + scr.r.w - 12.0 - tw, scr.r.y + 12.0, tw, 20.0);
+            let tbg = if has_dot || scr.lift > 0.05 { th.emerald.alpha(if th.dark { 0.16 } else { 0.12 }) } else { chip_bg };
+            p.rrect(tb.x, tb.y, tb.w, tb.h, 6.0, tbg);
+            if has_dot {
+                p.circle(tb.x + 8.0, tb.cy(), 2.5, th.emerald);
+                p.text_mid(tb.x + 14.0, tb.cy(), tag_t, &f.tag, tag_col);
+            } else {
+                text_c(p, tb.cx(), tb.cy(), tag_t, &f.tag, tag_col);
+            }
+
+            // 左下设备名（可点击改名）+ 等宽分辨率
+            if scr.editing {
+                let b = scr.name_r;
+                let ec = if a.err_name { th.red } else { th.emerald };
+                p.rrect(b.x, b.y, b.w, b.h, 7.0, th.edit_name_bg);
+                p.ring(b.x, b.y, b.w, b.h, 7.0, 0.0, 1.5, ec);
+            } else {
+                if scr.hovered {
+                    p.rrect(scr.name_r.x - 4.0, scr.name_r.y - 1.0, scr.name_r.w + 22.0, scr.name_r.h + 2.0, 6.0, th.hov);
+                }
+                let nc = if scr.offline { th.fg3 } else { th.fg };
+                let nw = p.text_mid(scr.name_r.x, scr.name_r.cy(), &scr.name, &f.name, nc);
+                if scr.hovered {
+                    icon(p, Icon::Pencil, scr.name_r.x + nw + 10.0, scr.name_r.cy(), 11.5, 1.8, th.fg3);
+                } else if let Some(fa) = scr.check {
+                    icon(p, Icon::Check, scr.name_r.x + nw + 11.0, scr.name_r.cy(), 13.0, 2.2, th.emerald.alpha(fa));
+                }
+            }
+            p.text_mid(scr.r.x + 14.0, scr.r.y + scr.r.h - 18.0, &scr.res, &f.res, if scr.editing { th.emerald } else { th.fg3 });
+        } else {
+            text_c(p, scr.r.cx(), scr.r.y + scr.r.h - 16.0, &scr.res, &f.res, th.fg3);
+        }
     }
-    // 底行：说明 + 尺寸比例
+
+    // 舞台底行：相对位置说明 + 尺寸比例步进器
     let cy = STEPPER.cy();
     let nw = p.text_mid(STAGE.x + 18.0, cy, &a.peer_name(), &f.stat_b, th.fg);
-    p.text_mid(STAGE.x + 18.0 + nw + 7.0, cy, &status_text(&sc.layout_now), &f.stat, th.fg2);
-    text_r(p, STEPPER.x - 8.0, cy, "尺寸比例", &f.small, th.mutd);
-    glass(p, th, STEPPER, 14.0);
+    p.text_mid(STAGE.x + 18.0 + nw + 6.0, cy, &status_text(&sc.layout_now), &f.stat, th.fg2);
+    text_r(p, STEPPER.x - 10.0, cy, "尺寸比例", &f.small, th.fg3);
     for (r, h, ic) in [(MINUS, Hot::Minus, Icon::Minus), (PLUS, Hot::Plus, Icon::Plus)] {
         if a.hover == h {
-            p.circle(r.cx(), r.cy(), 11.0, th.hov);
+            p.circle(r.cx(), r.cy(), 10.0, th.hov);
         }
-        icon(p, ic, r.cx(), r.cy(), 12.0, 2.4, th.fg2);
+        icon(p, ic, r.cx(), r.cy(), 11.0, 2.1, th.fg2);
     }
-    text_c(p, (MINUS.x + MINUS.w + PLUS.x) / 2.0, cy, &format!("{:.2}", sanitize_scale(a.layout.scale)), &f.step, th.fg);
-    // 移动速度
-    card(p, th, R::new(CX, SPEED_CARD_Y, CW, 66.0));
-    let row = row_rect(SPEED_CARD_Y, 0);
-    let tc = |c: Rgba| if on { c } else { c.lerp(th.card, 0.55) };
-    row_text(p, a, row, "移动速度", "在对方屏幕上", tc(th.fg), tc(th.mutd));
-    let s = a.cfg.input.speed;
-    p.alpha = if on { 1.0 } else { 0.45 };
-    draw_slider(p, a, row, speed_frac(s), &format!("{:.1}×", s.clamp(SPEED_MIN, SPEED_MAX)), tc(th.fg2));
-    p.alpha = 1.0;
+    text_c(p, STEPPER.cx(), cy, &format!("{:.2}", sanitize_scale(a.layout.scale)), &f.step, th.fg);
+
+    // 底部 4 枚快捷共享磁贴前景
+    let audio_sub = AUDIO_HINTS[a.audio.min(2)];
+    let clip_sub = if a.cfg.clipboard.files { "文字与文件" } else { "仅文字图片" };
+    let kbd_sub = if a.cfg.input.kbd_follow { "跟随光标" } else { "独立切换" };
+    let items: [(Sw, Icon, &str, &str); 4] = [
+        (Sw::Mouse, Icon::Mouse, "鼠标", "跨屏移动"),
+        (Sw::Kbd, Icon::Keyboard, "键盘", kbd_sub),
+        (Sw::Audio, Icon::Speaker, "声音", audio_sub),
+        (Sw::Clip, Icon::Clipboard, "剪贴板", clip_sub),
+    ];
+    for (k, (sw, ic, title, sub_on)) in items.into_iter().enumerate() {
+        let r = quick_tile(k);
+        let on = a.is_on(sw);
+        if a.hover == Hot::Switch(sw) {
+            p.rrect(r.x, r.y, r.w, r.h, 15.0, th.hov);
+        }
+        let col = if on { th.fg } else { th.fg3 };
+        icon(p, ic, r.x + 22.0, r.y + 24.0, 16.0, 1.8, col);
+        if !on {
+            p.circle(r.x + r.w - 15.0, r.y + 15.0, 3.0, th.offline);
+        }
+        p.text_mid(r.x + 14.0, r.y + 56.0, title, &f.card, col);
+        p.text_mid(r.x + 14.0, r.y + 75.0, if on { sub_on } else { "已关闭" }, &f.hint, th.fg3);
+    }
 }
 
-/// 底部一行：版本 + 更新（设计稿 设计\检查更新\settings.html）。
-fn draw_footer(p: &mut Painter, a: &App) {
+fn render_share_fg(p: &mut Painter, a: &App) {
     let th = &a.th;
     let f = &a.fonts;
-    let cy = FOOT_CY;
-    let view = a.upd_view();
-    let ink = if th.dark { hex(0xF2F2F7) } else { hex(0x1C1C1E) };
-    let ink_fg = if th.dark { hex(0x1C1C1E) } else { hex(0xFFFFFF) };
-    let orange = hex(0xFF9F0A);
+    let headers: [(Sw, Icon, &str, &str); 4] = [
+        (Sw::Mouse, Icon::Mouse, "鼠标", "推过屏幕边就过去"),
+        (Sw::Kbd, Icon::Keyboard, "键盘", "打字到对方"),
+        (Sw::Audio, Icon::Speaker, "声音", "两台声音互通"),
+        (Sw::Clip, Icon::Clipboard, "剪贴板", "两边复制粘贴"),
+    ];
+    for (k, (sw, ic, title, sub)) in headers.into_iter().enumerate() {
+        let c = SHARE_CARDS[k];
+        let on = a.is_on(sw);
+        icon(p, ic, c.x + 32.0, c.y + 34.0, 16.0, 1.8, if on { th.fg } else { th.fg3 });
+        p.text_mid(c.x + 58.0, c.y + 26.0, title, &f.card, if on { th.fg } else { th.fg3 });
+        p.text_mid(c.x + 58.0, c.y + 44.0, sub, &f.hint, th.fg3);
+        p.rrect(c.x + 18.0, c.y + 68.0, c.w - 36.0, 1.0, 0.0, th.hair);
+    }
 
-    // 左：kmlink 版本（· 对方版本）（新版标签）
+    // 1) 鼠标速度
+    let m_on = a.is_on(Sw::Mouse);
+    let mc = SHARE_CARDS[0];
+    p.text_mid(mc.x + 18.0, mc.y + 114.0, "移动速度", &f.label, if m_on { th.fg } else { th.fg3 });
+    text_r(p, mc.x + mc.w - 18.0, mc.y + 114.0, "在对方屏幕上", &f.hint, th.fg3);
+    text_r(p, mc.x + mc.w - 18.0, SPEED_TRACK.cy(), &format!("{:.1}×", a.cfg.input.speed.clamp(SPEED_MIN, SPEED_MAX)), &f.step, if m_on { th.fg } else { th.fg3 });
+
+    // 2) 键盘跟随
+    let k_on = a.is_on(Sw::Kbd) && a.cfg.share.mouse;
+    let kc = SHARE_CARDS[1];
+    let khint = if a.cfg.share.mouse { "跟最后用的鼠标" } else { "鼠标已关，靠它过去" };
+    p.text_mid(kc.x + 18.0, FOLLOW_ROW_CY - 9.0, "跟随鼠标", &f.label, if k_on { th.fg } else { th.fg3 });
+    p.text_mid(kc.x + 18.0, FOLLOW_ROW_CY + 10.0, khint, &f.hint, th.fg3);
+
+    // 3) 声音：在哪放 + 音量
+    let a_on = a.is_on(Sw::Audio);
+    let ac = SHARE_CARDS[2];
+    p.text_mid(ac.x + 18.0, AUDIO_SEG.cy() - 9.0, "在哪放", &f.label, if a_on { th.fg } else { th.fg3 });
+    p.text_mid(ac.x + 18.0, AUDIO_SEG.cy() + 10.0, AUDIO_HINTS[a.audio.min(2)], &f.hint, th.fg3);
+    for (k, label) in AUDIO_LABELS.iter().enumerate() {
+        let r = audio_seg(k);
+        let sel = k == a.audio;
+        let col = if sel {
+            th.seg_on_fg
+        } else if a_on {
+            th.fg2
+        } else {
+            th.fg3
+        };
+        text_c(p, r.cx(), r.cy(), label, if sel { &f.btn_b } else { &f.btn }, col);
+    }
+    p.text_mid(ac.x + 18.0, ac.y + 150.0, "音量", &f.label, if a_on { th.fg } else { th.fg3 });
+    text_r(p, ac.x + ac.w - 18.0, ac.y + 150.0, "对方的声音", &f.hint, th.fg3);
+    text_r(p, ac.x + ac.w - 18.0, VOL_TRACK.cy(), &format!("{:.0}%", a.cfg.audio.volume.clamp(0.0, 1.0) * 100.0), &f.step, if a_on { th.fg } else { th.fg3 });
+
+    // 4) 剪贴板：文件 + 复制提示
+    let c_on = a.is_on(Sw::Clip);
+    let cc = SHARE_CARDS[3];
+    p.text_mid(cc.x + 18.0, FILES_ROW_CY - 9.0, "文件", &f.label, if c_on { th.fg } else { th.fg3 });
+    p.text_mid(cc.x + 18.0, FILES_ROW_CY + 10.0, "复制的文件也同步", &f.hint, th.fg3);
+    p.rrect(cc.x + 18.0, (FILES_ROW_CY + NOTIFY_ROW_CY) / 2.0, cc.w - 36.0, 1.0, 0.0, th.hair);
+    p.text_mid(cc.x + 18.0, NOTIFY_ROW_CY - 9.0, "复制提示", &f.label, if c_on { th.fg } else { th.fg3 });
+    p.text_mid(cc.x + 18.0, NOTIFY_ROW_CY + 10.0, "复制后弹提示", &f.hint, th.fg3);
+}
+
+fn render_conn_fg(p: &mut Painter, a: &App) {
+    let th = &a.th;
+    let f = &a.fonts;
+    let l_node = R::new(CONN_STRIP.x + 22.0, CONN_STRIP.y + 28.0, 214.0, 92.0);
+    let r_node = R::new(CONN_STRIP.x + CONN_STRIP.w - 22.0 - 214.0, CONN_STRIP.y + 28.0, 214.0, 92.0);
+    let me_one = a.cfg.me_one();
+    let local_ip = a.ips.first().map(String::as_str).unwrap_or("无局域网地址");
+    let peer_addr = a.cfg.peer.trim();
+    let peer_sub = if peer_addr.is_empty() { "未填对方 IP" } else { peer_addr };
+
+    let nodes = if me_one {
+        [(l_node, "01", "本机", a.local_name(), local_ip, false), (r_node, "02", if a.connected { "已连接" } else { "离线" }, a.peer_name(), peer_sub, !a.connected)]
+    } else {
+        [(l_node, "01", if a.connected { "已连接" } else { "离线" }, a.peer_name(), peer_sub, !a.connected), (r_node, "02", "本机", a.local_name(), local_ip, false)]
+    };
+    let chip_bg = if th.dark { hexa(0xFFFFFF, 0.08) } else { hexa(0x0B0D12, 0.06) };
+    for (r, num, tag, name, ip, off) in nodes {
+        let nb = R::new(r.x + 12.0, r.y + 12.0, 26.0, 19.0);
+        p.rrect(nb.x, nb.y, nb.w, nb.h, 6.0, chip_bg);
+        text_c(p, nb.cx(), nb.cy(), num, &f.res, th.fg2);
+
+        let is_ok = tag == "已连接";
+        let tw = p.measure(&f.tag, tag) + if is_ok { 18.0 } else { 14.0 };
+        let tb = R::new(r.x + r.w - 12.0 - tw, r.y + 12.0, tw, 19.0);
+        p.rrect(tb.x, tb.y, tb.w, tb.h, 6.0, if is_ok { th.emerald.alpha(0.14) } else { chip_bg });
+        if is_ok {
+            p.circle(tb.x + 7.5, tb.cy(), 2.4, th.emerald);
+            p.text_mid(tb.x + 13.0, tb.cy(), tag, &f.tag, th.emerald);
+        } else {
+            text_c(p, tb.cx(), tb.cy(), tag, &f.tag, if off { th.fg3 } else { th.fg2 });
+        }
+        p.text_mid(r.x + 14.0, r.y + 53.0, &name, &f.name, if off { th.fg3 } else { th.fg });
+        p.text_mid(r.x + 14.0, r.y + 73.0, ip, &f.res, th.fg3);
+    }
+
+    // 中间连线状态
+    let (mcx, mcy) = (CONN_STRIP.cx(), l_node.cy());
+    if !a.connected {
+        let (x0, x1) = (l_node.x + l_node.w + 10.0, r_node.x - 10.0);
+        let n = ((x1 - x0) / 7.0).floor().max(1.0) as i32;
+        let step = (x1 - x0) / n as f32;
+        for i in 0..=n {
+            let x = x0 + step * i as f32;
+            if (x - mcx).abs() > 20.0 {
+                p.circle(x, mcy, 1.3, th.offline);
+            }
+        }
+    }
+    icon(p, Icon::Link, mcx, mcy, 15.5, 2.0, if a.connected { hex(0xFFFFFF) } else { th.fg3 });
+    text_c(p, mcx, mcy + 28.0, if a.connected { "局域网直连" } else { "等待连接" }, &f.hint, if a.connected { th.emerald } else { th.fg3 });
+
+    // 配对卡片三行
+    for i in 1..3 {
+        p.rrect(CONN_CARD.x + 18.0, CONN_ROW0 + CONN_ROW_H * i as f32, CONN_CARD.w - 36.0, 1.0, 0.0, th.hair);
+    }
+    // Row 0: 对方 IP
+    let r0cy = CONN_ROW0 + CONN_ROW_H * 0.5;
+    p.text_mid(CONN_CARD.x + 20.0, r0cy - 9.0, "对方 IP", &f.label, th.fg);
+    p.text_mid(CONN_CARD.x + 20.0, r0cy + 10.0, a.err_ip.unwrap_or("填一台即可"), &f.hint, if a.err_ip.is_some() { th.red } else { th.fg3 });
+    let editing_ip = a.edit == Some(Field::Ip);
+    if editing_ip || a.err_ip.is_some() {
+        let c = if a.err_ip.is_some() { th.red } else { th.emerald };
+        if editing_ip {
+            p.rrect(IP_BOX.x, IP_BOX.y, IP_BOX.w, IP_BOX.h, 9.0, th.edit_bg);
+        }
+        p.ring(IP_BOX.x, IP_BOX.y, IP_BOX.w, IP_BOX.h, 9.0, 0.0, 1.5, c);
+    }
+    if !editing_ip {
+        let v = a.draft_ip.clone().unwrap_or_else(|| a.cfg.peer.trim().to_string());
+        if v.is_empty() {
+            p.text_mid(IP_BOX.x + 10.0, IP_BOX.cy(), "未填", &f.hint, th.fg3);
+        } else {
+            p.text_mid(IP_BOX.x + 10.0, IP_BOX.cy(), &v, &f.mono, th.fg);
+        }
+    }
+
+    // Row 1: 配对密钥
+    let r1cy = CONN_ROW0 + CONN_ROW_H * 1.5;
+    p.text_mid(CONN_CARD.x + 20.0, r1cy - 9.0, "配对密钥", &f.label, th.fg);
+    p.text_mid(CONN_CARD.x + 20.0, r1cy + 10.0, a.err_key.unwrap_or("两台须相同"), &f.hint, if a.err_key.is_some() { th.red } else { th.fg3 });
+    let editing_key = a.edit == Some(Field::Key);
+    if editing_key || a.err_key.is_some() {
+        let c = if a.err_key.is_some() { th.red } else { th.emerald };
+        if editing_key {
+            p.rrect(KEY_BOX.x, KEY_BOX.y, KEY_BOX.w, KEY_BOX.h, 9.0, th.edit_bg);
+        }
+        p.ring(KEY_BOX.x, KEY_BOX.y, KEY_BOX.w, KEY_BOX.h, 9.0, 0.0, 1.5, c);
+    }
+    if !editing_key {
+        let v = a.draft_key.clone().unwrap_or_else(|| a.cfg.key.clone());
+        p.text_mid(KEY_BOX.x + 10.0, KEY_BOX.cy(), &short_key(&v), &f.mono, th.fg);
+    }
+    for (r, h, ic) in [(COPY_KEY, Hot::CopyKey, Icon::Copy), (NEW_KEY, Hot::NewKey, Icon::Refresh)] {
+        if a.hover == h || (h == Hot::NewKey && a.popover) {
+            p.rrect(r.x, r.y, r.w, r.h, 9.0, th.hov);
+        }
+        if a.copied_now(h) {
+            icon(p, Icon::Check, r.cx(), r.cy(), 14.5, 2.2, th.emerald);
+        } else {
+            icon(p, ic, r.cx(), r.cy(), 14.5, 1.85, th.fg2);
+        }
+    }
+
+    // Row 2: 本机 IP
+    let r2cy = CONN_ROW0 + CONN_ROW_H * 2.5;
+    p.text_mid(CONN_CARD.x + 20.0, r2cy - 9.0, "本机 IP", &f.label, th.fg);
+    p.text_mid(CONN_CARD.x + 20.0, r2cy + 10.0, "局域网地址", &f.hint, th.fg3);
+    match a.ips.first() {
+        Some(ip) => {
+            text_r(p, COPY_IP.x - 10.0, r2cy, ip, &f.mono, th.fg2);
+            if a.hover == Hot::CopyIp {
+                p.rrect(COPY_IP.x, COPY_IP.y, COPY_IP.w, COPY_IP.h, 9.0, th.hov);
+            }
+            if a.copied_now(Hot::CopyIp) {
+                icon(p, Icon::Check, COPY_IP.x + 15.0, COPY_IP.cy(), 13.0, 2.2, th.emerald);
+                p.text_mid(COPY_IP.x + 25.0, COPY_IP.cy(), "已复", &f.btn, th.emerald);
+            } else {
+                icon(p, Icon::Copy, COPY_IP.x + 15.0, COPY_IP.cy(), 12.5, 1.85, th.fg2);
+                p.text_mid(COPY_IP.x + 25.0, COPY_IP.cy(), "复制", &f.btn, th.fg);
+            }
+        }
+        None => text_r(p, CTL_R, r2cy, "无", &f.hint, th.fg3),
+    }
+}
+
+fn render_general_fg(p: &mut Painter, a: &App) {
+    let th = &a.th;
+    let f = &a.fonts;
+    // Row 0: 开机自启
+    let r0cy = GEN_ROW0 + GEN_ROW_H * 0.5;
+    p.text_mid(GEN_CARD.x + 20.0, r0cy - 9.0, "开机自启", &f.label, th.fg);
+    p.text_mid(GEN_CARD.x + 20.0, r0cy + 10.0, "登录后台待命", &f.hint, th.fg3);
+    p.rrect(GEN_CARD.x + 18.0, GEN_ROW0 + GEN_ROW_H, GEN_CARD.w - 36.0, 1.0, 0.0, th.hair);
+
+    // Row 1: 暂停热键
+    let r1cy = GEN_ROW0 + GEN_ROW_H * 1.5;
+    let bad = a.hk_bad.is_some_and(|t| ms_since(t) < FLASH_MS);
+    let (hint, hc) = if bad {
+        ("只能用功能键", th.red)
+    } else if a.hk_capture {
+        ("按功能键，Esc 取消", th.emerald)
+    } else {
+        ("暂停跨屏，再按恢复", th.fg3)
+    };
+    p.text_mid(GEN_CARD.x + 20.0, r1cy - 9.0, "暂停热键", &f.label, th.fg);
+    p.text_mid(GEN_CARD.x + 20.0, r1cy + 10.0, hint, &f.hint, hc);
+    let k = hotkey_rect(a);
+    if a.hover == Hot::Hotkey {
+        p.rrect(k.x, k.y, k.w, k.h, 9.0, th.hov);
+    }
+    if a.hk_capture {
+        p.ring(k.x, k.y, k.w, k.h, 9.0, 0.0, 1.4, th.emerald);
+        text_c(p, k.cx(), k.cy(), "按下新键", &f.btn_b, th.emerald);
+    } else {
+        text_c(p, k.cx(), k.cy(), &hotkey_name(a.cfg.input.hotkey_vk), &f.mono, th.fg);
+    }
+
+    // 版本与更新卡片
+    icon(p, Icon::Brand, VER_CARD.x + 38.0, FOOT_CY, 19.0, 2.0, th.fg);
+    let view = a.upd_view();
     let shown = match &view {
         UpdView::Done(v) if !v.is_empty() => v.clone(),
         _ => a.upd.app.clone(),
     };
     let shown = if shown.is_empty() { crate::update::VERSION.to_string() } else { shown };
-    let mut x = CX + 20.0;
-    x += p.text_mid(x, cy, "kmlink", &f.foot_b, th.fg2) + 5.0;
-    let mut ver = shown;
-    if matches!(view, UpdView::AvailSolo(_)) && !a.upd.peer_app.is_empty() {
-        ver = format!("{ver} · 对方 {}", a.upd.peer_app);
-    }
-    x += p.text_mid(x, cy, &ver, &f.foot, th.mutd) + 10.0;
+    let vx = VER_CARD.x + 70.0;
+    let bw = p.text_mid(vx, FOOT_CY - 9.0, "kmlink", &f.card, th.fg);
+    let ver_str = if matches!(view, UpdView::AvailSolo(_)) && !a.upd.peer_app.is_empty() {
+        format!("v{shown} · 对方 v{}", a.upd.peer_app)
+    } else {
+        format!("v{shown}")
+    };
+    let vw = p.text_mid(vx + bw + 8.0, FOOT_CY - 9.0, &ver_str, &f.mono, th.fg3);
     if let UpdView::Avail(v) | UpdView::AvailSolo(v) = &view {
         let t = format!("新版 {v}");
-        let w = 6.0 + 10.0 + 4.0 + p.measure(&f.upchip, &t) + 8.0;
-        let (bg, fg) = if th.dark { (hexa(0x30D158, 0.18), hex(0x30D158)) } else { (hexa(0x34C759, 0.14), hex(0x248A3D)) };
-        p.rrect(x, cy - 11.0, w, 22.0, 7.0, bg);
-        arrow_up(p, x + 11.0, cy, 9.0, fg);
-        p.text_mid(x + 20.0, cy, &t, &f.upchip, fg);
+        let cw = p.measure(&f.tag, &t) + 14.0;
+        let cx = vx + bw + 8.0 + vw + 10.0;
+        p.rrect(cx, FOOT_CY - 18.0, cw, 18.0, 6.0, th.emerald.alpha(0.16));
+        text_c(p, cx + cw / 2.0, FOOT_CY - 9.0, &t, &f.tag, th.emerald);
     }
-
-    // 右：按钮 / 状态
-    let mut right = CTL_R;
-    if let Some((r, t, is_ink)) = a.upd_button() {
-        let hov = a.hover == Hot::Upd;
-        if is_ink {
-            p.rrect(r.x, r.y, r.w, r.h, 14.0, if hov { ink.lerp(th.bg, 0.15) } else { ink });
-            text_c(p, r.cx(), r.cy(), t, &f.fbtn_ink, ink_fg);
-        } else {
-            glass(p, th, r, 14.0);
-            if hov {
-                p.rrect(r.x, r.y, r.w, r.h, 14.0, th.hov);
-            }
-            text_c(p, r.cx(), r.cy(), t, &f.fbtn, th.fg);
-        }
-        right = r.x - 10.0;
-    }
-    let spin = |p: &mut Painter, rx: f32| {
-        let a0 = a.spin0.elapsed().as_secs_f32() * std::f32::consts::TAU * 1.2;
-        p.stroke(&[Seg::Arc(rx, cy, 5.5, a0, a0 + 4.2)], 1.6, th.mutd);
-    };
-    match &view {
-        UpdView::Checking | UpdView::Restarting => {
-            let t = if view == UpdView::Checking { "正在检查…" } else { "正在重启…" };
-            let w = p.measure(&f.foot, t);
-            p.text_mid(right - w, cy, t, &f.foot, th.mutd);
-            spin(p, right - w - 12.0);
-        }
-        UpdView::Latest | UpdView::Done(_) => {
-            let t = match &view {
-                UpdView::Done(v) => format!("已更新到 {v}"),
-                _ => "已是最新".to_string(),
-            };
-            let w = p.measure(&f.foot, &t);
-            p.text_mid(right - w, cy, &t, &f.foot, th.fg2);
-            icon(p, Icon::Check, right - w - 13.0, cy, 14.0, 2.4, th.green);
-        }
-        UpdView::AvailSolo(_) => text_r(p, right, cy, "对方需手动更新", &f.foot, th.mutd),
-        UpdView::Down(pct) => {
-            let bar = R::new(right - 120.0, cy - 2.0, 120.0, 4.0);
-            p.rrect(bar.x, bar.y, bar.w, bar.h, 2.0, th.fill);
-            let fw = (bar.w * (*pct as f32 / 100.0)).max(4.0);
-            p.rrect(bar.x, bar.y, fw, bar.h, 2.0, th.green);
-            text_r(p, bar.x - 10.0, cy, &format!("正在更新 {pct}%"), &f.foot, th.fg2);
-        }
+    let sub_t = match &view {
+        UpdView::None => "后台程序未运行".to_string(),
+        UpdView::Idle => "点击检查新版本".to_string(),
+        UpdView::Checking => "正在检查…".to_string(),
+        UpdView::Latest => "已是最新".to_string(),
+        UpdView::Avail(_) => "可一键同步更新两台".to_string(),
+        UpdView::AvailSolo(_) => "对方需手动更新".to_string(),
+        UpdView::Down(pct) => format!("正在更新 {pct}%"),
+        UpdView::Restarting => "正在重启…".to_string(),
+        UpdView::Done(v) => format!("已更新到 {v}"),
         UpdView::Failed(e) => {
-            // 括号里的细节（哪一步连不上）不上界面
             let e = e.split('（').next().unwrap_or("").trim();
-            let t = if e.is_empty() { "更新失败".to_string() } else { format!("更新失败 · {e}") };
-            let w = p.measure(&f.foot, &t);
-            p.text_mid(right - w, cy, &t, &f.foot, th.fg2);
-            p.circle(right - w - 9.0, cy, 3.5, orange);
+            if e.is_empty() { "更新失败".into() } else { format!("更新失败 · {e}") }
         }
-        _ => {}
+    };
+    p.text_mid(vx, FOOT_CY + 11.0, &sub_t, &f.hint, if matches!(view, UpdView::Failed(_)) { th.amber } else { th.fg3 });
+
+    if let Some((ur, t, primary)) = a.upd_button() {
+        if a.hover == Hot::Upd && !primary {
+            p.rrect(ur.x, ur.y, ur.w, ur.h, 10.0, th.hov);
+        }
+        text_c(p, ur.cx(), ur.cy(), t, if primary { &f.btn_b } else { &f.btn }, if primary { hex(0xFFFFFF) } else { th.fg });
+    } else if matches!(view, UpdView::Checking | UpdView::Restarting) {
+        let a0 = a.spin0.elapsed().as_secs_f32() * std::f32::consts::TAU * 1.2;
+        p.stroke(&[Seg::Arc(CTL_R - 10.0, FOOT_CY, 6.5, a0, a0 + 4.2)], 1.7, th.fg3);
+    } else if matches!(view, UpdView::Latest | UpdView::Done(_)) {
+        icon(p, Icon::Check, CTL_R - 10.0, FOOT_CY, 15.0, 2.2, th.emerald);
     }
-}
 
-/// 向上的小箭头（新版标签里），中心 (cx, cy)，高 h。
-fn arrow_up(p: &mut Painter, cx: f32, cy: f32, h: f32, c: Rgba) {
-    let t = cy - h / 2.0;
-    let b = cy + h / 2.0;
-    p.stroke(&[Seg::Line(cx, b, cx, t + 1.0), Seg::Line(cx - 3.5, t + 3.5, cx, t), Seg::Line(cx + 3.5, t + 3.5, cx, t)], 1.6, c);
+    // 底部安静技术注脚
+    p.text_mid(CX + 4.0, CLIENT_H - 20.0, "ChaCha20-Poly1305 端到端加密 · 局域网直连", &f.hint, th.fg3);
+    text_r(p, CX + CW - 4.0, CLIENT_H - 20.0, "Windows · PerMonitorV2", &f.res, th.fg3);
 }
 
 // ---------------------------------------------------------------------------
-// 数据来源
+// 数据来源与系统交互
 // ---------------------------------------------------------------------------
 
-/// 本机显示器 + 每块的 DPI（EnumDisplayMonitors + GetDpiForMonitor）。
 fn local_monitors() -> Vec<Mon> {
     unsafe extern "system" fn cb(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
         unsafe {
@@ -2527,7 +2294,6 @@ fn placeholder_peer() -> Vec<Mon> {
     vec![Mon { r: Rect::new(0, 0, 1920, 1080), dpi: None, primary: true }]
 }
 
-/// 进程还在不在（主程序以管理员身份运行时打不开也算在）。
 fn pid_alive(pid: u32) -> bool {
     use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     if pid == 0 {
@@ -2539,15 +2305,13 @@ fn pid_alive(pid: u32) -> bool {
                 let mut code = 0u32;
                 let ok = GetExitCodeProcess(h, &mut code).is_ok();
                 let _ = CloseHandle(h);
-                !ok || code == 259 // STILL_ACTIVE
+                !ok || code == 259
             }
             Err(e) => e.code() == E_ACCESSDENIED,
         }
     }
 }
 
-/// 读 status.json：(已连接, 对方名字)。主程序的互斥量还在、且写文件的 pid 还活着才算已连接
-/// （主程序异常退出留下的旧文件 + pid 被别的进程复用时，单看 pid 会误报）。
 fn read_status() -> (bool, String) {
     let Ok(s) = std::fs::read_to_string(config::dir().join("status.json")) else { return (false, String::new()) };
     match parse_status(&s) {
@@ -2556,7 +2320,6 @@ fn read_status() -> (bool, String) {
     }
 }
 
-/// 原子写一个小文件（先写临时文件再改名）。
 fn write_atomic(name: &str, body: &str) -> std::io::Result<()> {
     let dir = config::dir();
     std::fs::create_dir_all(&dir)?;
@@ -2569,7 +2332,6 @@ fn write_atomic(name: &str, body: &str) -> std::io::Result<()> {
     r
 }
 
-/// 改对方的名字：写 rename_peer.json，主程序取走后发给对方。
 fn write_rename_peer(name: &str) -> bool {
     let body = serde_json::json!({ "name": name, "t": config::now_ms() }).to_string();
     match write_atomic("rename_peer.json", &body) {
@@ -2581,7 +2343,6 @@ fn write_rename_peer(name: &str) -> bool {
     }
 }
 
-/// 读 peer.json；带 DPI 的新格式解析不了时退回老的读法（只有名字和显示器）。
 fn read_peer() -> Option<(String, Vec<Mon>)> {
     if let Some(p) = std::fs::read_to_string(config::peer_desk_path()).ok().and_then(|s| parse_peer(&s)) {
         return Some(p);
@@ -2599,7 +2360,6 @@ fn cfg_mtime() -> Option<SystemTime> {
     std::fs::metadata(config::path()).and_then(|m| m.modified()).ok()
 }
 
-/// 本机局域网 IPv4：已连接的非回环网卡上的单播地址，过滤见 usable_lan_ip；有默认网关的网卡排前面。
 fn lan_ips() -> Vec<String> {
     use windows::Win32::NetworkManagement::IpHelper::{
         GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GET_ADAPTERS_ADDRESSES_FLAGS,
@@ -2615,7 +2375,6 @@ fn lan_ips() -> Vec<String> {
     let mut found: Vec<(Ipv4Addr, bool)> = Vec::new();
     let mut size: u32 = 16 * 1024;
     for _ in 0..4 {
-        // u64 保证 8 字节对齐
         let mut buf = vec![0u64; (size as usize).div_ceil(8).max(1)];
         let p = buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
         let r = unsafe { GetAdaptersAddresses(AF_INET.0 as u32, flags, None, Some(p), &mut size) };
@@ -2649,18 +2408,17 @@ fn lan_ips() -> Vec<String> {
         }
         break;
     }
-    found.sort_by_key(|(_, gw)| !*gw); // 稳定排序：有网关的在前
+    found.sort_by_key(|(_, gw)| !*gw);
     found.into_iter().map(|(ip, _)| ip.to_string()).collect()
 }
 
 // ---------------------------------------------------------------------------
-// 窗口
+// 窗口与消息循环
 // ---------------------------------------------------------------------------
 
 const MAIN_CLASS: PCWSTR = w!("kmlink_settings");
 const EDIT_IDS: [i32; 3] = [201, 202, 203];
 
-// 样式位 / 消息（部分常量在未启用的 feature 里，直接写数值）
 const ES_AUTOHSCROLL: u32 = 0x80;
 const EM_GETSEL: u32 = 0xB0;
 const EM_SETSEL: u32 = 0xB1;
@@ -2669,6 +2427,7 @@ const EM_SETMARGINS: u32 = 0xD3;
 const EN_CHANGE: u32 = 0x300;
 const EN_KILLFOCUS: u32 = 0x200;
 const HTCLIENT: usize = 1;
+const HTCAPTION: isize = 2;
 const CF_UNICODETEXT: u32 = 13;
 const SIZE_MINIMIZED: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -2699,7 +2458,6 @@ fn invalidate(hwnd: HWND) {
     }
 }
 
-/// 状态变了：摆好输入框、重画。不能在借用 APP 时调用。
 fn refresh() {
     sync_edits();
     if let Some(h) = with_app(|a| a.hwnd) {
@@ -2708,7 +2466,6 @@ fn refresh() {
     ensure_anim();
 }
 
-/// 有动画就开 16ms 的计时器。
 fn ensure_anim() {
     if let Some((h, true)) = with_app(|a| (a.hwnd, a.animating())) {
         unsafe {
@@ -2717,7 +2474,6 @@ fn ensure_anim() {
     }
 }
 
-/// 输入框该放哪（物理像素），None = 隐藏。
 fn edit_rect(a: &App, sc: &Scene, slot: usize) -> Option<(i32, i32, i32, i32)> {
     let f = a.edit?;
     if f.slot() != slot {
@@ -2728,7 +2484,7 @@ fn edit_rect(a: &App, sc: &Scene, slot: usize) -> Option<(i32, i32, i32, i32)> {
         Field::Key => (R::new(KEY_BOX.x + 10.0, KEY_BOX.cy(), KEY_BOX.w - 20.0, 0.0), &a.fonts.mono),
         Field::LocalName | Field::PeerName => {
             let b = sc.namebox?;
-            (R::new(b.x + 8.0, b.cy(), b.w - 16.0, 0.0), &a.fonts.name)
+            (R::new(b.x + 6.0, b.cy(), b.w - 12.0, 0.0), &a.fonts.name)
         }
     };
     let s = a.s;
@@ -2761,7 +2517,6 @@ fn sync_edits() {
                     let _ = MoveWindow(h, x, y, w, hh, true);
                     let _ = ShowWindow(h, SW_SHOW);
                     if resized {
-                        // 变宽后把横向滚动复位（先选到开头再还原选区），不然字会被卷走一截
                         let r = SendMessageW(h, EM_GETSEL, None, None).0 as u32;
                         let (s0, s1) = (r & 0xFFFF, r >> 16);
                         SendMessageW(h, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(0)));
@@ -2776,10 +2531,8 @@ fn sync_edits() {
     }
 }
 
-/// 已有设置窗口：提到前面，返回 true（本进程该退出）。已有的那个以管理员身份运行时也算。
 fn already_running() -> bool {
-    // 调试截图（KMLINK_UPD）：不管已开着的设置窗口
-    if std::env::var_os("KMLINK_UPD").is_some() {
+    if std::env::var_os("KMLINK_UPD").is_some() || std::env::var_os("KMLINK_DEMO").is_some() {
         return false;
     }
     if !sys::already_running(w!("Local\\kmlink-settings"), false) {
@@ -2794,7 +2547,6 @@ fn already_running() -> bool {
     }
 }
 
-/// DwmSetWindowAttribute（运行时取函数，不额外链接 dwmapi）。
 fn dwm_set(hwnd: HWND, attr: u32, val: u32) {
     type F = unsafe extern "system" fn(HWND, u32, *const core::ffi::c_void, u32) -> i32;
     unsafe {
@@ -2806,17 +2558,15 @@ fn dwm_set(hwnd: HWND, attr: u32, val: u32) {
     }
 }
 
-/// 标题栏跟主题：深色模式开关 + 标题栏底色 = 舞台顶色 + 标题文字色。
-fn apply_caption(hwnd: HWND, th: &Theme) {
+/// 应用 Windows 11 原生圆角与深色模式边框属性（无原生标题栏）。
+fn apply_dwm_frame(hwnd: HWND, th: &Theme) {
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    const DWMWA_CAPTION_COLOR: u32 = 35;
-    const DWMWA_TEXT_COLOR: u32 = 36;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
     dwm_set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, th.dark as u32);
-    dwm_set(hwnd, DWMWA_CAPTION_COLOR, th.stage_top.colorref().0);
-    dwm_set(hwnd, DWMWA_TEXT_COLOR, th.fg.colorref().0);
+    dwm_set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
 }
 
-/// 窗口图标（设计稿里的绿色小方块），边长 px。
 fn app_icon(px: i32) -> Option<HICON> {
     use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS};
     let n = px.max(8) as usize;
@@ -2830,7 +2580,7 @@ fn app_icon(px: i32) -> Option<HICON> {
             let ring = cov(ui::sd_rrect(fx, fy, 5.5, 7.0, 2.5, 2.5, 1.0).abs() - 0.65);
             let fill = cov(ui::sd_rrect(fx, fy, 10.75, 8.75, 2.25, 2.25, 1.0));
             let wht = ring.max(fill);
-            let c = hex(0x34C759).lerp(hex(0xFFFFFF), wht);
+            let c = hex(0x059669).lerp(hex(0xFFFFFF), wht);
             let q = |v: f32| (v * 255.0 + 0.5) as u32;
             argb[y * n + x] = q(bg) << 24 | q(c.r) << 16 | q(c.g) << 8 | q(c.b);
         }
@@ -2869,7 +2619,6 @@ pub fn run() {
     if already_running() {
         return;
     }
-    // 配置：缺失就新建；解析失败由 load_or_create 备份并保留密钥，不会悄悄换钥
     let (cfg, _) = Config::load_or_create();
     let mut layout = cfg.layout.layout;
     layout.scale = sanitize_scale(layout.scale);
@@ -2895,7 +2644,7 @@ pub fn run() {
             crate::log!("设置窗口：注册窗口类失败");
             return;
         }
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
         let title = sys::wide("kmlink");
         let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -2904,8 +2653,8 @@ pub fn run() {
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            820,
-            600,
+            760,
+            500,
             None,
             None,
             Some(hinst),
@@ -2922,7 +2671,7 @@ pub fn run() {
             d => d,
         };
         let s = dpi as f32 / 96.0;
-        apply_caption(hwnd, &th);
+        apply_dwm_frame(hwnd, &th);
         let icons = [app_icon((16.0 * s).round() as i32), app_icon((32.0 * s).round() as i32)];
         for (i, ic) in icons.iter().enumerate() {
             if let Some(ic) = ic {
@@ -2930,7 +2679,6 @@ pub fn run() {
             }
         }
 
-        // 输入框：borderless EDIT，平时隐藏
         let mut edits = [HWND::default(); 3];
         for (i, id) in EDIT_IDS.iter().enumerate() {
             match CreateWindowExW(
@@ -2963,11 +2711,9 @@ pub fn run() {
             SendMessageW(*h, WM_SETFONT, Some(WPARAM(f.h.0 as usize)), Some(LPARAM(0)));
         }
         let mine = local_monitors();
-        // 开机自启以注册表为准（主程序没在跑时 config 里的值可能没生效）
         let sw = App::sw_from(&cfg, sys::autostart_get().is_some());
         let audio = audio_seg_index(&cfg);
-        // 第一次（还没填对方 IP）先到连接页；KMLINK_PAGE=mouse|kbd|audio|clip|general|conn 调试截图用
-        let first = if cfg.peer.trim().is_empty() { Page::Conn } else { Page::Mouse };
+        let first = if cfg.peer.trim().is_empty() { Page::Conn } else { Page::Space };
         let page = std::env::var("KMLINK_PAGE").ok().and_then(|v| Page::from_env(&v)).unwrap_or(first);
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
@@ -2976,11 +2722,12 @@ pub fn run() {
                 th,
                 fonts,
                 surf: None,
+                bg_cache: None,
                 mdc: CreateCompatibleDC(None),
                 edits,
                 edit_pos: [None; 3],
-                brush_fill: CreateSolidBrush(th.fill.colorref()),
-                brush_card: CreateSolidBrush(th.card.colorref()),
+                brush_fill: CreateSolidBrush(th.edit_bg.colorref()),
+                brush_name: CreateSolidBrush(th.edit_name_bg.colorref()),
                 cfg_mtime: cfg_mtime(),
                 cfg,
                 mine,
@@ -3031,7 +2778,6 @@ pub fn run() {
         });
         poll();
 
-        // 窗口大小：客户区 820 x 568 按 DPI 缩放，居中到所在显示器的工作区
         let mut rc = RECT { left: 0, top: 0, right: scale_px(CLIENT_W, s), bottom: scale_px(CLIENT_H, s) };
         let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), dpi);
         let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
@@ -3054,7 +2800,6 @@ pub fn run() {
             if r == 0 || r == -1 {
                 break;
             }
-            // F10 等按键来的是 WM_SYSKEYDOWN（录暂停热键时也要收）
             if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) && on_key(msg.hwnd, msg.wParam.0 as u16) {
                 continue;
             }
@@ -3065,7 +2810,7 @@ pub fn run() {
         if let Some(app) = APP.with(|a| a.borrow_mut().take()) {
             let _ = DeleteDC(app.mdc);
             let _ = DeleteObject(app.brush_fill.into());
-            let _ = DeleteObject(app.brush_card.into());
+            let _ = DeleteObject(app.brush_name.into());
         }
         for ic in icons.into_iter().flatten() {
             let _ = DestroyIcon(ic);
@@ -3073,14 +2818,25 @@ pub fn run() {
     }
 }
 
-/// KMLINK_UI：直接呈现某个状态（调试截图用）。
 fn debug_state() {
+    if std::env::var_os("KMLINK_DEMO").is_some() {
+        with_app(|a| {
+            a.connected = true;
+            a.daemon = true;
+            a.status_name = "机械革命".into();
+            a.peer_known = true;
+            a.peer = vec![Mon { r: Rect::new(0, 0, 2560, 1600), dpi: Some(144), primary: true }];
+            if a.cfg.peer.trim().is_empty() {
+                a.cfg.peer = "192.168.1.118".into();
+            }
+            a.layout = Layout { side: Side::Left, offset: 416, scale: 1.0 };
+        });
+    }
     let Ok(v) = std::env::var("KMLINK_UI") else { return };
-    // 这些状态在鼠标页（舞台），换新密钥确认框在连接页
     let page = match v.as_str() {
         "popover" => Page::Conn,
         "hotkey" | "hotkey-bad" => Page::General,
-        _ => Page::Mouse,
+        _ => Page::Space,
     };
     with_app(|a| {
         a.page = page;
@@ -3115,14 +2871,13 @@ fn debug_state() {
                 let g = a.layout_pos(&Layout { side: Side::Left, offset: 0, scale: a.layout.scale });
                 let view = a.fit_view(a.layout_pos(&a.layout));
                 let pos = (g.0 + 190.0, g.1 - 130.0);
-                // m0 = NaN：鼠标移动不改它（截图期间保持这个画面）
                 a.drag = Some(Drag { m0: (f32::NAN, f32::NAN), p0: pos, pos, view, active: true });
             });
         }
         "edit" => {
             activate(Field::LocalName);
             if let Some(h) = with_app(|a| a.edits[2]) {
-                set_text(h, "书房台式");
+                set_text(h, "工位电脑");
                 unsafe {
                     SendMessageW(h, EM_SETSEL, Some(WPARAM(4)), Some(LPARAM(4)));
                 }
@@ -3132,11 +2887,9 @@ fn debug_state() {
     }
 }
 
-/// 输入框里的按键：回车提交、Esc 取消、Tab 换框、Ctrl+A 全选。处理了返回 true（不再分发）。
 fn on_key(target: HWND, vk: u16) -> bool {
     let Some((main, edits, editing, popover)) = with_app(|a| (a.hwnd, a.edits, a.edit, a.popover)) else { return false };
     let slot = edits.iter().position(|h| *h == target);
-    // 录暂停热键：Esc 取消；能用的键就存（主程序约 1 秒内重新读配置后生效），别的键灰字变红
     if slot.is_none() && target == main && with_app(|a| a.hk_capture) == Some(true) {
         let vk = vk as u32;
         if vk == VK_ESCAPE.0 as u32 {
@@ -3148,7 +2901,6 @@ fn on_key(target: HWND, vk: u16) -> bool {
             });
             write_cfg(|c| c.input.hotkey_vk = vk);
         } else if !matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
-            // 单按修饰键不算按错
             with_app(|a| a.hk_bad = Some(Instant::now()));
         }
         refresh();
@@ -3161,7 +2913,7 @@ fn on_key(target: HWND, vk: u16) -> bool {
                 refresh();
                 return true;
             }
-            if vk == VK_TAB.0 {
+            if vk == VK_TAB.0 && with_app(|a| a.page == Page::Conn) == Some(true) {
                 activate(Field::Ip);
                 return true;
             }
@@ -3180,7 +2932,6 @@ fn on_key(target: HWND, vk: u16) -> bool {
         }
         if vk == VK_TAB.0 {
             match f {
-                // 只有两个框：Tab / Shift+Tab 都是在两者之间来回
                 Field::Ip => activate(Field::Key),
                 Field::Key => activate(Field::Ip),
                 _ => finish(f, true, false),
@@ -3195,7 +2946,6 @@ fn on_key(target: HWND, vk: u16) -> bool {
     false
 }
 
-/// 打开某个输入框（先把正在编辑的那个提交掉）。
 fn activate(f: Field) {
     if let Some(cur) = with_app(|a| a.edit).flatten() {
         if cur == f {
@@ -3233,7 +2983,6 @@ fn activate(f: Field) {
     }
 }
 
-/// 写配置（加锁读-改-写，只动自己的字段）。
 fn write_cfg(f: impl FnOnce(&mut Config)) -> bool {
     let Some(fallback) = with_app(|a| a.cfg.clone()) else { return false };
     match config::update(&fallback, f) {
@@ -3257,7 +3006,6 @@ enum Outcome {
     Rename(String),
 }
 
-/// 结束编辑。commit：提交（否则取消）；enter：回车提交（不对就留在框里改）。
 fn finish(f: Field, commit: bool, enter: bool) {
     let Some((h, main, ips)) = with_app(|a| (a.edits[f.slot()], a.hwnd, a.ips.clone())) else { return };
     let text = get_text(h);
@@ -3265,7 +3013,6 @@ fn finish(f: Field, commit: bool, enter: bool) {
         if a.edit != Some(f) {
             return None;
         }
-        // 没改过的框提交时什么都不写（不合法的草稿照旧留着红字）
         let unchanged = edit_unchanged(f, &text, &a.edit_orig);
         let out = if !commit {
             match f {
@@ -3325,18 +3072,10 @@ fn finish(f: Field, commit: bool, enter: bool) {
                 }
                 Field::LocalName | Field::PeerName => match clean_name(&text) {
                     Some(n) if f == Field::LocalName => {
-                        if unchanged || n == a.local_name() {
-                            Outcome::Done
-                        } else {
-                            Outcome::SetName(n)
-                        }
+                        if unchanged || n == a.local_name() { Outcome::Done } else { Outcome::SetName(n) }
                     }
                     Some(n) => {
-                        if !a.connected || unchanged || n == a.peer_name() {
-                            Outcome::Done
-                        } else {
-                            Outcome::Rename(n)
-                        }
+                        if !a.connected || unchanged || n == a.peer_name() { Outcome::Done } else { Outcome::Rename(n) }
                     }
                     None if enter => {
                         a.err_name = true;
@@ -3384,7 +3123,6 @@ fn finish(f: Field, commit: bool, enter: bool) {
             }
         }
     }
-    // 先把焦点交回主窗口（此时 a.edit 已清空，EN_KILLFOCUS 不会再提交一次），再隐藏
     unsafe {
         if windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == h {
             let _ = SetFocus(Some(main));
@@ -3393,16 +3131,17 @@ fn finish(f: Field, commit: bool, enter: bool) {
     refresh();
 }
 
-/// 每 500ms：连接状态、对方屏幕、配置文件。
 fn poll() {
+    if std::env::var_os("KMLINK_DEMO").is_some() {
+        return;
+    }
     let (connected, status_name) = read_status();
     let mut daemon = sys::daemon_running();
     let mut upd = if daemon { config::load_status().unwrap_or_default() } else { config::StatusFile::default() };
-    // 调试截图：KMLINK_UPD=状态[:版本或进度或原因]，如 avail:0.2.0、solo:0.2.0、down:45、fail:连不上 GitHub
     if let Ok(v) = std::env::var("KMLINK_UPD") {
         let (k, arg) = v.split_once(':').unwrap_or((v.as_str(), ""));
         daemon = true;
-        upd.app = "0.1.1".into();
+        upd.app = crate::update::VERSION.into();
         upd.peer_app = "0.1.0".into();
         upd.peer_upd = k != "solo";
         upd.upd = if k == "solo" {
@@ -3420,7 +3159,6 @@ fn poll() {
     }
     let peer = read_peer();
     let mt = cfg_mtime();
-    // 拖动 / 落位动画中先不重新读入（也不记下新的修改时间），结束后第一次轮询再读，免得丢掉对方改的排布
     let reload = with_app(|a| a.cfg_mtime != mt && a.drag.is_none() && a.drop.is_none()).unwrap_or(false);
     let new_cfg = if reload { Config::load() } else { None };
     let r = with_app(|a| {
@@ -3436,7 +3174,7 @@ fn poll() {
         }
         let pause_changed = was_paused != a.paused;
         if upd.upd != a.upd.upd {
-            a.upd_click = None; // 主程序已经接手（状态变了）
+            a.upd_click = None;
         }
         a.upd = upd;
         let upd_changed = upd_before != (a.daemon, a.upd.clone(), a.upd_view());
@@ -3467,10 +3205,8 @@ fn poll() {
                 for (i, s) in [Sw::Mouse, Sw::Kbd, Sw::Audio, Sw::Clip, Sw::Follow, Sw::Notify, Sw::Files, Sw::Autostart].into_iter().enumerate() {
                     a.set_sw(s, sw[i]);
                 }
-                // 正在拖的滑杆不被重新读入盖掉
                 let (speed, vol) = (a.cfg.input.speed, a.cfg.audio.volume);
                 let slide = a.slide;
-                // reload 只在不拖动时发生
                 let mut l = c.layout.layout;
                 l.scale = sanitize_scale(l.scale);
                 a.layout = l;
@@ -3515,8 +3251,6 @@ fn on_scale(steps: i32) {
     refresh();
 }
 
-/// 复制文字到剪贴板（不进 Win+V 历史、不上云剪贴板）。先分配好内存再打开剪贴板；
-/// 剪贴板被别的程序占着时短暂重试（共约 0.5 秒）。
 fn copy_text(owner: HWND, s: &str) -> bool {
     let w: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -3537,7 +3271,7 @@ fn copy_text(owner: HWND, s: &str) -> bool {
         let mut left = [Some(text), history, cloud];
         if opened {
             if EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT, Some(HANDLE(text.0))).is_ok() {
-                ok = true; // 成功后内存归系统
+                ok = true;
                 left[0] = None;
                 for (i, name) in [(1, w!("CanIncludeInClipboardHistory")), (2, w!("CanUploadToCloudClipboard"))] {
                     let f = RegisterClipboardFormatW(name);
@@ -3551,7 +3285,6 @@ fn copy_text(owner: HWND, s: &str) -> bool {
             }
             let _ = CloseClipboard();
         }
-        // 没交给剪贴板的自己释放
         for h in left.into_iter().flatten() {
             let _ = GlobalFree(Some(h));
         }
@@ -3559,7 +3292,6 @@ fn copy_text(owner: HWND, s: &str) -> bool {
     }
 }
 
-/// GlobalAlloc 一块内存并拷入 data（u16 序列）。
 unsafe fn global_from(data: &[u16]) -> Option<HGLOBAL> {
     unsafe {
         let h = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2).ok()?;
@@ -3578,7 +3310,6 @@ fn mouse_xy(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32)
 }
 
-/// 改声音模式：新 rev（rev_mode 跟着记），主程序重新读配置后发给对方，对方换成它的视角。
 fn set_audio_mode(m: config::AudioMode) {
     write_cfg(|c| {
         c.audio.set_mode(m);
@@ -3587,9 +3318,9 @@ fn set_audio_mode(m: config::AudioMode) {
     });
 }
 
-/// 拖滑杆：内存里先改（立刻重画），松手时写配置（commit）。
 fn on_slide(h: Hot, x: f32, commit: bool) {
-    let frac = slider_frac(x);
+    let tr = if h == Hot::Speed { SPEED_TRACK } else { VOL_TRACK };
+    let frac = slider_frac_of(tr, x);
     let v = with_app(|a| {
         match h {
             Hot::Speed => a.cfg.input.speed = speed_at(frac),
@@ -3615,6 +3346,14 @@ fn on_slide(h: Hot, x: f32, commit: bool) {
 fn on_click(hot: Hot) {
     let Some(main) = with_app(|a| a.hwnd) else { return };
     match hot {
+        Hot::WinMin => unsafe {
+            let _ = ShowWindow(main, SW_MINIMIZE);
+            return;
+        },
+        Hot::WinClose => unsafe {
+            let _ = PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0));
+            return;
+        },
         Hot::Switch(s) => {
             let v = with_app(|a| {
                 let v = !a.is_on(s);
@@ -3623,7 +3362,6 @@ fn on_click(hot: Hot) {
             });
             if let Some((v, on_mode)) = v {
                 match s {
-                    // 鼠标 / 键盘：两台同步（新 rev，主程序重新读配置后发给对方）
                     Sw::Mouse => {
                         write_cfg(|c| {
                             c.share.mouse = v;
@@ -3653,7 +3391,6 @@ fn on_click(hot: Hot) {
                         write_cfg(|c| c.clipboard.files = v);
                     }
                     Sw::Autostart => {
-                        // 开机自启：直接改注册表（主程序没在跑也要生效），开关和配置都按实际结果来
                         sys::autostart_set(v);
                         let actual = sys::autostart_get().is_some();
                         if actual != v {
@@ -3666,7 +3403,6 @@ fn on_click(hot: Hot) {
         }
         Hot::Nav(p) => {
             with_app(|a| a.go_page(p));
-            // 换页：正在编辑的输入框不在新页上
             if let Some(Some(f)) = with_app(|a| a.edit) {
                 finish(f, true, false);
             }
@@ -3679,7 +3415,6 @@ fn on_click(hot: Hot) {
             });
             match r {
                 Some((true, true, m)) => set_audio_mode(m),
-                // 声音关着：只记下打开时用哪档
                 Some((true, false, m)) => {
                     write_cfg(|c| c.audio.last = m);
                 }
@@ -3759,18 +3494,15 @@ fn on_click(hot: Hot) {
 
 fn on_down(hwnd: HWND, x: f32, y: f32) {
     let Some((hot, editing, popover)) = with_app(|a| {
-        // 每次按下都从头算：上次在窗口外松手留下的 press 不能带到这次
         a.press = Hot::None;
         let sc = scene(a);
         (hit(a, &sc, x, y), a.edit, a.popover)
     }) else {
         return;
     };
-    // 录暂停热键时点到别处：不录了
     if hot != Hot::Hotkey && with_app(|a| std::mem::replace(&mut a.hk_capture, false)) == Some(true) {
         refresh();
     }
-    // 点到别处：先提交正在编辑的
     if let Some(f) = editing {
         let same = matches!((f, hot), (Field::Ip, Hot::Ip) | (Field::Key, Hot::Key));
         if !same {
@@ -3815,7 +3547,6 @@ fn on_down(hwnd: HWND, x: f32, y: f32) {
         Hot::NamePeer => activate(Field::PeerName),
         Hot::None | Hot::Pop => {}
         h => {
-            // 捕获鼠标：在窗口外松手也能收到 WM_LBUTTONUP，把 press 清掉
             if with_app(|a| a.press = h).is_some() {
                 unsafe {
                     SetCapture(hwnd);
@@ -3843,7 +3574,6 @@ fn on_move(hwnd: HWND, x: f32, y: f32) {
             d.active = true;
             let k = d.view.k;
             let mut pos = (d.p0.0 + dx as f64 / k, d.p0.1 + dy as f64 / k);
-            // 别拖出舞台：对方整组留在舞台里（不盖住下面的说明行）；比舞台还大就居中
             let (pw, ph) = a.peer_wh();
             let v = a.drag.as_ref().map(|d| d.view).unwrap_or(View { k: 1.0, ox: 0.0, oy: 0.0 });
             let keep = |p: f64, len: f64, lo: f64, hi: f64, o: f64| {
@@ -3972,8 +3702,7 @@ fn on_paint(hwnd: HWND) {
                 };
                 if let Some(sf) = surf.as_mut() {
                     let sc = scene(a);
-                    let mut p = Painter::new(sf, a.s);
-                    render(&mut p, a, &sc);
+                    render(sf, a, &sc);
                     sf.blit(hdc);
                 }
                 a.surf = surf;
@@ -3983,7 +3712,6 @@ fn on_paint(hwnd: HWND) {
     }
 }
 
-/// 主题变了：重读、换标题栏颜色和输入框底色。
 fn on_theme(hwnd: HWND) {
     let th = if system_dark() { DARK } else { LIGHT };
     let old = with_app(|a| {
@@ -3991,16 +3719,17 @@ fn on_theme(hwnd: HWND) {
             return None;
         }
         a.th = th;
-        let old = (a.brush_fill, a.brush_card);
+        a.bg_cache = None;
+        let old = (a.brush_fill, a.brush_name);
         unsafe {
-            a.brush_fill = CreateSolidBrush(th.fill.colorref());
-            a.brush_card = CreateSolidBrush(th.card.colorref());
+            a.brush_fill = CreateSolidBrush(th.edit_bg.colorref());
+            a.brush_name = CreateSolidBrush(th.edit_name_bg.colorref());
         }
         Some((old, a.edits))
     })
     .flatten();
     if let Some(((b1, b2), edits)) = old {
-        apply_caption(hwnd, &th);
+        apply_dwm_frame(hwnd, &th);
         unsafe {
             for e in edits {
                 let _ = InvalidateRect(Some(e), None, true);
@@ -4017,6 +3746,7 @@ fn on_dpi(hwnd: HWND, dpi: u32, suggested: *const RECT) {
     let fonts = Fonts::new(s);
     let edits = with_app(|a| {
         a.s = s;
+        a.bg_cache = None;
         a.edit_pos = [None; 3];
         let old = std::mem::replace(&mut a.fonts, fonts);
         let e = a.edits;
@@ -4029,7 +3759,7 @@ fn on_dpi(hwnd: HWND, dpi: u32, suggested: *const RECT) {
                 SendMessageW(*e, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
             }
         }
-        drop(old); // 控件已换上新字体，旧的可以删了
+        drop(old);
     }
     unsafe {
         if !suggested.is_null() {
@@ -4048,6 +3778,24 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             (x as f32 / s, y as f32 / s)
         };
         match msg {
+            WM_NCHITTEST => {
+                let (sx, sy) = mouse_xy(lp);
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
+                let is_cap = with_app(|a| {
+                    if a.drag.is_some() || a.slide.is_some() || a.popover || a.edit.is_some() {
+                        return false;
+                    }
+                    if y < 52.0 && x >= 76.0 {
+                        let sc = scene(a);
+                        return hit(a, &sc, x, y) == Hot::None;
+                    }
+                    false
+                })
+                .unwrap_or(false);
+                if is_cap { LRESULT(HTCAPTION) } else { LRESULT(HTCLIENT as isize) }
+            }
             WM_PAINT => {
                 on_paint(hwnd);
                 LRESULT(0)
@@ -4085,12 +3833,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                // 捕获被意外拿走：放弃这次拖动 / 按下（on_up 自己放捕获时两者都已清空）
-                // 拖滑杆时被拿走：停在当前值（已在内存里，写进配置）
                 if let Some(Some(h)) = with_app(|a| a.slide.take()) {
                     let x = with_app(|a| match h {
-                        Hot::Speed => SLIDER_X + SLIDER_W * speed_frac(a.cfg.input.speed),
-                        _ => SLIDER_X + SLIDER_W * a.cfg.audio.volume,
+                        Hot::Speed => SPEED_TRACK.x + SPEED_TRACK.w * speed_frac(a.cfg.input.speed),
+                        _ => VOL_TRACK.x + VOL_TRACK.w * a.cfg.audio.volume,
                     });
                     if let Some(x) = x {
                         on_slide(h, x, true);
@@ -4106,7 +3852,6 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 LRESULT(0)
             }
-            // 光标在子窗口（输入框）上：返回 FALSE 让 EDIT 自己设成 I 形光标，别用父窗口的 hover 盖掉
             WM_SETCURSOR if HWND(wp.0 as *mut _) != hwnd => LRESULT(0),
             WM_SETCURSOR if (lp.0 as usize & 0xFFFF) == HTCLIENT => {
                 let c = with_app(|a| {
@@ -4114,7 +3859,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         return IDC_SIZEALL;
                     }
                     match a.hover {
-                        Hot::NameLocal | Hot::NamePeer | Hot::Upd | Hot::Hotkey | Hot::Nav(_) | Hot::Pause => IDC_HAND,
+                        Hot::NameLocal | Hot::NamePeer | Hot::Upd | Hot::Hotkey | Hot::Nav(_) | Hot::Pause | Hot::WinMin | Hot::WinClose
+                        | Hot::Switch(_) | Hot::Audio(_) | Hot::Minus | Hot::Plus | Hot::CopyKey | Hot::NewKey | Hot::CopyIp
+                        | Hot::PopOk | Hot::PopCancel => IDC_HAND,
                         Hot::Peer => IDC_SIZEALL,
                         Hot::Ip | Hot::Key => IDC_IBEAM,
                         _ => IDC_ARROW,
@@ -4130,13 +3877,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             WM_ACTIVATE => {
                 let on = (wp.0 & 0xFFFF) as u32 != WA_INACTIVE;
-                // 先记下前后台（随后的 EN_KILLFOCUS 要看）
                 let edit = with_app(|a| {
                     a.active = on;
                     a.edit.filter(|_| on).map(|f| a.edits[f.slot()])
                 })
                 .flatten();
-                // 默认处理会把焦点给主窗口；之后若还有开着的输入框（切走时留下的草稿），把焦点还给它
                 let r = DefWindowProcW(hwnd, msg, wp, lp);
                 if let Some(h) = edit {
                     let _ = SetFocus(Some(h));
@@ -4168,8 +3913,6 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     } else if code == EN_KILLFOCUS
                         && let Some((Some(f), active)) = with_app(|a| (a.edit.filter(|f| f.slot() == slot), a.active))
                     {
-                        // 窗口被切走（Alt+Tab、最小化）引起的失焦：不提交，框和草稿留着，切回来接着改。
-                        // 只有焦点在窗口内移走才提交（回车另走 on_key）。
                         if active && GetForegroundWindow() == hwnd {
                             finish(f, true, false);
                         }
@@ -4182,7 +3925,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let ctl = HWND(lp.0 as *mut _);
                 match with_app(|a| {
                     let name = ctl == a.edits[2];
-                    (if name { a.th.card } else { a.th.fill }, a.th.fg, if name { a.brush_card } else { a.brush_fill })
+                    (if name { a.th.edit_name_bg } else { a.th.edit_bg }, a.th.fg, if name { a.brush_name } else { a.brush_fill })
                 }) {
                     Some((bg, fg, br)) => {
                         SetTextColor(hdc, fg.colorref());
@@ -4230,6 +3973,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::geom::Point;
+
     #[test]
     fn audio_segments_hit_and_layout() {
         for k in 0..3 {
@@ -4241,10 +3987,8 @@ mod tests {
         }
         assert_eq!(audio_hit(AUDIO_SEG.x), 0);
         assert_eq!(audio_hit(AUDIO_SEG.x + AUDIO_SEG.w - 0.1), 2);
-        // 右边和行里的开关对齐、在卡片第一行里
-        let row = row_rect(CARD_Y, 0);
-        assert_eq!(AUDIO_SEG.x + AUDIO_SEG.w, row_switch(row).x + row_switch(row).w);
-        assert!(AUDIO_SEG.y > row.y && AUDIO_SEG.y + AUDIO_SEG.h < row.y + ROW_H);
+        assert!(SHARE_CARDS[2].contains(AUDIO_SEG.x, AUDIO_SEG.y));
+        assert!(SHARE_CARDS[2].contains(AUDIO_SEG.x + AUDIO_SEG.w - 1.0, AUDIO_SEG.y + AUDIO_SEG.h - 1.0));
         let mut c = Config::default();
         for num in [1, 2] {
             c.num = num;
@@ -4252,7 +3996,6 @@ mod tests {
                 c.audio.set_mode(config::audio_slot_mode(k, c.me_one()));
                 assert_eq!(audio_seg_index(&c), k - 1);
             }
-            // 关着：显示上次开着的那档
             c.audio.set_mode(config::AudioMode::Off);
             assert_eq!(audio_seg_index(&c), 2);
         }
@@ -4260,37 +4003,43 @@ mod tests {
 
     #[test]
     fn page_layout_fits() {
-        // 侧栏各项不重叠、都在玻璃板里
         for w in PAGES.windows(2) {
             assert!(nav_rect(w[0]).y + nav_rect(w[0]).h <= nav_rect(w[1]).y);
         }
         for p in PAGES {
             let r = nav_rect(p);
             assert!(SIDEBAR.contains(r.x, r.y) && SIDEBAR.contains(r.x + r.w - 1.0, r.y + r.h - 1.0));
-            assert_eq!(Page::from_env(&format!("{p:?}").to_lowercase()), Some(p));
         }
-        // 各页内容在窗口里
-        assert!(STAGE.y + STAGE.h < SPEED_CARD_Y && SPEED_CARD_Y + 66.0 <= CLIENT_H - 16.0);
-        assert!(STRIP.y + STRIP.h < CARD_Y && CARD_Y + 166.0 <= CLIENT_H);
+        assert_eq!(Page::from_env("space"), Some(Page::Space));
+        assert_eq!(Page::from_env("mouse"), Some(Page::Space));
+        assert_eq!(Page::from_env("share"), Some(Page::Share));
+        assert_eq!(Page::from_env("audio"), Some(Page::Share));
+        assert_eq!(Page::from_env("conn"), Some(Page::Conn));
+        assert_eq!(Page::from_env("general"), Some(Page::General));
+        // 空间页
+        assert!(STAGE.y + STAGE.h < TILE_Y && TILE_Y + TILE_H <= CLIENT_H - 10.0);
         assert!(AREA.x > STAGE.x && AREA.x + AREA.w < STAGE.x + STAGE.w && AREA.y + AREA.h < STEPPER.y);
-        assert!(POP.y > HEAD_SW.y + HEAD_SW.h && POP_OK.x + POP_OK.w <= POP.x + POP.w);
+        assert!((quick_tile(3).x + quick_tile(3).w - (CX + CW)).abs() < 0.5);
+        // 共享页 2x2
+        for c in SHARE_CARDS {
+            assert!(c.x >= CX && c.x + c.w <= CX + CW + 0.5 && c.y + c.h <= CLIENT_H - 10.0);
+        }
+        // 连接页 & 弹窗
+        assert!(CONN_STRIP.y + CONN_STRIP.h < CONN_CARD.y && CONN_CARD.y + CONN_CARD.h <= CLIENT_H);
+        assert!(POP.y >= 48.0 && POP_OK.x + POP_OK.w <= POP.x + POP.w);
         assert!(KEY_BOX.x + KEY_BOX.w < COPY_KEY.x && NEW_KEY.x + NEW_KEY.w == CTL_R);
-        // 滑杆
+        // 滑杆与热键
         assert_eq!(speed_at(0.0), SPEED_MIN);
         assert_eq!(speed_at(1.0), SPEED_MAX);
         assert_eq!(speed_at(speed_frac(1.0)), 1.0);
         assert_eq!(volume_at(0.8), 0.8);
-        assert_eq!(slider_frac(SLIDER_X - 50.0), 0.0);
-        assert_eq!(slider_frac(SLIDER_X + SLIDER_W + 50.0), 1.0);
+        assert_eq!(slider_frac_of(SPEED_TRACK, SPEED_TRACK.x - 50.0), 0.0);
+        assert_eq!(slider_frac_of(SPEED_TRACK, SPEED_TRACK.x + SPEED_TRACK.w + 50.0), 1.0);
         assert_eq!(hotkey_name(0x91), "Scroll Lock");
         assert_eq!(hotkey_name(0x77), "F8");
         assert!(hotkey_ok(0x91) && hotkey_ok(0x13) && hotkey_ok(0x70) && hotkey_ok(0x87));
         assert!(!hotkey_ok(0x41) && !hotkey_ok(0x0D) && !hotkey_ok(0x20) && !hotkey_ok(0x1B) && !hotkey_ok(0xA2));
     }
-
-
-    use super::*;
-    use crate::geom::Point;
 
     const ME: Rect = Rect::new(0, 0, 1920, 1080);
 
@@ -4300,16 +4049,13 @@ mod tests {
         assert_eq!(snap(ME, 1920.0, 1080.0, -2000.0, -50.0), (Side::Left, -50));
         assert_eq!(snap(ME, 1920.0, 1080.0, 300.0, -1200.0), (Side::Top, 300));
         assert_eq!(snap(ME, 1920.0, 1080.0, -100.0, 1150.0), (Side::Bottom, -100));
-        // 放在本机内部偏右：仍吸到右侧
         assert_eq!(snap(ME, 1920.0, 1080.0, 500.0, 0.0), (Side::Right, 0));
-        // 斜角：更靠外的那一侧胜出
         assert_eq!(snap(ME, 1920.0, 1080.0, 2400.0, 900.0).0, Side::Right);
         assert_eq!(snap(ME, 1920.0, 1080.0, 1000.0, 1500.0).0, Side::Bottom);
     }
 
     #[test]
     fn snap_nonzero_origin() {
-        // 本机外接矩形不从 0 开始（副屏在左边）
         let me = Rect::new(-1920, -200, 1920, 1080);
         assert_eq!(snap(me, 1920.0, 1080.0, 2000.0, 0.0), (Side::Right, 200));
         assert_eq!(snap(me, 1920.0, 1080.0, -1500.0, -1500.0), (Side::Top, 420));
@@ -4322,7 +4068,6 @@ mod tests {
         assert_eq!(clamp_offset(ME, Side::Right, 1920.0, 1080.0, -5000), -1079);
         assert_eq!(clamp_offset(ME, Side::Bottom, 1920.0, 1080.0, 9999), 1919);
         assert_eq!(clamp_offset(ME, Side::Top, 1920.0, 1080.0, -9999), -1919);
-        // 小数尺寸：o + 1079.5 > 0 → o >= -1079
         assert_eq!(clamp_offset(ME, Side::Left, 1920.0, 1079.5, -5000), -1079);
     }
 
@@ -4338,10 +4083,8 @@ mod tests {
 
     #[test]
     fn snap_with_scale() {
-        // 对方 1920x1080，scale 2 → 本机像素里 3840x2160
         assert_eq!(snap(ME, 3840.0, 2160.0, 1950.0, -500.0), (Side::Right, -500));
         assert_eq!(snap(ME, 3840.0, 2160.0, 3000.0, -2300.0), (Side::Right, -2159));
-        // scale 0.5 → 960x540，放在左边、往下
         assert_eq!(snap(ME, 960.0, 540.0, -1000.0, 300.0), (Side::Left, 300));
         assert_eq!(snap(ME, 960.0, 540.0, -1500.0, 1300.0), (Side::Left, 1079));
         assert_eq!(snap(ME, 960.0, 540.0, 100.0, -600.0), (Side::Top, 100));
@@ -4369,8 +4112,6 @@ mod tests {
         assert!(layout_changed(&l0, &Layout { offset: 1, ..l0 }));
         assert!(layout_changed(&l0, &Layout { side: Side::Left, ..l0 }));
         assert!(layout_changed(&l0, &Layout { scale: 1.05, ..l0 }));
-
-        // 磁盘上已是这个排布（比如对方刚同步来的）：不动 rev
         let theirs = Layout { side: Side::Left, offset: 200, scale: 1.0 };
         let mut c = Config::default();
         c.layout.layout = theirs;
@@ -4378,8 +4119,6 @@ mod tests {
         apply_layout(&mut c, &theirs);
         assert_eq!(c.layout.layout, theirs);
         assert_eq!(c.layout.rev, 123);
-
-        // 改了排布：写入，rev 严格大于磁盘上的（即使磁盘 rev 来自时钟快的对方）
         let mine = Layout { side: Side::Bottom, offset: -10, scale: 1.0 };
         let far = config::now_ms() + 10_000_000;
         c.layout.rev = far;
@@ -4398,7 +4137,6 @@ mod tests {
         assert!(!is_own_addr("192.168.1.6", &ips));
         assert!(!is_own_addr("", &ips));
         assert!(!is_own_addr("pc-b", &ips));
-        // IPv6 回环 / 未指定 / IPv4 映射
         assert!(is_own_addr("::1", &ips));
         assert!(is_own_addr("[::1]", &ips));
         assert!(is_own_addr("[::1]:47900", &ips));
@@ -4429,14 +4167,14 @@ mod tests {
         assert!(!ok("10.0.0"));
         assert!(!ok("10.0.0.256"));
         assert!(!ok("[::1]:0"));
-        assert!(ok("::1:9")); // 没有方括号就整段当 IPv6 地址（::1:9），也合法
+        assert!(ok("::1:9"));
         assert!(ok("pc-b"));
         assert!(ok("DESKTOP-5KP5N07:47900"));
         assert!(ok("pc-b.local"));
         assert!(!ok("pc-b:0"));
         assert!(!ok("pc b"));
         assert!(!ok("-pc"));
-        assert!(ok("localhost:47900")); // 格式合法，由 is_own_addr 拦下
+        assert!(ok("localhost:47900"));
         assert!(!ok("http://10.0.0.2"));
     }
 
@@ -4461,18 +4199,14 @@ mod tests {
 
     #[test]
     fn unchanged_edit() {
-        // 名字：首尾空白不算改
         assert!(edit_unchanged(Field::LocalName, " 书房 ", "书房"));
         assert!(edit_unchanged(Field::PeerName, "WiFi电脑", "WiFi电脑 "));
         assert!(!edit_unchanged(Field::LocalName, "书房2", "书房"));
-        // 不合法的名字只和同样的字相等
         assert!(edit_unchanged(Field::PeerName, "  ", ""));
         assert!(!edit_unchanged(Field::LocalName, "", "书房"));
-        // IP：去首尾空白
         assert!(edit_unchanged(Field::Ip, " 192.168.1.5 ", "192.168.1.5"));
         assert!(!edit_unchanged(Field::Ip, "192.168.1.6", "192.168.1.5"));
         assert!(edit_unchanged(Field::Ip, "1.2.3", "1.2.3"));
-        // 密钥：去所有空白、大小写不敏感
         let k = "982e0241".repeat(8);
         assert!(edit_unchanged(Field::Key, &format!(" {} {} ", &k[..32].to_uppercase(), &k[32..]), &k));
         assert!(!edit_unchanged(Field::Key, &"0".repeat(64), &k));
@@ -4512,7 +4246,6 @@ mod tests {
         assert_eq!(ms.len(), 1);
         assert_eq!(ms[0].dpi, Some(144));
         assert!(ms[0].primary);
-        // 老版本：没有 dpis；dpis 比显示器少
         let (_, ms) = parse_peer(r#"{"name":"b","monitors":[{"l":-1920,"t":0,"r":0,"b":1080},{"l":0,"t":0,"r":2560,"b":1440}]}"#).unwrap();
         assert_eq!(ms[0].dpi, None);
         assert!(!ms[0].primary && ms[1].primary);
@@ -4534,19 +4267,16 @@ mod tests {
 
     #[test]
     fn contacts() {
-        // 本机 3840x2160，对方 2560x1600 在左侧下移 416：相接 416..2016
         let mine = [Rect::new(0, 0, 3840, 2160)];
         let peer = [(-2560.0, 416.0, 0.0, 2016.0)];
         let (line, segs) = contact_segments(&mine, &peer, peer[0], Side::Left);
         assert_eq!(line, 0.0);
         assert_eq!(segs, vec![(416.0, 2016.0)]);
-        // 本机两块（右边那块矮），对方在右侧：只有右边那块的右边缘算
         let mine = [Rect::new(0, 0, 3840, 2160), Rect::new(3840, 540, 5760, 1620)];
         let peer = [(5760.0, 0.0, 8320.0, 1600.0)];
         let (line, segs) = contact_segments(&mine, &peer, peer[0], Side::Right);
         assert_eq!(line, 5760.0);
         assert_eq!(segs, vec![(540.0, 1600.0)]);
-        // 在下方，错开到不相交
         let mine = [Rect::new(0, 0, 100, 100)];
         let peer = [(200.0, 100.0, 300.0, 200.0)];
         assert!(contact_segments(&mine, &peer, peer[0], Side::Bottom).1.is_empty());

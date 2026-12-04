@@ -9,11 +9,65 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  windows:
+    name: Windows (UI + Rust)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test
+        with:
+          workspaces: |
+            . -> target
+            ui/src-tauri -> ui/src-tauri/target
+
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
+
+      - name: Test UI
+        run: npm --prefix ui test
+
+      - name: Build UI
+        run: npm --prefix ui run build
+
+      - name: Test kmlink-ui
+        run: cargo test --manifest-path ui/src-tauri/Cargo.toml --locked
+
+      - name: Test kmlink
         run: cargo test --release --locked
+
+  macos:
+    name: macOS (UI + Swift)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
+
+      - name: Test UI
+        run: npm --prefix ui test
+
+      - name: Build UI
+        run: npm --prefix ui run build
+
+      - name: Swift toolchain info
+        run: swift --version
+
+      - name: Run macOS self-tests
+        working-directory: macos
+        run: swift run KMLinkSelfTest
+
+      - name: Build macOS release binary
+        working-directory: macos
+        run: swift build -c release

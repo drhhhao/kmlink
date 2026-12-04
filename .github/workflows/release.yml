@@ -1,8 +1,8 @@
 name: Release
 
-# 推版本标签（v0.1.1 这样，要和 Cargo.toml 的 version 一致）→ 测试、编译、发 GitHub Release。
-# 手动运行（Actions 页 Run workflow）只编译打包、上传构建产物，不发 Release，用来试流程。
-# 附件里单独放 kmlink.exe：程序里的“一键更新”直接下它，再用 SHA256SUMS.txt 校验（src/update.rs）。
+# 推版本标签（v0.2.0 这样，要和各端版本号一致）→ 双平台测试、编译、打包并发布 GitHub Release。
+# 手动运行（Actions 页 Run workflow）只编译打包并上传构建产物，不发 Release，用来试流程。
+# 附件里单独放 kmlink.exe：Windows 端“一键更新”直接下它，再用 SHA256SUMS.txt 校验（src/update.rs）。
 on:
   push:
     tags: ['v*']
@@ -12,56 +12,193 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  windows:
+    name: Build Windows (x64)
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            ui/src-tauri -> ui/src-tauri/target
 
       - name: Version
         id: ver
         shell: pwsh
         run: |
           $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          $uiCargoVer = (Select-String -Path ui/src-tauri/Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          $tauriVer = (Get-Content -Raw ui/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $pkgVer = (Get-Content -Raw ui/package.json | ConvertFrom-Json).version
+          if ($uiCargoVer -ne $v -or $tauriVer -ne $v -or $pkgVer -ne $v) {
+            Write-Error "版本不一致：Cargo.toml=$v, ui/src-tauri/Cargo.toml=$uiCargoVer, tauri.conf.json=$tauriVer, ui/package.json=$pkgVer"
+            exit 1
+          }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v") {
-            Write-Error "标签 $env:GITHUB_REF_NAME 和 Cargo.toml 的版本 $v 对不上"; exit 1
+            Write-Error "标签 $env:GITHUB_REF_NAME 和 Cargo.toml 的版本 $v 对不上"
+            exit 1
           }
           "version=$v" >> $env:GITHUB_OUTPUT
 
-      - name: Test
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
+
+      - name: Test UI
+        run: npm --prefix ui test
+
+      - name: Build UI
+        run: npm --prefix ui run build
+
+      - name: Test kmlink-ui
+        run: cargo test --manifest-path ui/src-tauri/Cargo.toml --locked
+
+      - name: Test kmlink
         run: cargo test --release --locked
 
-      - name: Build
+      - name: Build kmlink
         run: cargo build --release --locked
 
-      - name: Package
-        id: pkg
+      - name: Package Windows
         shell: pwsh
         run: |
-          $name = "kmlink-v${{ steps.ver.outputs.version }}-windows-x64"
-          New-Item -ItemType Directory -Force dist/$name | Out-Null
-          Copy-Item target/release/kmlink.exe, README.md, LICENSE dist/$name/
-          Compress-Archive -Path dist/$name/* -DestinationPath dist/$name.zip -Force
-          Get-ChildItem dist/$name.zip, target/release/kmlink.exe | ForEach-Object {
-            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
-          } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
-          Get-Content dist/SHA256SUMS.txt
-          "name=$name" >> $env:GITHUB_OUTPUT
+          $ver = "${{ steps.ver.outputs.version }}"
+          $name = "kmlink-v$ver-windows-x64"
+          New-Item -ItemType Directory -Force "stage/$name", "release-out" | Out-Null
+          Copy-Item target/release/kmlink.exe, README.md, LICENSE "stage/$name/"
+          Compress-Archive -Path "stage/$name/*" -DestinationPath "release-out/$name.zip" -Force
+          Copy-Item target/release/kmlink.exe "release-out/kmlink.exe"
+          Get-ChildItem release-out | Format-Table Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.pkg.outputs.name }}
-          path: |
-            dist/*.zip
-            dist/SHA256SUMS.txt
+          name: release-windows
+          path: release-out/
+          if-no-files-found: error
+
+  macos:
+    name: Build macOS (arm64)
+    runs-on: macos-15
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          mac_ver="$(sed -nE 's/.*appVersion: String = "([^"]+)-mac"/\1/p' macos/Sources/KMLinkCore/Protocol.swift | head -n 1)"
+          if [ -z "$v" ] || [ "$mac_ver" != "$v" ]; then
+            echo "版本不一致: Cargo.toml=$v, Protocol.swift=$mac_ver" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "v$v" ]; then
+            echo "标签 $GITHUB_REF_NAME 和 Cargo.toml 的版本 $v 对不上" >&2
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
+
+      - name: Test UI
+        run: npm --prefix ui test
+
+      - name: Build UI
+        run: npm --prefix ui run build
+
+      - name: Run macOS self-tests
+        working-directory: macos
+        run: swift run KMLinkSelfTest
+
+      - name: Bundle KMLink.app
+        working-directory: macos
+        run: bash ./scripts/bundle.sh --skip-ui-build
+
+      - name: Verify and package macOS bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ steps.ver.outputs.version }}"
+          app="macos/dist/KMLink.app"
+          test -x "$app/Contents/MacOS/KMLink"
+          test -f "$app/Contents/Resources/web/index.html"
+          plist_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          if [ "$plist_ver" != "$ver" ]; then
+            echo "Info.plist CFBundleShortVersionString=$plist_ver != $ver" >&2
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "$app"
+          mkdir -p release-out
+          zip_path="$PWD/release-out/kmlink-v${ver}-macos-arm64.zip"
+          (cd macos/dist && ditto -c -k --sequesterRsrc --keepParent KMLink.app "$zip_path")
+          ls -lh release-out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-out/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.windows.outputs.version }}"
+          win_zip="kmlink-v${ver}-windows-x64.zip"
+          mac_zip="kmlink-v${ver}-macos-arm64.zip"
+          cd release-assets
+          test -f kmlink.exe
+          test -f "$win_zip"
+          test -f "$mac_zip"
+          LC_ALL=C sha256sum kmlink.exe "$win_zip" "$mac_zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmlink-v${{ needs.windows.outputs.version }}-all-assets
+          path: release-assets/
+          if-no-files-found: error
 
       - name: GitHub Release
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: pwsh
+        shell: bash
         run: |
-          gh release create $env:GITHUB_REF_NAME `
-            "dist/${{ steps.pkg.outputs.name }}.zip" target/release/kmlink.exe dist/SHA256SUMS.txt `
-            --title "kmlink $env:GITHUB_REF_NAME" --generate-notes
+          set -euo pipefail
+          ver="${{ needs.windows.outputs.version }}"
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            "release-assets/kmlink.exe" \
+            "release-assets/kmlink-v${ver}-windows-x64.zip" \
+            "release-assets/kmlink-v${ver}-macos-arm64.zip" \
+            "release-assets/SHA256SUMS.txt" \
+            --title "kmlink $GITHUB_REF_NAME" \
+            --generate-notes

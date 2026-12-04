@@ -1,0 +1,261 @@
+/* ═════════ Companion Tray Popup (332px · TravelPerk Warm Ivory + Lime Pill Header) ═════════ */
+
+.tray-root {
+  width: 100%;
+  height: 100%;
+  padding: 14px 20px 28px 20px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  background: transparent;
+}
+
+.tray-wrap {
+  width: 332px;
+  flex-shrink: 0;
+  background: var(--tray-bg);
+  border-radius: 18px;
+  overflow: hidden;
+  box-shadow: var(--tray-shadow);
+  transform-origin: bottom center;
+  animation: trayPopIn 150ms var(--ease-spring) both;
+}
+
+@keyframes trayPopIn {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+/* Status Header: Warm Ivory surface + left TravelPerk Lime Status Pill (user confirmed) */
+.tray-head {
+  padding: 13px 15px;
+  background: var(--tray-head-bg);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tray-head-l {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tray-status-pill {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--lime);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.tray-status-pill .ico {
+  color: var(--ink);
+}
+.tray-status-pill.usb {
+  background: var(--p-coral);
+  color: var(--ink);
+}
+.tray-status-pill.pause {
+  background: var(--soft-deep);
+  color: var(--fg);
+}
+.tray-status-pill.off {
+  background: var(--soft-deep);
+  color: var(--fg2);
+}
+.tray-status-pill.warn {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.tray-head-sub {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg2);
+  padding-left: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 204px;
+}
+
+/* Crosshair 2x2 Grid with 4 Pastel Semantic Badges */
+.tray-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-bottom: 1px solid var(--line);
+}
+
+.tray-cell {
+  padding: 12px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  text-align: left;
+  background: var(--tray-bg);
+  transition: background-color 120ms ease;
+}
+
+.tray-cell:nth-child(1) {
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.tray-cell:nth-child(2) {
+  border-bottom: 1px solid var(--line);
+}
+.tray-cell:nth-child(3) {
+  border-right: 1px solid var(--line);
+}
+
+.tray-cell:hover {
+  background: var(--soft-bg);
+}
+
+.tray-cell.off {
+  background: var(--soft-bg);
+}
+.dark .tray-cell.off {
+  background: #1D1E18;
+}
+
+.tray-cell.off:hover {
+  background: var(--band-hover);
+}
+
+.tray-cell.off .tray-t {
+  color: var(--fg2);
+}
+
+.tray-cell-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+
+.tray-t {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+  line-height: 1.25;
+}
+
+.tray-s {
+  font-size: 11px;
+  color: var(--fg2);
+  margin-top: 1px;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tray-audio {
+  padding: 11px 15px;
+  background: var(--tray-bg);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tray-audio .arch-seg-btn {
+  min-width: 34px;
+  height: 23px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.tray-upd {
+  padding: 11px 15px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  background: var(--tray-bg);
+  transition: background-color 120ms ease;
+}
+
+.tray-upd.clickable:not(:disabled):hover {
+  background: var(--soft-bg);
+}
+
+.tray-upd-inline {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.tray-foot {
+  height: 40px;
+  padding: 0 15px;
+  background: var(--tray-foot);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.tray-foot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 8px;
+  margin: 0 -8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.tray-foot-btn:hover {
+  background: var(--nav-hover);
+}
+
+.tray-foot-btn.exit {
+  color: var(--fg2);
+}
+
+.tray-foot-btn.exit:hover {
+  color: var(--fg);
+}
+
+.tray-foot-btn .ico {
+  width: 13px;
+  height: 13px;
+}
+
+/* macOS 原生 NSPopover 自带外框、箭头与投影，内部网页铺满边到边即可 */
+.os-macos .tray-root {
+  padding: 0;
+}
+
+.os-macos .tray-wrap {
+  width: 332px;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  animation: none;
+}

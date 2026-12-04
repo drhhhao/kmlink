@@ -179,6 +179,8 @@ struct TxQ {
 
 pub struct Conn {
     pub id: u64,
+    /// 对端持久化节点 ID（多机按 node_id 索引文件连接）。
+    pub node_id: String,
     /// 经 USB 线（走线时不限速）。
     pub cable: bool,
     sock: TcpStream,
@@ -204,22 +206,20 @@ impl Conn {
     /// 拨号（本机是主会话的客户端）。
     pub fn dial(files: Arc<Files>, addr: SocketAddr, sess: &SessInfo, cable: bool) -> io::Result<Arc<Conn>> {
         let s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-        Self::handshake(files, s, true, None, sess, cable)
+        Self::handshake_client(files, s, sess, cable)
     }
 
-    /// 握手 + 互换 Hello（核对对方 id 和本会话的票据），成功后起读写线程。
-    pub fn handshake(files: Arc<Files>, mut s: TcpStream, client: bool, pre: Option<[u8; 4]>, sess: &SessInfo, cable: bool) -> io::Result<Arc<Conn>> {
+    /// 客户端握手 + 互换 Hello（核对对方 id 和本会话的票据），成功后起读写线程。
+    pub fn handshake_client(files: Arc<Files>, mut s: TcpStream, sess: &SessInfo, cable: bool) -> io::Result<Arc<Conn>> {
         let psk = files.hub.cfg().key_bytes().ok_or_else(|| bad("密钥无效"))?;
         let _ = s.set_nodelay(true);
         crate::net::set_sndbuf(&s, SNDBUF);
-        let (mut tx, mut rx) = crate::net::file_handshake(&mut s, &psk, client, pre)?;
+        let (mut tx, mut rx) = crate::net::file_handshake(&mut s, &psk, true, None)?;
         s.set_read_timeout(Some(HELLO_TIMEOUT))?;
         s.set_write_timeout(Some(HELLO_TIMEOUT))?;
         let me = crate::proto::instance_id();
         let hello = Frame::Hello { ver: VER, id: me, ticket: sess.ticket }.encode();
-        if client {
-            crate::net::write_frame(&mut s, &mut tx, &hello)?;
-        }
+        crate::net::write_frame(&mut s, &mut tx, &hello)?;
         let first = crate::net::read_frame(&mut s, &mut rx, 256)?;
         match Frame::decode(&first) {
             Some(Frame::Hello { ver, id, ticket }) => {
@@ -232,13 +232,42 @@ impl Conn {
             }
             _ => return Err(bad("第一帧不是 Hello")),
         }
-        if !client {
-            crate::net::write_frame(&mut s, &mut tx, &hello)?;
-        }
+        Self::finish(files, s, tx, rx, sess.node_id.clone(), cable)
+    }
+
+    /// 服务端握手：读对方 Hello 里的 `(id, ticket)` 在所有活跃主会话里匹配出对应 `node_id`，零协议变更支持多机。
+    pub fn handshake_server(files: Arc<Files>, mut s: TcpStream, magic: [u8; 4], cable: bool) -> io::Result<Arc<Conn>> {
+        let psk = files.hub.cfg().key_bytes().ok_or_else(|| bad("密钥无效"))?;
+        let _ = s.set_nodelay(true);
+        crate::net::set_sndbuf(&s, SNDBUF);
+        let (mut tx, mut rx) = crate::net::file_handshake(&mut s, &psk, false, Some(magic))?;
+        s.set_read_timeout(Some(HELLO_TIMEOUT))?;
+        s.set_write_timeout(Some(HELLO_TIMEOUT))?;
+        let me = crate::proto::instance_id();
+        let first = crate::net::read_frame(&mut s, &mut rx, 256)?;
+        let sess = match Frame::decode(&first) {
+            Some(Frame::Hello { ver, id, ticket }) => {
+                if ver != VER {
+                    return Err(bad("文件连接版本不同"));
+                }
+                if id == me {
+                    return Err(bad("不是当前会话的对方"));
+                }
+                files.find_sess_by_ticket(id, &ticket).ok_or_else(|| bad("不是当前会话的对方"))?
+            }
+            _ => return Err(bad("第一帧不是 Hello")),
+        };
+        let hello = Frame::Hello { ver: VER, id: me, ticket: sess.ticket }.encode();
+        crate::net::write_frame(&mut s, &mut tx, &hello)?;
+        Self::finish(files, s, tx, rx, sess.node_id, cable)
+    }
+
+    fn finish(files: Arc<Files>, s: TcpStream, tx: Sealer, rx: Opener, node_id: String, cable: bool) -> io::Result<Arc<Conn>> {
         s.set_read_timeout(Some(READ_TIMEOUT))?;
         s.set_write_timeout(Some(WRITE_TIMEOUT))?;
         let c = Arc::new(Conn {
             id: files.conn_id(),
+            node_id,
             cable,
             sock: s.try_clone()?,
             dead: AtomicBool::new(false),
@@ -331,7 +360,7 @@ impl Conn {
             }
         };
         self.close();
-        files.conn_lost(self.id, &why);
+        files.conn_lost(&self.node_id, self.id, &why);
     }
 
     fn run_reader(self: Arc<Self>, mut s: TcpStream, mut rx: Opener, files: Arc<Files>) {
@@ -370,7 +399,7 @@ impl Conn {
             }
         };
         self.close();
-        files.conn_lost(self.id, &why);
+        files.conn_lost(&self.node_id, self.id, &why);
     }
 }
 

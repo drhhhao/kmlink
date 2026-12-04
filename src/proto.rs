@@ -18,8 +18,9 @@
 //!   - UDP 丢包、乱序不会让光标漂移（只取 seq 最大的那包）；
 //!   - 点击总落在正确的位置（先把光标放到点击坐标再按下）。
 
-use crate::geom::{Rect, Side};
+use crate::geom::{NodePos, Rect, Side};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const PROTO_VERSION: u32 = 2;
 /// Hello.caps：支持键盘跟随（Active / KbdEnter / KbdLeave）。
@@ -32,8 +33,12 @@ pub const CAP_UPDATE: u32 = 4;
 pub const CAP_SHARE: u32 = 8;
 /// Hello.caps：复制粘贴文件（ClipFiles / FileDial 消息，KMLF 文件连接）。
 pub const CAP_FILES: u32 = 16;
+/// Hello.caps：支持多机互联（Peers / Canvas / AudioRoute，node_id）。
+pub const CAP_MULTI: u32 = 32;
 /// 本机支持的能力。
-pub const CAPS: u32 = CAP_KBD | CAP_AUDIO | CAP_UPDATE | CAP_SHARE | CAP_FILES;
+pub const CAPS: u32 = CAP_KBD | CAP_AUDIO | CAP_UPDATE | CAP_SHARE | CAP_FILES | CAP_MULTI;
+/// 同时活跃的对端上限（共 9 台电脑）。
+pub const MAX_PEERS: usize = 8;
 /// TCP 握手魔数（KML2：握手带 X25519 临时公钥）。
 pub const MAGIC: &[u8; 4] = b"KML2";
 /// 旧版魔数：收到它说明对方版本太旧。
@@ -64,6 +69,13 @@ pub enum Button {
     X2,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerGossip {
+    pub node_id: String,
+    pub name: String,
+    pub addrs: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Msg {
@@ -88,6 +100,15 @@ pub enum Msg {
         /// 程序版本（Cargo 版本号，如 "0.1.1"）；旧版本不带 = 空。
         #[serde(default)]
         app: String,
+        /// 持久节点 ID（16 位小写十六进制）；旧版本不带 = 空。
+        #[serde(default)]
+        node_id: String,
+        /// 本机监听 TCP 端口；旧版本不带 = 0。
+        #[serde(default)]
+        listen_port: u16,
+        /// 本机局域网 IP 列表（供多机发现与自动组网）；旧版本不带 = 空。
+        #[serde(default)]
+        lan_ips: Vec<String>,
     },
     /// 排布（从发送方的角度）。接收方若 rev 更新，则镜像后保存。
     Layout { side: Side, offset: i32, scale: f64, rev: u64 },
@@ -173,6 +194,12 @@ pub enum Msg {
     ClipFiles { mid: String, count: u32, bytes: u64, tops: u32, dirs: u32, top: String, digest: u64 },
     /// 请对方拨文件连接（本机是主会话的服务端，要用文件连接时发）。
     FileDial,
+    /// 多机发现（Gossip）：发给带 CAP_MULTI 的对端，同步已知其他节点地址以自动组网。
+    Peers { peers: Vec<PeerGossip> },
+    /// 多机 2D 画布排布（LWW 同步）：只发给带 CAP_MULTI 的对端。
+    Canvas { rev: u64, nodes: BTreeMap<String, NodePos> },
+    /// 多机声音路由目标（"off" | "all" | "<node_id>"，LWW 同步）：只发给带 CAP_MULTI 的对端。
+    AudioRoute { target: String, rev: u64 },
 }
 
 /// UDP 明文。
@@ -420,6 +447,18 @@ pub fn sanitize_name(s: String) -> String {
     }
 }
 
+/// 清洗节点 ID：仅保留长度 1..=64 的 ASCII 字母数字和 `-_:.`，统一小写；非法返回空串。
+pub fn sanitize_node_id(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 64 {
+        return String::new();
+    }
+    if !t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.')) {
+        return String::new();
+    }
+    t.to_ascii_lowercase()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -630,10 +669,31 @@ pub(crate) mod tests {
             caps: CAPS,
             num: 2,
             app: "0.1.1".into(),
+            node_id: "0123456789abcdef".into(),
+            listen_port: 47900,
+            lan_ips: vec!["192.168.1.10".into()],
         };
         assert_eq!(rt(&h), h);
         let u = Msg::Update { version: "0.1.1".into() };
         assert_eq!(rt(&u), u);
+        // 多机协议消息往返与标签校验
+        let peers_msg = Msg::Peers {
+            peers: vec![PeerGossip {
+                node_id: "abcdef0123456789".into(),
+                name: "客厅".into(),
+                addrs: vec!["192.168.1.20:47900".into()],
+            }],
+        };
+        assert_eq!(rt(&peers_msg), peers_msg);
+        let mut nodes = BTreeMap::new();
+        nodes.insert("0123456789abcdef".into(), NodePos { x: 0, y: 0, scale: 1.0 });
+        nodes.insert("abcdef0123456789".into(), NodePos { x: 1920, y: 0, scale: 1.0 });
+        let canvas_msg = Msg::Canvas { rev: 42, nodes };
+        assert_eq!(rt(&canvas_msg), canvas_msg);
+        let ar_msg = Msg::AudioRoute { target: "all".into(), rev: 7 };
+        assert_eq!(rt(&ar_msg), ar_msg);
+        let ar_json = serde_json::to_string(&ar_msg).unwrap();
+        assert_eq!(ar_json, r#"{"type":"AudioRoute","target":"all","rev":7}"#);
         // 键盘跟随的消息往返
         for m in [Msg::Active { epoch: 7 }, Msg::KbdEnter { epoch: 8, prev: 3 }, Msg::KbdLeave { epoch: 8 }, Msg::KbdTip] {
             assert_eq!(rt(&m), m);

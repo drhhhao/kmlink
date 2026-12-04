@@ -6,3 +6,11 @@ REVIEW.txt
 /target-ui
 /target-ui2
 /target-ss
+/target-review
+/dist
+/ui/node_modules
+/ui/dist
+/ui/src-tauri/target
+/ui/src-tauri/gen
+/macos/.build
+/macos/dist

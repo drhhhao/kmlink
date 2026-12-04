@@ -1,0 +1,287 @@
+/* ═════════ KMLink · TravelPerk Fresh Lime & Warm Ivory System ═════════ */
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+:root {
+  color-scheme: light;
+  --font-ui: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+
+  /* ── TravelPerk Fresh Lime · Light Palette ── */
+  --win-bg: #FFFFFF;
+  --sidebar-bg: #F6F3EA;
+  --stage-bg: #F6F3EA;
+  --band-bg: #F6F3EA;
+  --band-hover: #ECE8DC;
+  --soft-bg: #F6F3EA;
+  --soft-deep: #ECE8DC;
+  --stone: #D4D1C8;
+  --card-bg: #FFFFFF;
+
+  --nav-hover: rgba(21, 22, 17, 0.055);
+  --nav-active: #C0FF50;
+
+  --ink: #151611;
+  --fg: #151611;
+  --fg2: #5F6155;
+  --fg3: #7A7C6F;
+
+  --line: rgba(21, 22, 17, 0.09);
+  --line-sub: rgba(21, 22, 17, 0.06);
+  --line-strong: rgba(21, 22, 17, 0.22);
+  --ctrl-border: rgba(21, 22, 17, 0.16);
+  --ctrl-border-strong: rgba(21, 22, 17, 0.34);
+  --pill-border: #151611;
+  --win-border: rgba(21, 22, 17, 0.14);
+
+  /* Signature Fresh Lime (ALWAYS paired with #151611 ink, NEVER white text) */
+  --lime: #C0FF50;
+  --lime-hover: #B4F63D;
+  --lime-active: #A6EC2B;
+  --lime-seam: #9BE81E;
+  --lime-soft: #ECFDC8;
+
+  /* Four Equal-Luminance Pastel Semantic Colors (ALL paired with #151611 ink) */
+  --p-sky: #7FDCF7;       /* Mouse / LAN */
+  --p-coral: #FD8A5F;     /* Keyboard / USB / Hotkey */
+  --p-pink: #F0B4ED;      /* Audio / Routing */
+  --p-lavender: #C8A0FC;  /* Clipboard / E2E Crypto */
+
+  /* Primary & Semantic Status */
+  --accent: #151611;
+  --accent-btn: #151611;
+  --accent-btn-hover: #2A2C23;
+  --accent-btn-fg: #FFFFFF;
+  --accent-soft: #ECFDC8;
+  --accent-line: #8FD41A;
+
+  --dot-on: #7BD410;
+  --dot-pause: #E09B1B;
+  --dot-off: #A3A598;
+  --sage: #7BD410;
+  --sage-soft: #ECFDC8;
+  --amber: #B07710;
+  --amber-soft: #FBF1DB;
+  --amber-line: rgba(176, 119, 16, 0.34);
+  --red: #D94032;
+  --red-btn-hover: #BF3427;
+  --red-soft: #FDECE9;
+
+  /* Controls — Light Switch: Olive Charcoal Track + Pure White Knob (user confirmed) */
+  --sw-off: #DDD9CC;
+  --sw-off-knob: #FFFFFF;
+  --sw-on: #151611;
+  --sw-on-knob: #FFFFFF;
+
+  --slider-rail: #DFDBD0;
+  --slider-fill: #151611;
+  --slider-thumb: #151611;
+  --slider-thumb-ring: #FFFFFF;
+
+  --seg-bg: #FFFFFF;
+  --seg-active: #C0FF50;
+  --seg-shadow: 0 2px 8px -2px rgba(21, 22, 17, 0.09), 0 0 0 1px rgba(21, 22, 17, 0.06);
+
+  --btn-bg: transparent;
+  --btn-hover: rgba(21, 22, 17, 0.055);
+  --btn-active: rgba(21, 22, 17, 0.10);
+
+  --input-bg: #F6F3EA;
+  --input-border: rgba(21, 22, 17, 0.14);
+
+  /* Stage & Floating Micro-UI Monitor Cards */
+  --stage-dot: rgba(21, 22, 17, 0.11);
+  --mon-local-bg: #FFFFFF;
+  --mon-peer-bg: #FFFFFF;
+  --mon-peer-hover: #FCFBF7;
+  --micro-shadow: 0 8px 22px -6px rgba(21, 22, 17, 0.08), 0 0 0 1px rgba(21, 22, 17, 0.07);
+  --micro-shadow-active: 0 10px 26px -6px rgba(21, 22, 17, 0.11), 0 0 0 1.25px rgba(21, 22, 17, 0.68);
+
+  --keycap-bg: #F6F3EA;
+  --keycap-border: #151611;
+
+  /* Tray & Popover */
+  --tray-bg: #FFFFFF;
+  --tray-head-bg: #F6F3EA;
+  --tray-foot: #F6F3EA;
+  --pop-shadow: 0 12px 28px -6px rgba(21, 22, 17, 0.16), 0 0 0 1px rgba(21, 22, 17, 0.10);
+  --tray-shadow: 0 14px 36px -8px rgba(21, 22, 17, 0.18), 0 0 0 1px rgba(21, 22, 17, 0.10);
+
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dark {
+  color-scheme: dark;
+
+  /* ── TravelPerk Olive Charcoal · Dark Palette ── */
+  --win-bg: #151611;
+  --sidebar-bg: #1D1E18;
+  --stage-bg: #2F302A;
+  --band-bg: #2F302A;
+  --band-hover: #383932;
+  --soft-bg: #2F302A;
+  --soft-deep: #3B3C35;
+  --stone: #4B4D44;
+  --card-bg: #151611;
+
+  --nav-hover: rgba(246, 243, 234, 0.07);
+  --nav-active: #C0FF50;
+
+  --ink: #151611;
+  --fg: #F6F3EA;
+  --fg2: #B2B2A4;
+  --fg3: #87887B;
+
+  --line: rgba(246, 243, 234, 0.11);
+  --line-sub: rgba(246, 243, 234, 0.07);
+  --line-strong: rgba(246, 243, 234, 0.24);
+  --ctrl-border: rgba(246, 243, 234, 0.18);
+  --ctrl-border-strong: rgba(246, 243, 234, 0.38);
+  --pill-border: rgba(246, 243, 234, 0.44);
+  --win-border: rgba(246, 243, 234, 0.13);
+
+  --lime: #C0FF50;
+  --lime-hover: #B4F63D;
+  --lime-active: #A6EC2B;
+  --lime-seam: #C0FF50;
+  --lime-soft: rgba(192, 255, 80, 0.16);
+
+  /* Primary & Semantic Status in Dark */
+  --accent: #C0FF50;
+  --accent-btn: #C0FF50;
+  --accent-btn-hover: #B4F63D;
+  --accent-btn-fg: #151611;
+  --accent-soft: rgba(192, 255, 80, 0.16);
+  --accent-line: rgba(192, 255, 80, 0.48);
+
+  --dot-on: #C0FF50;
+  --dot-pause: #F0B446;
+  --dot-off: #7D7E72;
+  --sage: #C0FF50;
+  --sage-soft: rgba(192, 255, 80, 0.16);
+  --amber: #F0B446;
+  --amber-soft: rgba(240, 180, 70, 0.16);
+  --amber-line: rgba(240, 180, 70, 0.40);
+  --red: #F0685B;
+  --red-btn-hover: #D95448;
+  --red-soft: rgba(240, 104, 91, 0.16);
+
+  /* Controls — Dark Switch: Crisp Lime Track + Olive Charcoal Knob */
+  --sw-off: #46483F;
+  --sw-off-knob: #D9D7CC;
+  --sw-on: #C0FF50;
+  --sw-on-knob: #151611;
+
+  --slider-rail: #474940;
+  --slider-fill: #C0FF50;
+  --slider-thumb: #C0FF50;
+  --slider-thumb-ring: #151611;
+
+  --seg-bg: #151611;
+  --seg-active: #C0FF50;
+  --seg-shadow: 0 0 0 1px rgba(246, 243, 234, 0.14);
+
+  --btn-bg: transparent;
+  --btn-hover: rgba(246, 243, 234, 0.08);
+  --btn-active: rgba(246, 243, 234, 0.14);
+
+  --input-bg: #23241E;
+  --input-border: rgba(246, 243, 234, 0.16);
+
+  /* Stage & Monitors */
+  --stage-dot: rgba(246, 243, 234, 0.11);
+  --mon-local-bg: #151611;
+  --mon-peer-bg: #151611;
+  --mon-peer-hover: #1C1D17;
+  --micro-shadow: 0 10px 24px -6px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(246, 243, 234, 0.10);
+  --micro-shadow-active: 0 12px 28px -6px rgba(0, 0, 0, 0.56), 0 0 0 1.5px rgba(246, 243, 234, 0.36);
+
+  --keycap-bg: #2F302A;
+  --keycap-border: rgba(246, 243, 234, 0.44);
+
+  /* Tray & Popover */
+  --tray-bg: #151611;
+  --tray-head-bg: #23241E;
+  --tray-foot: #23241E;
+  --pop-shadow: 0 14px 32px -6px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(246, 243, 234, 0.12);
+  --tray-shadow: 0 18px 42px -8px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(246, 243, 234, 0.14);
+}
+
+.os-macos {
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  font-family: var(--font-ui);
+  color: var(--fg);
+  background: transparent;
+  overflow: hidden;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  outline: none;
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+input {
+  font: inherit;
+  color: inherit;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+button:focus-visible,
+[tabindex]:focus-visible {
+  box-shadow: 0 0 0 2px var(--win-bg), 0 0 0 4px var(--lime-seam);
+}
+
+.no-trans,
+.no-trans * {
+  transition: none !important;
+}
+
+.spin {
+  animation: kmlink-spin 0.85s linear infinite;
+}
+
+@keyframes kmlink-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -35,7 +35,6 @@ const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 
 struct Offer {
     mid: [u8; 16],
-    peer_id: u64,
     man: Arc<Manifest>,
     paths: Arc<Vec<PathBuf>>,
     current: bool,
@@ -113,8 +112,9 @@ pub fn start(f: Arc<Files>) {
 }
 
 impl Table {
-    /// 本机复制了文件：登记清单，返回要发给对方的摘要。之前的“当前”清单变旧。
-    pub fn register(&self, man: Manifest, paths: Vec<PathBuf>, peer_id: u64) -> super::Summary {
+    /// 本机复制了文件：登记清单，返回要发给对端们的摘要。之前的“当前”清单变旧。
+    /// 多机环境下任意已认证对端持有 128 位随机 `mid` 均可来拉取。
+    pub fn register(&self, man: Manifest, paths: Vec<PathBuf>) -> super::Summary {
         let mid = super::new_mid();
         let sum = man.summary(&mid);
         let now = Instant::now();
@@ -127,7 +127,7 @@ impl Table {
         while st.offers.len() > KEEP_OLD {
             st.offers.remove(0);
         }
-        st.offers.push(Offer { mid, peer_id, man: Arc::new(man), paths: Arc::new(paths), current: true, created: now, last_req: now, z: None });
+        st.offers.push(Offer { mid, man: Arc::new(man), paths: Arc::new(paths), current: true, created: now, last_req: now, z: None });
         sum
     }
 
@@ -138,13 +138,6 @@ impl Table {
             o.current = false;
             o.last_req = now;
         }
-    }
-
-    pub fn peer_restarted(&self) {
-        let mut st = lock(&self.st);
-        st.offers.clear();
-        st.jobs.clear();
-        st.doing_cancelled = true;
     }
 
     pub fn conn_lost(&self, id: u64) {
@@ -171,9 +164,9 @@ impl Table {
         }
     }
 
-    fn find(&self, st: &mut TState, mid: &[u8; 16], peer: u64) -> Option<usize> {
+    fn find(&self, st: &mut TState, mid: &[u8; 16]) -> Option<usize> {
         let now = Instant::now();
-        let i = st.offers.iter().position(|o| &o.mid == mid && (o.peer_id == peer || o.peer_id == 0))?;
+        let i = st.offers.iter().position(|o| &o.mid == mid)?;
         if st.offers[i].expired(now) {
             st.offers.remove(i);
             return None;
@@ -184,10 +177,9 @@ impl Table {
     }
 
     pub fn on_list_req(&self, c: &Arc<Conn>, rid: u32, mid: [u8; 16]) {
-        let peer = super::get().map(|f| f.peer_id()).unwrap_or(0);
         let z = {
             let mut st = lock(&self.st);
-            let Some(i) = self.find(&mut st, &mid, peer) else {
+            let Some(i) = self.find(&mut st, &mid) else {
                 drop(st);
                 c.send_ctl(Frame::Err { rid, code: E_EXPIRED });
                 return;
@@ -208,9 +200,8 @@ impl Table {
 
     /// 收到 Req。返回 false = 对方违规，断开这条文件连接。
     pub fn on_req(&self, c: &Arc<Conn>, rid: u32, mid: [u8; 16], index: u32, offset: u64, len: u32) -> bool {
-        let peer = super::get().map(|f| f.peer_id()).unwrap_or(0);
         let mut st = lock(&self.st);
-        let Some(i) = self.find(&mut st, &mid, peer) else {
+        let Some(i) = self.find(&mut st, &mid) else {
             drop(st);
             c.send_ctl(Frame::Err { rid, code: E_EXPIRED });
             return true;

@@ -5,15 +5,13 @@
 //! 颜色在 sRGB 里直接混合（和浏览器的 CSS 一样），所以照着设计稿的 HTML 取值就能对上。
 //! 画像素前先 GdiFlush，GDI 文字和像素绘制可以任意交错（后画的盖住先画的）。
 //!
-//! 界面字体（Font::ui，设计稿 设计\字体\ 方向 C）：中文用 “Km Rounded”（源樣黑體圓裁出来的，OFL），英文、数字、·、× 用
-//! Nunito（SemiBold / ExtraBold），都打包在 exe 里（assets/fonts/，tools/fonts.py 只裁了界面用到的字），启动时
-//! `load_fonts()` 私有加载（AddFontMemResourceEx，只本进程可见）。一行字按字符分段：拉丁走 Nunito，其余走 Km Rounded，
-//! Km Rounded 里没有的字（用户起的电脑名里的生僻字等）退回微软雅黑。各段按同一条基线画；竖直居中按字号算
-//! （基线 = 中线 + 0.37em），不按各字体的行高（几款字体的行高差很多）。私有字体没加载成功就整行用雅黑（和以前一样）。
+//! 界面字体（Font::ui）：成熟利落无衬线——中文用 Microsoft YaHei UI，英文、数字、·、× 用 Segoe UI，
+//! 技术参数 / IP / 密钥 / 热键用 Font::mono（Cascadia Mono / Consolas）。各段按同一条基线画；
+//! 竖直居中按字号算（基线 = 中线 + 0.36em）。
 
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
-    AddFontMemResourceEx, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC,
     CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, FONT_QUALITY, GGI_MARK_NONEXISTING_GLYPHS,
     GdiFlush, GetGlyphIndicesW, GetTextExtentPoint32W, GetTextFaceW, GetTextMetricsW, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
     SRCCOPY, SelectObject, SetBkMode, SetTextAlign, SetTextColor, TA_BASELINE, TA_LEFT, TEXTMETRICW, TRANSPARENT, TextOutW,
@@ -167,37 +165,14 @@ pub struct Font {
 /// 超采样倍数。
 const SS: i32 = 4;
 
-// ───────────────────────── 界面字体（私有加载） ─────────────────────────
+// ───────────────────────── 界面字体 ─────────────────────────
 
-static FONT_KM_R: &[u8] = include_bytes!("../assets/fonts/KmRounded-Regular.ttf");
-static FONT_KM_B: &[u8] = include_bytes!("../assets/fonts/KmRounded-Bold.ttf");
-static FONT_NU_SB: &[u8] = include_bytes!("../assets/fonts/Nunito-SemiBold.ttf");
-static FONT_NU_XB: &[u8] = include_bytes!("../assets/fonts/Nunito-ExtraBold.ttf");
-static FONTS_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-/// 私有加载界面字体（每个进程一次；只本进程可见，不装进系统）。返回是否全部加载成功。
+/// 保留启动入口兼容（现改用系统成熟现代无衬线 Segoe UI + Microsoft YaHei UI，无需私有加载圆体）。
 pub fn load_fonts() -> bool {
-    *FONTS_OK.get_or_init(|| {
-        let mut ok = true;
-        for d in [FONT_KM_R, FONT_KM_B, FONT_NU_SB, FONT_NU_XB] {
-            let mut n = 0u32;
-            let h = unsafe { AddFontMemResourceEx(d.as_ptr() as *const _, d.len() as u32, None, &mut n) };
-            if h.is_invalid() || n == 0 {
-                ok = false;
-            }
-        }
-        if !ok {
-            crate::log!("界面字体加载失败，改用微软雅黑");
-        }
-        ok
-    })
+    true
 }
 
-fn fonts_ok() -> bool {
-    FONTS_OK.get().copied().unwrap_or(false)
-}
-
-/// 走拉丁字体（Nunito）的字：ASCII、Latin-1 和几个常用符号。
+/// 走拉丁字体（Segoe UI）的字：ASCII、Latin-1 和几个常用符号。
 fn is_latin(c: char) -> bool {
     (' '..='~').contains(&c) || ('\u{a0}'..='\u{ff}').contains(&c) || matches!(c, '–' | '—' | '‘' | '’' | '“' | '”' | '…' | '·' | '•' | '×')
 }
@@ -208,26 +183,26 @@ impl Font {
         Font::with_quality(faces, px, weight, s, CLEARTYPE_QUALITY)
     }
 
-    /// 界面字体：中文 Km Rounded + 英文数字 Nunito（粗细加一档：常规 → SemiBold，600 及以上 → ExtraBold），
-    /// 缺字退回微软雅黑。私有字体没加载成功就是微软雅黑。q：抗锯齿方式（透明底上用 ANTIALIASED_QUALITY）。
-    /// 画在透明底上的界面字体（灰度抗锯齿），只能经 Painter::text 画：带超采样双胞胎，比 GDI 灰度抗锯齿细腻。
+    /// 透明 / 玻璃底上的界面字体（4× 超采样灰度抗锯齿，笔画锐利无彩边）。
     pub fn ui_smooth(px: f32, weight: i32, s: f32) -> Font {
         let mut f = Font::ui(px, weight, s, ANTIALIASED_QUALITY);
         f.ss = Some(Box::new(Font::ui(px, weight, s * SS as f32, ANTIALIASED_QUALITY)));
         f
     }
 
+    /// 等宽字体（IP / 密钥 / 编号 / 数值读数，支持超采样平滑渲染）。
+    pub fn mono_smooth(px: f32, weight: i32, s: f32) -> Font {
+        let mut f = Font::with_quality(&["Cascadia Mono", "Consolas"], px, weight, s, ANTIALIASED_QUALITY);
+        f.ss = Some(Box::new(Font::with_quality(&["Cascadia Mono", "Consolas"], px, weight, s * SS as f32, ANTIALIASED_QUALITY)));
+        f
+    }
+
+    /// 界面字体：中文 Microsoft YaHei UI + 拉丁 Segoe UI（成熟锐利现代无衬线）。
     pub fn ui(px: f32, weight: i32, s: f32, q: FONT_QUALITY) -> Font {
-        if !fonts_ok() {
-            return Font::with_quality(&["Microsoft YaHei UI"], px, weight, s, q);
-        }
-        let bold = weight >= 600;
-        let h = create_font("Km Rounded", px, if bold { 700 } else { 400 }, s, q);
-        let latin = create_font(if bold { "Nunito ExtraBold" } else { "Nunito SemiBold" }, px, 400, s, q);
-        let fb = create_font("Microsoft YaHei UI", px, weight, s, q);
-        // 单元高度沿用雅黑的比例（布局都是照它排的），基线按字号居中
+        let h = create_font("Microsoft YaHei UI", px, weight, s, q);
+        let latin = create_font("Segoe UI", px, weight, s, q);
         let cell = (px * 1.32).round();
-        Font { h, latin: Some(latin), fb: Some(fb), cell, base: cell / 2.0 + 0.37 * px, px, s, ss: None }
+        Font { h, latin: Some(latin), fb: None, cell, base: cell / 2.0 + 0.36 * px, px, s, ss: None }
     }
 
     /// 竖直居中在 cy（物理像素）时的基线（物理像素）。
@@ -465,6 +440,7 @@ pub struct Painter<'a> {
 }
 
 /// shade 的“内部块”。
+#[allow(dead_code)]
 enum Hole<'g> {
     None,
     Skip(Option<[usize; 4]>),
@@ -519,6 +495,7 @@ pub fn sd_rrect(x: f32, y: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f
 }
 
 /// 误差函数补（Abramowitz–Stegun 7.1.26）。
+#[allow(dead_code)]
 #[inline]
 fn erfc(x: f32) -> f32 {
     let z = x.abs();
@@ -616,12 +593,54 @@ impl<'a> Painter<'a> {
     }
 
     /// 整块铺色（不抗锯齿，用于背景）。
+    #[allow(dead_code)]
     pub fn clear(&mut self, c: Rgba) {
         let v = pack(c);
         self.surf.pixels().fill(v);
     }
 
+    /// 把浮点 RGB 帧缓冲（与当前 Surface 同尺寸）写入 DIB 像素。
+    pub fn copy_from_rgb(&mut self, rgb: &[[f32; 3]], w: usize, h: usize) {
+        let sw = self.surf.w as usize;
+        let sh = self.surf.h as usize;
+        let cw = sw.min(w);
+        let ch = sh.min(h);
+        let dst = self.surf.pixels();
+        for y in 0..ch {
+            let srow = &rgb[y * w..y * w + cw];
+            let drow = &mut dst[y * sw..y * sw + cw];
+            for (d, p) in drow.iter_mut().zip(srow) {
+                let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                *d = 0xFF00_0000 | q(p[0]) << 16 | q(p[1]) << 8 | q(p[2]);
+            }
+        }
+    }
+
+    /// 把当前 DIB 像素读回浮点 RGB（供分层圆角窗口打包预乘 alpha）。
+    pub fn read_to_rgb(&mut self, out: &mut [[f32; 3]], w: usize, h: usize) {
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let sw = self.surf.w as usize;
+        let sh = self.surf.h as usize;
+        let cw = sw.min(w);
+        let ch = sh.min(h);
+        let src = self.surf.pixels();
+        for y in 0..ch {
+            let srow = &src[y * sw..y * sw + cw];
+            let drow = &mut out[y * w..y * w + cw];
+            for (d, &p) in drow.iter_mut().zip(srow) {
+                *d = [
+                    ((p >> 16) & 255) as f32 / 255.0,
+                    ((p >> 8) & 255) as f32 / 255.0,
+                    (p & 255) as f32 / 255.0,
+                ];
+            }
+        }
+    }
+
     /// 竖向线性渐变的矩形（top → bottom，不透明）。颜色差很小时 8 位会出台阶，加 4x4 有序抖动（和浏览器一样）。
+    #[allow(dead_code)]
     pub fn vgrad(&mut self, x: f32, y: f32, w: f32, h: f32, top: Rgba, bottom: Rgba) {
         const BAYER: [f32; 16] = [0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0];
         let s = self.s;
@@ -654,6 +673,7 @@ impl<'a> Painter<'a> {
     }
 
     /// 填充圆角矩形，颜色由 f(逻辑 x, 逻辑 y) 给出（渐变）。
+    #[allow(dead_code)]
     pub fn rrect_with(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, f: impl Fn(f32, f32) -> Rgba) {
         let s = self.s;
         let (cx, cy, hw, hh, rr) = ((x + w / 2.0) * s, (y + h / 2.0) * s, w * s / 2.0, h * s / 2.0, r * s);
@@ -680,6 +700,7 @@ impl<'a> Painter<'a> {
     }
 
     /// CSS box-shadow（外投影）：偏移 dx/dy、模糊半径 blur（σ = blur/2）、扩展 spread。只画在盒子外面（同 CSS）。
+    #[allow(dead_code)]
     pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, dx: f32, dy: f32, blur: f32, spread: f32, c: Rgba) {
         let s = self.s;
         let sig = (blur / 2.0 * s).max(0.3);
@@ -720,6 +741,7 @@ impl<'a> Painter<'a> {
     }
 
     /// 柔光（不裁掉盒子内部），如 CSS box-shadow 0 0 8px 发光。
+    #[allow(dead_code)]
     pub fn glow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, c: Rgba) {
         let s = self.s;
         let sig = (blur / 2.0 * s).max(0.3);

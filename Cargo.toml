@@ -1,22 +1,26 @@
 [package]
 name = "kmlink"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2024"
-description = "两台 Windows 电脑共用一套键鼠 + 剪贴板同步（轻量、单进程）"
+description = "多台 Windows / macOS 电脑共用一套键鼠 + 剪贴板/文件/声音同步（轻量、单进程）"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/drhhhao/kmlink"
+
+[build-dependencies]
+tauri-winres = "0.3"
 
 [dependencies]
 chacha20poly1305 = "0.11.0"
 crossbeam-channel = "0.5"
 getrandom = "0.3"
 hkdf = "0.13.0"
+kmlink_ui_lib = { package = "kmlink-ui", path = "ui/src-tauri", features = ["custom-protocol"] }
 miniz_oxide = "0.9.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 toml = "1.2.0"
-tray-icon = "0.26.1"
+tray-icon = "0.27"
 windows-core = "0.61"
 x25519-dalek = { version = "3.0.0", default-features = false }
 
@@ -46,12 +50,14 @@ features = [
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Ole",
+  "Win32_System_Pipes",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_System_Variant",
   "Win32_UI_Controls",
   "Win32_UI_HiDpi",
+  "Win32_UI_Input",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",

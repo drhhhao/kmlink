@@ -216,7 +216,7 @@ fn worker(hub: Arc<Hub>, rx: Receiver<Cmd>) {
 }
 
 fn peer_can_update(hub: &Hub) -> bool {
-    hub.status().connected && hub.status().peer_caps & crate::proto::CAP_UPDATE != 0
+    hub.status().any_peer_cap(crate::proto::CAP_UPDATE)
 }
 
 fn check(hub: &Hub, manual: bool) {
@@ -324,6 +324,8 @@ fn swap_and_restart(exe: &[u8], version: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&new);
         return Err(format!("换不了文件（{e}）"));
     }
+    // 先通知内嵌 `kmlink.exe ui` 子进程退出，释放 UI 单实例互斥量与旧 exe 句柄，避免新进程清理 kmlink.old.exe 失败
+    crate::ipc::shutdown_ui();
     match spawn_new(&cur) {
         Ok(()) => {
             let _ = version;

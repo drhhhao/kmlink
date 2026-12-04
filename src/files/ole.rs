@@ -416,7 +416,7 @@ pub struct Written {
 enum Cmd {
     Set { remote: Arc<Remote>, g: u64, ver: u64, tries: u32 },
     AddHdrop { mid: [u8; 16], hdrop: Arc<Vec<u8>> },
-    Clear,
+    ClearFrom(String),
     Shutdown(Sender<()>),
 }
 
@@ -554,8 +554,8 @@ pub fn add_hdrop(mid: [u8; 16], hdrop: Vec<u8>) {
     send(Cmd::AddHdrop { mid, hdrop: Arc::new(hdrop) });
 }
 
-pub fn peer_restarted() {
-    send(Cmd::Clear);
+pub fn peer_restarted(node_id: &str) {
+    send(Cmd::ClearFrom(node_id.to_string()));
 }
 
 /// 剪贴板现在的主人是 clip-ole 线程（我们自己放的虚拟文件 / 退出时写的真文件）。
@@ -694,11 +694,13 @@ fn run(rx: Receiver<Cmd>) {
                         Err(e) => crate::log!("文件：加 CF_HDROP 失败：{e}"),
                     }
                 }
-                Cmd::Clear => {
-                    if let Some(c) = cur.take() {
-                        if is_current(&c) {
-                            // SAFETY：清掉自己放的
-                            let _ = unsafe { OleSetClipboard(None) };
+                Cmd::ClearFrom(node_id) => {
+                    if cur.as_ref().is_some_and(|c| c.remote.source_node_id == node_id) {
+                        if let Some(c) = cur.take() {
+                            if is_current(&c) {
+                                // SAFETY：清掉自己放的
+                                let _ = unsafe { OleSetClipboard(None) };
+                            }
                         }
                     }
                 }

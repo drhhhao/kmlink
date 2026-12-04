@@ -64,6 +64,8 @@ pub enum Note {
 /// 收到并校验过的对方清单。
 pub struct Remote {
     pub mid: [u8; 16],
+    /// 清单来源的对端持久化节点 ID（多机按来源节点路由 KMLF 文件连接）。
+    pub source_node_id: String,
     pub man: Manifest,
     /// FILEGROUPDESCRIPTORW 的字节（只建一份）。
     pub desc: Vec<u8>,
@@ -136,7 +138,8 @@ struct FState {
     next_rid: u32,
     next_seq: u64,
     credit: u64,
-    lost_at: Option<Instant>,
+    /// 按对端 `node_id` 分别记录文件连接断开时刻，防止一台断线误杀另一台的续传窗口。
+    lost_at: HashMap<String, Instant>,
     exiting: bool,
 }
 
@@ -236,7 +239,7 @@ impl Fetcher {
     // ------------------------------------------------------------ 拉清单
 
     /// 拉完整清单、校验、登记。阻塞（在工作线程里调）。Err = 原因（日志用）。
-    pub fn get_list(&self, s: &Summary) -> Result<Arc<Remote>, &'static str> {
+    pub fn get_list(&self, source_node_id: &str, s: &Summary) -> Result<Arc<Remote>, &'static str> {
         let files = Self::files().ok_or("没启动")?;
         let mid = super::parse_mid(&s.mid).ok_or("清单 id 不对")?;
         let until = Instant::now() + LIST_WAIT;
@@ -244,7 +247,7 @@ impl Fetcher {
             if Instant::now() > until {
                 return Err("连不上文件连接");
             }
-            let Some(c) = files.conn() else {
+            let Some(c) = files.conn(source_node_id) else {
                 let st = lock(&self.st);
                 if st.exiting {
                     return Err("退出");
@@ -285,7 +288,7 @@ impl Fetcher {
             return Err("清单和摘要对不上");
         }
         let desc = super::descriptor(&man);
-        let remote = Arc::new(Remote { mid, man, desc, summary: s.clone() });
+        let remote = Arc::new(Remote { mid, source_node_id: source_node_id.to_string(), man, desc, summary: s.clone() });
         let mut st = lock(&self.st);
         st.next_seq += 1;
         let seq = st.next_seq;
@@ -300,7 +303,7 @@ impl Fetcher {
 
     fn forget_locked(&self, st: &mut FState, mid: &[u8; 16]) {
         let Some(mut rs) = st.remotes.remove(mid) else { return };
-        let conn = Self::files().and_then(|f| f.current_conn());
+        let conn = Self::files().and_then(|f| f.current_conn(&rs.remote.source_node_id));
         let FState { reqs, credit, .. } = st;
         for f in rs.files.values_mut() {
             let rids = reset(f, 0, reqs, credit);
@@ -383,34 +386,33 @@ impl Fetcher {
         self.cv.notify_all();
     }
 
-    /// 换连接 / 连接没了：在本锁内做 f（f 里可以拿 link 锁：顺序 fetch → link）。f 返回 true 就作废全部在途请求
-    /// （已收到的留着，之后从缓冲末尾接着要）。持着本锁时没人能发新请求，作废的一定都属于已死 / 被换掉的连接。
-    /// up = 换上了新连接（清掉断线时刻）。
-    pub fn on_conn_change(&self, f: impl FnOnce() -> bool, up: bool) {
+    /// 换连接 / 连接没了：在本锁内做 f（f 里可以拿 links 锁：顺序 fetch → links）。f 返回 true 就仅作废
+    /// 属于 `node_id` 的在途请求（已收到的留着，之后从缓冲末尾接着要），不影响其它对端的并发传输。
+    /// up = 换上了新连接（清掉该对端的断线时刻）。
+    pub fn on_conn_change(&self, node_id: &str, f: impl FnOnce() -> bool, up: bool) {
         let mut st = lock(&self.st);
         let FState { remotes, reqs, credit, lost_at, .. } = &mut *st;
         if f() {
-            for rs in remotes.values_mut() {
+            for rs in remotes.values_mut().filter(|r| r.remote.source_node_id == node_id) {
                 for fb in rs.files.values_mut() {
                     drop_inflight(fb, reqs, credit);
                 }
             }
-            reqs.clear();
             if !up {
-                lost_at.get_or_insert(Instant::now());
+                lost_at.entry(node_id.to_string()).or_insert_with(Instant::now);
             }
         }
         if up {
-            *lost_at = None;
+            lost_at.remove(node_id);
         }
         drop(st);
         self.cv.notify_all();
     }
 
-    /// 对方重启：它之前的清单全部作废，正在等的 Read 立即失败。
-    pub fn peer_restarted(&self) {
+    /// 某台对端重启：仅作废来自该对端的清单，正在等的 Read 立即失败。
+    pub fn peer_restarted(&self, node_id: &str) {
         let mut st = lock(&self.st);
-        for rs in st.remotes.values_mut() {
+        for rs in st.remotes.values_mut().filter(|r| r.remote.source_node_id == node_id) {
             rs.dead = Some(ReadErr::Changed);
         }
         drop(st);
@@ -460,9 +462,9 @@ impl Fetcher {
     /// 流被释放：读完了（done）还是半路放弃（用户取消 / 跳过）。
     pub fn stream_close(&self, mid: &[u8; 16], idx: u32, done: bool) {
         let mut st = lock(&self.st);
-        let conn = Self::files().and_then(|f| f.current_conn());
         let FState { remotes, reqs, credit, .. } = &mut *st;
         let Some(rs) = remotes.get_mut(mid) else { return };
+        let conn = Self::files().and_then(|f| f.current_conn(&rs.remote.source_node_id));
         rs.paste.open = rs.paste.open.saturating_sub(1);
         rs.paste.last_close = Some(Instant::now());
         if done {
@@ -478,9 +480,9 @@ impl Fetcher {
     /// 预取半路放弃一个文件：丢掉它的缓冲和在途请求（不算粘贴进度）。
     pub fn drop_file(&self, mid: &[u8; 16], idx: u32) {
         let mut st = lock(&self.st);
-        let conn = Self::files().and_then(|f| f.current_conn());
         let FState { remotes, reqs, credit, .. } = &mut *st;
         let Some(rs) = remotes.get_mut(mid) else { return };
+        let conn = Self::files().and_then(|f| f.current_conn(&rs.remote.source_node_id));
         if let Some(mut f) = rs.files.remove(&idx) {
             let rids = reset(&mut f, 0, reqs, credit);
             cancel(conn.as_ref(), mid, &rids);
@@ -543,7 +545,7 @@ impl Fetcher {
                 }
                 continue;
             }
-            let conn = files.conn();
+            let conn = files.conn(&r.source_node_id);
             let p = pos + filled as u64;
             let mut cancels = Vec::new();
             let mut done = false;
@@ -593,7 +595,7 @@ impl Fetcher {
                 }
                 match &conn {
                     Some(c) => {
-                        *lost_at = None;
+                        lost_at.remove(&r.source_node_id);
                         let sz = sizes(c);
                         let mut rid = || {
                             *next_rid = next_rid.wrapping_add(1).max(1);
@@ -625,7 +627,7 @@ impl Fetcher {
                     }
                     None => {
                         // 断开时刻早于这次 Read 的（上次闲置断开留下的），从这次 Read 起算
-                        let t = (*lost_at.get_or_insert(Instant::now())).max(started);
+                        let t = (*lost_at.entry(r.source_node_id.clone()).or_insert_with(Instant::now)).max(started);
                         if !done && err.is_none() && t.elapsed() > RESUME_WAIT {
                             err = Some(ReadErr::Net);
                         }
@@ -666,12 +668,13 @@ impl Fetcher {
     /// 每 250ms 调一次：返回要弹的提示（谁的、什么）。
     pub fn tick(&self) -> Vec<(Arc<Remote>, Note)> {
         let mut out = Vec::new();
-        let conn = Self::files().and_then(|f| f.current_conn());
+        let files = Self::files();
         let mut st = lock(&self.st);
         let FState { remotes, reqs, credit, .. } = &mut *st;
         for rs in remotes.values_mut() {
             // 预读了没人读的：丢掉
             let mid = rs.remote.mid;
+            let conn = files.and_then(|f| f.current_conn(&rs.remote.source_node_id));
             let stale: Vec<u32> = rs.files.iter().filter(|(_, f)| f.ahead && f.used.elapsed() > READAHEAD_IDLE).map(|(k, _)| *k).collect();
             for k in stale {
                 if let Some(mut f) = rs.files.remove(&k) {
@@ -699,12 +702,13 @@ impl Fetcher {
             } else {
                 None // 只有取消：用户自己取消的，不弹
             };
+            let dur = p.last_close.map_or_else(|| t0.elapsed(), |c| c.saturating_duration_since(t0)).as_secs_f32();
             crate::log!(
                 "文件：一次粘贴结束：完成 {} 个文件，{}，读了 {} KB，用时 {:.1} 秒",
                 p.ok_files,
                 if p.failed { "有失败" } else { "没有失败" },
                 p.read / 1024,
-                t0.elapsed().as_secs_f32() - PASTE_END.as_secs_f32()
+                dur
             );
             *p = Paste::default();
             if let Some(n) = note {

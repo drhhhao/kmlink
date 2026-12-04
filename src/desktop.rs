@@ -50,13 +50,14 @@
 
 use crate::clip::{hash_image, hash_text};
 use crate::config::{AudioMode, Config, StatusFile};
-use crate::geom::Desk;
-use crate::hub::{self, Hub, Out, Status, StreamTx, ToDesktop, ToInput, WM_APP_WAKE};
+use crate::geom::{Desk, NodePos};
+use crate::hub::{self, FanoutTx, Hub, Out, Status, ToDesktop, ToInput, WM_APP_WAKE};
 use crate::proto::{self, Msg, PROTO_VERSION};
 use crate::island::{self, Kind, Note};
 use crate::{clip, config, cursor, log, sys};
 use crossbeam_channel::{Receiver, unbounded};
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -86,6 +87,9 @@ const CLIP_RETRY_MS: u32 = 200;
 /// 写入对方内容时剪贴板被占：重试次数与间隔（毫秒）。
 const WRITE_RETRIES: u32 = 3;
 const WRITE_RETRY_MS: u32 = 300;
+/// 双向同时复制时的决胜窗口（必须小于 WM_CLIPBOARDUPDATE 的 100ms 防抖间隔，
+/// 保证对方收到本机内容后再编辑产生的新消息绝不会落入此窗口）。
+const RACE_WINDOW: Duration = Duration::from_millis(80);
 /// 超过这么多字节（UTF-16）的文字压缩后走低优先级分片通道。
 const BIG_TEXT: usize = 32 * 1024;
 /// 压缩工作线程空闲这么久就退出。
@@ -144,11 +148,13 @@ struct ClipSync {
     synced: Option<u64>,
     /// synced 的改动次数：收到对方内容到真正写入（可能要重试）之间 synced 被别处改过，写入后就不再记为已同步。
     ver: u64,
+    /// 本机最近一次成功提交发往对方的内容的时刻（用于双向同时复制时由主动方决胜，避免两边内容互换分叉）。
+    sent_at: Option<Instant>,
 }
 
 impl ClipSync {
     const fn new() -> ClipSync {
-        ClipSync { generation: 0, synced: None, ver: 0 }
+        ClipSync { generation: 0, synced: None, ver: 0, sent_at: None }
     }
     /// 本机剪贴板有了新内容（任何种类）：返回新代次，之前的压缩任务作废。
     fn local(&mut self) -> u64 {
@@ -158,6 +164,7 @@ impl ClipSync {
     /// 两边不再一致（本机有了不同步的内容、对方内容没写入等）。
     fn forget(&mut self) {
         self.synced = None;
+        self.sent_at = None;
         self.ver += 1;
     }
     /// 本机内容（代次 g、摘要 h）准备发出：代次已过时或两边已同步（回声）就不发；要发就记为已同步。
@@ -169,6 +176,16 @@ impl ClipSync {
         self.ver += 1;
         true
     }
+    /// 本机内容（摘要 h）已提交发往对方：记下发送时刻，供双向同时复制决胜。
+    fn mark_sent(&mut self, h: u64, now: Instant) {
+        if self.synced == Some(h) {
+            self.sent_at = Some(now);
+        }
+    }
+    /// 距离本机刚发出的内容仍在 RACE_WINDOW 内：说明对方此刻到达的消息一定是在看到本机内容之前发出的（并发冲突）。
+    fn in_race_window(&self, now: Instant) -> bool {
+        self.sent_at.is_some_and(|t| now.saturating_duration_since(t) < RACE_WINDOW)
+    }
     /// 收到对方内容、准备写入：本机压缩中的旧内容作废。返回当前 ver（写入成功后交给 `written`）。
     fn incoming(&mut self) -> u64 {
         self.generation += 1;
@@ -178,6 +195,7 @@ impl ClipSync {
     fn written(&mut self, ver: u64, h: u64) {
         if self.ver == ver {
             self.synced = Some(h);
+            self.sent_at = None;
             self.ver += 1;
         }
     }
@@ -185,6 +203,7 @@ impl ClipSync {
     fn unoffer(&mut self, h: u64) {
         if self.synced == Some(h) {
             self.synced = None;
+            self.sent_at = None;
             self.ver += 1;
         }
     }
@@ -209,7 +228,10 @@ fn is_big_text(s: &str) -> bool {
 }
 
 fn is_clip(m: &ToDesktop) -> bool {
-    matches!(m, ToDesktop::ClipText(_) | ToDesktop::ClipData(_) | ToDesktop::ClipFiles(_))
+    matches!(
+        m,
+        ToDesktop::ClipText { .. } | ToDesktop::ClipData { .. } | ToDesktop::ClipFiles { .. }
+    )
 }
 
 /// 一轮 drain：剪贴板消息（ClipText / ClipData）只留最新一条，旧的当场丢弃（释放内存）；其余按原顺序。
@@ -244,6 +266,81 @@ fn cfg_due(loaded: Option<SystemTime>, seen: &mut Option<SystemTime>, now: Optio
         return false;
     }
     true
+}
+
+/// 本线程主动写完 `config.toml` 后同步已加载时间戳：
+/// - 写前磁盘时间戳与已加载一致且没有待确认外部变动 → 刷新 `loaded = after`、清 `seen`，避免 `check_config()` 1 秒后冗余重载；
+/// - 写前已有未加载的外部变动（如对方改名/手改文件）→ 保留旧 `loaded`，让 `check_config()` 照常重载吸收外部变更。
+fn ack_self_cfg_write(
+    loaded: &mut Option<SystemTime>,
+    seen: &mut Option<SystemTime>,
+    before: Option<SystemTime>,
+    after: Option<SystemTime>,
+) {
+    if seen.is_none() && before == *loaded && after.is_some() {
+        *loaded = after;
+        *seen = None;
+    }
+}
+
+/// 从磁盘重载 `config.toml` 时合并内存状态：
+/// - 磁盘缺失 `node_id` 时保留内存中的 `old.node_id`；
+/// - 磁盘 `canvas.rev < old.canvas.rev`（例如 1s 节流写盘尚未落盘）时保留 `old.canvas`，绝不回退；
+/// - 磁盘 `canvas.rev == old.canvas.rev` 时补回 `old.canvas.nodes` 中尚未落盘的自动落位节点（如 `ensure_canvas_entry`）。
+fn merge_reloaded_cfg(old: &Config, reloaded: &mut Config) {
+    if reloaded.node_id.trim().is_empty() && !old.node_id.is_empty() {
+        reloaded.node_id = old.node_id.clone();
+    }
+    if reloaded.canvas.rev < old.canvas.rev {
+        reloaded.canvas = old.canvas.clone();
+    } else if reloaded.canvas.rev == old.canvas.rev {
+        for (k, v) in &old.canvas.nodes {
+            reloaded.canvas.nodes.entry(k.clone()).or_insert(*v);
+        }
+    }
+}
+
+/// 计算旧版 `UiCmd::SetPeerAddr` 清除或替换主对端后需要主动断开的旧对端 `node_id` 列表。
+fn replaced_primary_peer_ids(
+    prev_first: Option<&config::PeerCfg>,
+    new_valid_addr: &str,
+    new_peers: &[config::PeerCfg],
+    st_before: &Status,
+    port: u16,
+) -> Vec<String> {
+    let Some(prev) = prev_first else {
+        return Vec::new();
+    };
+    let prev_canon = crate::ipc::canonical_peer_addr(&prev.addr, port);
+    let new_canon = crate::ipc::canonical_peer_addr(new_valid_addr, port);
+    if !new_valid_addr.is_empty() && !prev_canon.is_empty() && prev_canon == new_canon {
+        return Vec::new();
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if !prev.node_id.trim().is_empty() {
+        candidates.push(prev.node_id.trim().to_string());
+    }
+    if !prev_canon.is_empty() {
+        for (rid, rt) in &st_before.peers {
+            if crate::ipc::canonical_peer_addr(&rt.addr, port) == prev_canon
+                && !candidates.iter().any(|x| x == rid)
+            {
+                candidates.push(rid.clone());
+            }
+        }
+    }
+    candidates.retain(|rid| {
+        let rt_canon = st_before
+            .peers
+            .get(rid)
+            .map(|rt| crate::ipc::canonical_peer_addr(&rt.addr, port))
+            .unwrap_or_default();
+        !new_peers.iter().any(|p| {
+            (!p.node_id.is_empty() && p.node_id == *rid)
+                || (!rt_canon.is_empty() && crate::ipc::canonical_peer_addr(&p.addr, port) == rt_canon)
+        })
+    });
+    candidates
 }
 
 /// 限频：距上次至少 gap 才返回 true（并记下这次）。
@@ -337,7 +434,7 @@ fn run_job(hub: &Hub, job: Job) {
     };
     let Ok(raw_len) = u32::try_from(data.raw_len()) else { return };
     let connected = hub.status().connected;
-    let (tx, rx) = hub::clip_stream(STREAM_LIMIT);
+    let (tx, rx) = hub::fanout_stream(STREAM_LIMIT);
     // 回声判断、CancelClip、开始发送在同一把锁里：先让 net 丢掉旧图片，再开始新内容；
     // 之后才有的更新内容（代次变了）会在它自己的 CancelClip / 新流里顶掉这一条
     let go = sync(|s| {
@@ -362,6 +459,7 @@ fn run_job(hub: &Hub, job: Job) {
     };
     if stream_out(&data, &tx, &|| sync(|s| s.current(generation))) {
         tx.finish();
+        sync(|s| s.mark_sent(h, Instant::now()));
         // 交完了才弹（至多还有 1 MiB 没发出）：和对方写入后弹的那颗差不多同时；没发完就不弹
         hub.to_desktop(ToDesktop::Note(Note { who: hub.cfg().name, kind, detail, ok: true }));
         log!("剪贴板{}已发出（{} KB）", describe_format(format), raw_len / 1024);
@@ -376,7 +474,7 @@ fn run_job(hub: &Hub, job: Job) {
 
 /// 把原始数据流式压缩成 ≤ CHUNK 的分片交给 tx（还没发出的满了就等 net 发走）。
 /// 内容过时（live 为假）、net 不要了：中途返回 false。文字边编码成 UTF-16 LE 边压缩。
-fn stream_out(data: &Payload, tx: &StreamTx, live: &dyn Fn() -> bool) -> bool {
+fn stream_out(data: &Payload, tx: &FanoutTx, live: &dyn Fn() -> bool) -> bool {
     let mut z = proto::Deflater::new();
     let mut emit = |piece: Vec<u8>| tx.send(piece, live);
     match data {
@@ -425,8 +523,17 @@ fn stream_out(data: &Payload, tx: &StreamTx, live: &dyn Fn() -> bool) -> bool {
 /// 托盘提示文字。
 fn tip_text(st: &Status) -> String {
     let mut s = if st.connected {
-        let name = if st.peer_name.is_empty() { "对方".to_string() } else { st.peer_name.chars().take(40).collect() };
-        format!("kmlink · 已连接 {name}")
+        let count = st.connected_count();
+        if count > 1 {
+            format!("kmlink · 已连接 {count} 台")
+        } else {
+            let name = if st.peer_name.is_empty() {
+                "对方".to_string()
+            } else {
+                st.peer_name.chars().take(40).collect()
+            };
+            format!("kmlink · 已连接 {name}")
+        }
     } else {
         "kmlink · 等待连接".to_string()
     };
@@ -444,43 +551,11 @@ fn status_line(st: &Status) -> String {
     t.strip_prefix("kmlink · ").map(str::to_string).unwrap_or(t)
 }
 
-/// 圆角矩形覆盖率（像素中心采样，带 1 像素抗锯齿）。
-fn rrect_cov(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
-    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-    let (hx, hy) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
-    let qx = (px - cx).abs() - (hx - r);
-    let qy = (py - cy).abs() - (hy - r);
-    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    let d = outside + qx.max(qy).min(0.0) - r;
-    (0.5 - d).clamp(0.0, 1.0)
-}
-
-/// 32x32 RGBA 图标：左上浅色方块 + 右下深色方块（中间留一圈透明缝）。
+/// 32x32 RGBA 托盘图标：清新青柠方块 KM 几何字标（在线青柠 #C0FF50 / 离线暖石）。
 fn icon_rgba(connected: bool) -> Vec<u8> {
-    let (back, front): ([u8; 3], [u8; 3]) =
-        if connected { ([0x67, 0xE8, 0xF9], [0x06, 0xB6, 0xD4]) } else { ([0xB4, 0xB9, 0xC2], [0x6B, 0x72, 0x80]) };
-    let n = ICON_SIZE as usize;
-    let mut v = Vec::with_capacity(n * n * 4);
-    for y in 0..n {
-        for x in 0..n {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let b = rrect_cov(px, py, 1.0, 1.0, 20.0, 20.0, 4.5);
-            let gap = rrect_cov(px, py, 10.0, 10.0, 33.0, 33.0, 6.5);
-            let f = rrect_cov(px, py, 12.0, 12.0, 31.0, 31.0, 4.5);
-            let ba = b * (1.0 - gap);
-            // front over back
-            let a = f + ba * (1.0 - f);
-            let mut rgb = [0u8; 3];
-            if a > 0.0 {
-                for i in 0..3 {
-                    let c = front[i] as f32 * f + back[i] as f32 * ba * (1.0 - f);
-                    rgb[i] = (c / a).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-            v.extend_from_slice(&[rgb[0], rgb[1], rgb[2], (a * 255.0).round() as u8]);
-        }
-    }
-    v
+    const ON: &[u8] = include_bytes!("../assets/tray-on.rgba");
+    const OFF: &[u8] = include_bytes!("../assets/tray-off.rgba");
+    (if connected { ON } else { OFF }).to_vec()
 }
 
 // ---------- 开机自启（注册表读写在 sys） ----------
@@ -571,20 +646,25 @@ fn incoming_note(what: &mut Incoming, who: String) -> Note {
 }
 
 /// 对方内容是否写入本机：剪贴板同步开着（未暂停）、在上限内、不为空；图片还要求开着图片同步、格式是 DIB。
-fn accept_incoming(m: ToDesktop, c: &config::ClipCfg, paused: bool) -> Option<Incoming> {
+/// 返回 `(from_id, from_name, Incoming)`。
+fn accept_incoming(m: ToDesktop, c: &config::ClipCfg, paused: bool) -> Option<(String, String, Incoming)> {
     if !c.enabled || paused {
         return None;
     }
     let max_text = c.max_text_kb as usize * 1024;
     match m {
-        ToDesktop::ClipText(t) if !t.is_empty() && t.len() <= max_text => Some(Incoming::Text(t)),
+        ToDesktop::ClipText { from_id, from_name, text } if !text.is_empty() && text.len() <= max_text => {
+            Some((from_id, from_name, Incoming::Text(text)))
+        }
         // 大段文字：net 已算好 UTF-8 长度
-        ToDesktop::ClipData(b) if b.format == clip::CF_UNICODETEXT => {
-            (b.text_len > 0 && b.text_len <= max_text).then_some(Incoming::Data(b))
+        ToDesktop::ClipData { from_id, from_name, blob } if blob.format == clip::CF_UNICODETEXT => {
+            (blob.text_len > 0 && blob.text_len <= max_text).then_some((from_id, from_name, Incoming::Data(blob)))
         }
         // 图片：net 收齐时已校验过 DIB 结构
-        ToDesktop::ClipData(b) if c.images && (b.format == clip::CF_DIB || b.format == clip::CF_DIBV5) => {
-            Some(Incoming::Data(b))
+        ToDesktop::ClipData { from_id, from_name, blob }
+            if c.images && (blob.format == clip::CF_DIB || blob.format == clip::CF_DIBV5) =>
+        {
+            Some((from_id, from_name, Incoming::Data(blob)))
         }
         _ => None,
     }
@@ -592,6 +672,7 @@ fn accept_incoming(m: ToDesktop, c: &config::ClipCfg, paused: bool) -> Option<In
 
 /// 剪贴板被占、还没写进去的对方内容（只留最新一条）。
 struct PendingWrite {
+    from_name: String,
     what: Incoming,
     /// 收到时 ClipSync 的 ver。
     ver: u64,
@@ -639,6 +720,9 @@ struct State {
     upd_tip_seen: Option<String>,
     upd_pending: Option<String>,
     upd_done_at: Option<Instant>,
+    /// 本机局域网 IP 缓存（给 IPC 快照用，每 5 秒刷新一次）。
+    local_ips: Vec<String>,
+    ips_at: Instant,
 }
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -665,9 +749,14 @@ fn cfg_mtime(p: &Path) -> Option<SystemTime> {
 }
 
 fn open_settings() {
+    crate::ipc::hide_tray();
+    if crate::ipc::open_settings() {
+        return;
+    }
     match std::env::current_exe() {
         Ok(exe) => {
-            if let Err(e) = std::process::Command::new(exe).arg("settings").spawn() {
+            // 明确标记 KMLINK_LEGACY_UI=1，确保子进程直走内置 Win32 设置窗，绝不再次回调 IPC 递归拉起
+            if let Err(e) = std::process::Command::new(exe).arg("settings").env("KMLINK_LEGACY_UI", "1").spawn() {
                 log!("打开设置窗口失败：{e}");
             }
         }
@@ -694,8 +783,9 @@ impl State {
             if let Ok((r, left)) = self.trx.try_recv() {
                 if left {
                     crate::panel::close();
+                    crate::ipc::hide_tray();
                     open_settings();
-                } else {
+                } else if !crate::ipc::toggle_tray(r) {
                     crate::panel::toggle(r, self.panel_view());
                 }
                 continue;
@@ -874,21 +964,23 @@ impl State {
         self.upd_pending = None;
         self.upd_tip_seen = Some(v.clone());
         // 对方不支持一键更新时不给按钮（只更新一台会连不上），去托盘 / 设置窗口里更新本机
-        let with_button = !st.connected || st.peer_caps & crate::proto::CAP_UPDATE != 0;
+        let peer_upd = st.any_peer_cap(crate::proto::CAP_UPDATE);
+        let with_button = !st.connected || peer_upd;
         island::update(&island::Upd::Available { version: v.clone(), with_button });
-        if st.connected && st.peer_caps & crate::proto::CAP_UPDATE != 0 {
+        if st.connected && peer_upd {
             self.hub.send(crate::proto::Msg::UpdTip { version: v });
         }
     }
 
     fn handle(&mut self, m: ToDesktop) -> bool {
         match m {
-            m @ (ToDesktop::ClipText(_) | ToDesktop::ClipData(_)) => self.incoming(m),
+            m @ (ToDesktop::ClipText { .. } | ToDesktop::ClipData { .. }) => self.incoming(m),
             ToDesktop::HideCursor => cursor::hide(),
             ToDesktop::ShowCursor => cursor::show(),
             ToDesktop::Status => {
                 self.refresh_tray();
                 crate::panel::refresh(self.panel_view());
+                self.push_ipc_snapshot();
             }
             ToDesktop::ClipForget => sync(|s| s.forget()),
             ToDesktop::PeerForget => {
@@ -905,11 +997,12 @@ impl State {
                 self.refresh_tray();
                 self.update_changed();
                 crate::panel::refresh(self.panel_view());
+                self.push_ipc_snapshot();
             }
             ToDesktop::UpdTipSeen(v) => self.upd_tip_seen = Some(v),
-            ToDesktop::ClipFiles(s) => self.incoming_files(s),
+            ToDesktop::ClipFiles { from_id, from_name, summary } => self.incoming_files(from_id, from_name, summary),
             ToDesktop::FilesScanned { g, r } => self.files_scanned(g, r),
-            ToDesktop::FilesReady { g, ver, r } => self.files_ready(g, ver, r),
+            ToDesktop::FilesReady { from_id: _, from_name, g, ver, r } => self.files_ready(g, ver, from_name, r),
             ToDesktop::FilesWritten(w) => self.files_written(w),
             ToDesktop::FilesSeq(seq) => {
                 LAST_WRITE.with(|w| w.set(Some(seq)));
@@ -925,6 +1018,7 @@ impl State {
                     Note::Cancelled => island::files_cancelled(),
                 }
             }
+            ToDesktop::IpcCmd(cmd, reply_tx) => return self.handle_ipc_cmd(cmd, reply_tx),
             ToDesktop::Quit => return false,
         }
         true
@@ -955,16 +1049,36 @@ impl State {
         self.hub.send(Msg::ClipNote { kind: kind.code(), detail });
     }
 
+    /// 双向/多机同时复制冲突：在 RACE_WINDOW（< 100ms 防抖）内，按持久化 `node_id` 字典序最小者获胜
+    /// （旧版无 node_id 回退主动方优先），保证所有机器收敛到同一份剪贴板内容。
+    fn race_wins(&self, from_id: &str) -> bool {
+        if !sync(|s| s.in_race_window(Instant::now())) {
+            return false;
+        }
+        let my_id = self.hub.cfg().node_id;
+        if !my_id.is_empty() && !from_id.is_empty() && my_id != from_id {
+            my_id.as_str() < from_id
+        } else {
+            self.hub.status().client
+        }
+    }
+
     /// 对方发来的剪贴板内容：校验后写入（剪贴板被占则稍后重试）。
     fn incoming(&mut self, m: ToDesktop) {
-        if let ToDesktop::ClipFiles(s) = m {
-            self.incoming_files(s);
+        if let ToDesktop::ClipFiles { from_id, from_name, summary } = m {
+            self.incoming_files(from_id, from_name, summary);
             return;
         }
-        let what = accept_incoming(m, &self.hub.cfg().clipboard, self.hub.status().paused);
+        let accepted = accept_incoming(m, &self.hub.cfg().clipboard, self.hub.status().paused);
+        if let Some((ref from_id, _, _)) = accepted
+            && self.race_wins(from_id)
+        {
+            log!("剪贴板并发复制冲突：按 node_id 决胜保留本机内容（对方={from_id}）");
+            return;
+        }
         // 有了更新的对方内容：之前没写进去的那条作废
         self.drop_pending();
-        let Some(what) = what else {
+        let Some((_, from_name, what)) = accepted else {
             // 对方剪贴板变了而本机没跟上：两边不再一致
             log!("对方的剪贴板内容没写入（暂停、关闭了同步、类型或大小不符）");
             sync(|s| s.forget());
@@ -972,7 +1086,7 @@ impl State {
             return;
         };
         let ver = sync(|s| s.incoming());
-        self.try_write(PendingWrite { what, ver, tries: 0 });
+        self.try_write(PendingWrite { from_name, what, ver, tries: 0 });
     }
 
     /// 写入对方内容；剪贴板被占则留着，定时器重试。
@@ -987,7 +1101,12 @@ impl State {
             return;
         }
         // 提示要在写入前取（写入成功后那块内存就归系统了）
-        let note = incoming_note(&mut p.what, self.hub.status().peer_name);
+        let who = if p.from_name.trim().is_empty() {
+            self.hub.status().peer_name
+        } else {
+            p.from_name.clone()
+        };
+        let note = incoming_note(&mut p.what, who);
         let r = match &mut p.what {
             Incoming::Text(t) => clip::write_text(self.hwnd, t),
             // 成功则这块内存归系统；失败时还在 b.mem 里（Busy 留着重试，放弃时随 p 释放）
@@ -1074,16 +1193,21 @@ impl State {
             return;
         }
         let (n, kb) = (s.man.items.len(), s.man.bytes / 1024);
-        let sum = f.serve.register(s.man, s.paths, f.peer_id());
+        let sum = f.serve.register(s.man, s.paths);
         log!("本机复制了文件：{n} 项，{kb} KB");
         self.hub.to_net(Out::CancelClip);
         self.hub.send(sum.to_msg());
+        sync(|x| x.mark_sent(digest, Instant::now()));
         self.note(&Note { who: self.hub.cfg().name, kind: Kind::Files, detail: sum.what(), ok: true });
     }
 
     /// 对方复制了文件（摘要）：开着同步就去拉完整清单。
-    fn incoming_files(&mut self, s: crate::files::Summary) {
+    fn incoming_files(&mut self, from_id: String, from_name: String, s: crate::files::Summary) {
         let c = self.hub.cfg().clipboard;
+        if c.enabled && c.files && !self.hub.status().paused && self.race_wins(&from_id) {
+            log!("剪贴板并发复制冲突（文件）：按 node_id 决胜保留本机内容（对方={from_id}）");
+            return;
+        }
         self.drop_pending();
         if !c.enabled || !c.files || self.hub.status().paused {
             log!("对方复制的文件没接收（暂停或关闭了同步）");
@@ -1096,11 +1220,17 @@ impl State {
             let ver = x.incoming();
             (x.generation, ver)
         });
-        crate::files::list_async(s, g, ver);
+        crate::files::list_async(from_id, from_name, s, g, ver);
     }
 
     /// 对方的完整清单到了：写成剪贴板上的虚拟文件。
-    fn files_ready(&mut self, g: u64, ver: u64, r: Result<Arc<crate::files::fetch::Remote>, &'static str>) {
+    fn files_ready(
+        &mut self,
+        g: u64,
+        ver: u64,
+        from_name: String,
+        r: Result<Arc<crate::files::fetch::Remote>, &'static str>,
+    ) {
         if !sync(|x| x.current(g)) {
             return; // 期间本机复制了别的 / 对方又复制了别的
         }
@@ -1110,10 +1240,15 @@ impl State {
                     log!("kmlink 以管理员身份运行且 COM 安全没设成：资源管理器调不进来，不放虚拟文件");
                     sync(|x| x.forget());
                     self.hub.send(Msg::ClipForget);
-                    self.note(&Note { who: self.hub.status().peer_name, kind: Kind::Files, detail: "管理员模式".into(), ok: false });
+                    let who = if from_name.trim().is_empty() {
+                        self.hub.status().peer_name
+                    } else {
+                        from_name
+                    };
+                    self.note(&Note { who, kind: Kind::Files, detail: "管理员模式".into(), ok: false });
                     return;
                 }
-                self.try_write(PendingWrite { what: Incoming::Files(remote), ver, tries: 0 });
+                self.try_write(PendingWrite { from_name, what: Incoming::Files(remote), ver, tries: 0 });
             }
             Err(_) => {
                 sync(|x| x.forget());
@@ -1134,6 +1269,13 @@ impl State {
             self.hub.send(Msg::ClipForget);
             return;
         }
+        let st = self.hub.status();
+        let who = st
+            .peers
+            .get(&w.remote.source_node_id)
+            .map(|p| p.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| st.peer_name.clone());
         match w.r {
             Ok(seq) => {
                 LAST_WRITE.with(|x| x.set(Some(seq)));
@@ -1141,11 +1283,16 @@ impl State {
                 self.hub.to_net(Out::CancelClipSend);
                 sync(|s| s.written(w.ver, w.remote.summary.digest));
                 log!("已写入对方的文件（{} 项，{} KB）", w.remote.man.items.len(), w.remote.man.bytes / 1024);
-                self.note(&Note { who: self.hub.status().peer_name, kind: Kind::Files, detail: w.remote.summary.what(), ok: true });
+                self.note(&Note { who, kind: Kind::Files, detail: w.remote.summary.what(), ok: true });
                 crate::files::prefetch::begin(w.remote);
             }
             Err(clip::WriteError::Busy) if w.tries < WRITE_RETRIES => {
-                self.pending = Some(PendingWrite { what: Incoming::Files(w.remote), ver: w.ver, tries: w.tries + 1 });
+                self.pending = Some(PendingWrite {
+                    from_name: who,
+                    what: Incoming::Files(w.remote),
+                    ver: w.ver,
+                    tries: w.tries + 1,
+                });
                 unsafe {
                     SetTimer(Some(self.hwnd), TIMER_WRITE, WRITE_RETRY_MS, None);
                 }
@@ -1168,7 +1315,7 @@ impl State {
         let audio_hint = match slot {
             0 => String::new(),
             1 | 2 => who(slot),
-            _ => "两台都放".to_string(),
+            _ => if st.connected_count() > 1 { "全部都放".to_string() } else { "两台都放".to_string() },
         };
         crate::panel::View {
             connected: st.connected,
@@ -1179,8 +1326,9 @@ impl State {
             audio_hint,
             mouse: cfg.share.mouse,
             kbd: cfg.share.keyboard,
+            clip: cfg.clipboard.enabled,
             upd: crate::update::state(),
-            peer_upd: st.connected && st.peer_caps & crate::proto::CAP_UPDATE != 0,
+            peer_upd: st.any_peer_cap(crate::proto::CAP_UPDATE),
         }
     }
 
@@ -1206,6 +1354,7 @@ impl State {
                 self.items.check_audio(k);
                 self.save_audio(m);
             }
+            Cmd::Clip(on) => self.save_clip(on),
             Cmd::Check => crate::update::check_now(),
             Cmd::Update => crate::update::update_both(),
             Cmd::Settings => open_settings(),
@@ -1217,6 +1366,833 @@ impl State {
             }
         }
         true
+    }
+
+    fn ipc_snapshot(&mut self, refresh_ips: bool) -> crate::ipc::AppSnapshot {
+        if refresh_ips || self.ips_at.elapsed() >= Duration::from_secs(5) {
+            self.local_ips = crate::ipc::lan_ips();
+            self.ips_at = Instant::now();
+        }
+        let cfg = self.hub.cfg();
+        let st = self.hub.status();
+        crate::ipc::build_snapshot(&cfg, &st, self.local_ips.clone())
+    }
+
+    fn push_ipc_snapshot(&mut self) {
+        let snap = self.ipc_snapshot(false);
+        crate::ipc::push_snapshot(snap);
+    }
+
+    /// 持久化由本线程已同步到 `hub.cfg` 的配置修改，并在无并发外部变动时刷新 `cfg_mtime`，
+    /// 避免每次 UI 点击/拖拽后 1 秒触发冗余的 `"配置文件已变化，重新加载"`。
+    fn persist_cfg(&mut self, base: &Config, err_label: &str, f: impl FnOnce(&mut Config)) {
+        let before = cfg_mtime(&self.hub.cfg_path);
+        match config::update(base, f) {
+            Ok(_) => {
+                let after = cfg_mtime(&self.hub.cfg_path);
+                ack_self_cfg_write(&mut self.cfg_mtime, &mut self.cfg_seen, before, after);
+            }
+            Err(e) => log!("{err_label}：{e}"),
+        }
+    }
+
+    fn primary_peer_id(&self, cfg: &Config, st: &Status) -> Option<String> {
+        st.peers
+            .values()
+            .find(|p| p.connected)
+            .map(|p| p.id.clone())
+            .or_else(|| {
+                cfg.peers.first().and_then(|p| {
+                    if !p.node_id.is_empty() {
+                        Some(p.node_id.clone())
+                    } else if !p.addr.trim().is_empty() {
+                        Some(format!("addr:{}", p.addr.trim()))
+                    } else {
+                        None
+                    }
+                })
+            })
+    }
+
+    fn desk_for_peer(&self, peer_id: &str, st: &Status, cache: &BTreeMap<String, config::CachedPeer>) -> Desk {
+        if let Some(rt) = st.peers.get(peer_id)
+            && rt.monitors_known
+            && !rt.monitors.is_empty()
+        {
+            return Desk::new(rt.monitors.clone());
+        }
+        if let Some(entry) = cache.get(peer_id)
+            && !entry.monitors.is_empty()
+        {
+            return Desk::new(entry.monitors.clone());
+        }
+        crate::ipc::load_peer_monitors_info()
+            .map(|(_, ms)| crate::ipc::desk_from_monitors(&ms))
+            .unwrap_or_else(|| crate::ipc::desk_from_monitors(&crate::ipc::placeholder_peer_monitors()))
+    }
+
+    fn sync_layout_from_canvas(&self, cfg: &mut Config, st: &Status, cache: &BTreeMap<String, config::CachedPeer>) {
+        let Some(pid) = self.primary_peer_id(cfg, st) else {
+            return;
+        };
+        let Some(&ppos) = cfg.canvas.nodes.get(&pid) else {
+            return;
+        };
+        let lpos = cfg.canvas.nodes.get(&cfg.node_id).copied().unwrap_or_default();
+        let pdesk = self.desk_for_peer(&pid, st, cache);
+        if self.desk.is_empty() || pdesk.is_empty() {
+            return;
+        }
+        let derived = crate::geom::canvas_to_layout(&self.desk, lpos, &pdesk, ppos);
+        cfg.layout.layout = derived;
+        cfg.layout.rev = cfg.layout.rev.max(cfg.canvas.rev);
+    }
+
+    fn handle_ipc_cmd(
+        &mut self,
+        cmd: crate::ipc::UiCmd,
+        reply_tx: crossbeam_channel::Sender<crate::ipc::CmdReply>,
+    ) -> bool {
+        use crate::ipc::{CmdReply, UiCmd};
+        let mut keep_running = true;
+        let res: Result<(), String> = match cmd {
+            UiCmd::GetSnapshot => Ok(()),
+            UiCmd::SetPause { paused } => {
+                self.items.pause.set_checked(paused);
+                self.hub.to_input(ToInput::Pause(paused));
+                self.hub.set_status(|s| s.paused = paused);
+                Ok(())
+            }
+            UiCmd::SetShare { mouse, keyboard } => {
+                let cur = self.hub.cfg().share;
+                self.save_share(mouse.unwrap_or(cur.mouse), keyboard.unwrap_or(cur.keyboard));
+                Ok(())
+            }
+            UiCmd::SetMouseSpeed { speed } => {
+                let v = if speed.is_finite() {
+                    (speed.clamp(crate::ipc::SPEED_MIN, crate::ipc::SPEED_MAX) * 20.0).round() / 20.0
+                } else {
+                    1.0
+                };
+                if let Ok(mut g) = self.hub.cfg.write() {
+                    g.input.speed = v;
+                }
+                let c = self.hub.cfg();
+                self.hub.to_input(ToInput::Config(Box::new(c.clone())));
+                self.persist_cfg(&c, "IPC 保存速度失败", |d| d.input.speed = v);
+                Ok(())
+            }
+            UiCmd::SetKbdFollow { enabled } => {
+                self.items.follow.set_checked(enabled);
+                self.save_follow(enabled);
+                Ok(())
+            }
+            UiCmd::SetAudioSlot { slot } => {
+                let c = self.hub.cfg();
+                let st = self.hub.status();
+                let pid = self.primary_peer_id(&c, &st);
+                let currently_on = c.audio.effective_target(&c.node_id, pid.as_deref()) != "off";
+                let m = config::audio_slot_mode(slot.min(3), c.me_one());
+                let t = config::mode_to_target(m, &c.node_id, pid.as_deref());
+                if slot == 0 || currently_on {
+                    self.items.check_audio(slot.min(3));
+                    self.save_audio_target(&t);
+                } else {
+                    // 声音关着时在设置页预选播放位置：更新 last / last_target，打开时即按此位置放
+                    if let Ok(mut g) = self.hub.cfg.write() {
+                        g.audio.last = m;
+                        if t != "off" {
+                            g.audio.last_target = t.clone();
+                        }
+                    }
+                    let c2 = self.hub.cfg();
+                    self.persist_cfg(&c2, "IPC 保存声音位置失败", |d| {
+                        d.audio.last = m;
+                        if t != "off" {
+                            d.audio.last_target = t;
+                        }
+                    });
+                }
+                Ok(())
+            }
+            UiCmd::SetAudioToggle { enabled } => {
+                let c = self.hub.cfg();
+                let st = self.hub.status();
+                let pid = self.primary_peer_id(&c, &st);
+                let target = if enabled {
+                    c.audio.effective_last_target(&c.node_id, pid.as_deref())
+                } else {
+                    "off".into()
+                };
+                self.save_audio_target(&target);
+                Ok(())
+            }
+            UiCmd::SetAudioTarget { target } => {
+                let t_trim = target.trim();
+                if t_trim.is_empty() || t_trim.len() > 64 || t_trim.chars().any(char::is_control) {
+                    Err("声音目标无效".into())
+                } else {
+                    let norm = if t_trim.eq_ignore_ascii_case("off") {
+                        "off".to_string()
+                    } else if t_trim.eq_ignore_ascii_case("all") {
+                        "all".to_string()
+                    } else {
+                        t_trim.to_string()
+                    };
+                    let c = self.hub.cfg();
+                    let st = self.hub.status();
+                    let pid = self.primary_peer_id(&c, &st);
+                    let currently_on = c.audio.effective_target(&c.node_id, pid.as_deref()) != "off";
+                    if norm == "off" || currently_on {
+                        self.save_audio_target(&norm);
+                    } else {
+                        let m = config::target_to_mode(&norm, &c.node_id);
+                        if let Ok(mut g) = self.hub.cfg.write() {
+                            g.audio.last_target = norm.clone();
+                            g.audio.last = m;
+                            g.audio.target = "off".into();
+                            g.audio.mode = AudioMode::Off;
+                        }
+                        let c2 = self.hub.cfg();
+                        self.persist_cfg(&c2, "IPC 保存声音目标失败", |d| {
+                            d.audio.last_target = norm;
+                            d.audio.last = m;
+                            d.audio.target = "off".into();
+                            d.audio.mode = AudioMode::Off;
+                        });
+                    }
+                    Ok(())
+                }
+            }
+            UiCmd::SetAudioVolume { volume } => {
+                let v = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 };
+                if let Ok(mut g) = self.hub.cfg.write() {
+                    g.audio.volume = v;
+                }
+                let c = self.hub.cfg();
+                self.persist_cfg(&c, "IPC 保存音量失败", |d| d.audio.volume = v);
+                Ok(())
+            }
+            UiCmd::SetClipboard { enabled, files, notify } => {
+                if let Some(on) = enabled {
+                    self.save_clip(on);
+                }
+                if files.is_some() || notify.is_some() {
+                    if let Ok(mut g) = self.hub.cfg.write() {
+                        if let Some(f) = files {
+                            g.clipboard.files = f;
+                        }
+                        if let Some(n) = notify {
+                            g.clipboard.notify = n;
+                        }
+                    }
+                    let c = self.hub.cfg();
+                    self.persist_cfg(&c, "IPC 保存剪贴板设置失败", |d| {
+                        if let Some(f) = files {
+                            d.clipboard.files = f;
+                        }
+                        if let Some(n) = notify {
+                            d.clipboard.notify = n;
+                        }
+                    });
+                }
+                Ok(())
+            }
+            UiCmd::SetLayout { side, offset, scale } => match crate::ipc::parse_side(&side) {
+                None => Err("排布方向无效".into()),
+                Some(s) => {
+                    let sc = crate::ipc::sanitize_scale(scale);
+                    let cur = self.hub.cfg();
+                    let st = self.hub.status();
+                    let pid = self.primary_peer_id(&cur, &st);
+                    let cache = config::load_peers_cache();
+                    let pdesk = pid
+                        .as_deref()
+                        .map(|id| self.desk_for_peer(id, &st, &cache))
+                        .unwrap_or_else(|| {
+                            crate::ipc::load_peer_monitors_info()
+                                .map(|(_, ms)| crate::ipc::desk_from_monitors(&ms))
+                                .unwrap_or_else(|| {
+                                    crate::ipc::desk_from_monitors(&crate::ipc::placeholder_peer_monitors())
+                                })
+                        });
+                    let pb = pdesk.bounds();
+                    let (pw, ph) = (pb.w() as f64 * sc, pb.h() as f64 * sc);
+                    let clamped_off = crate::ipc::clamp_offset(self.desk.bounds(), s, pw, ph, offset);
+                    let new_l = crate::geom::Layout { side: s, offset: clamped_off, scale: sc };
+                    let changed = cur.layout.layout.side != new_l.side
+                        || cur.layout.layout.offset != new_l.offset
+                        || (cur.layout.layout.scale - new_l.scale).abs() > 1e-9;
+                    if changed {
+                        let rev = config::next_rev(cur.layout.rev.max(cur.canvas.rev));
+                        let mut updated_canvas = None;
+                        if let Ok(mut g) = self.hub.cfg.write() {
+                            g.layout.layout = new_l;
+                            g.layout.rev = rev;
+                            if let Some(ref peer_id) = pid {
+                                let my_nid = g.node_id.clone();
+                                let lpos = *g.canvas.nodes.entry(my_nid).or_default();
+                                let ppos = crate::geom::layout_to_peer_pos(&self.desk, &pdesk, &new_l, lpos);
+                                g.canvas.nodes.insert(peer_id.clone(), ppos);
+                                g.canvas.rev = rev;
+                                updated_canvas = Some(g.canvas.clone());
+                            }
+                        }
+                        let c = self.hub.cfg();
+                        self.hub.to_input(ToInput::Config(Box::new(c.clone())));
+                        if updated_canvas.is_some() {
+                            self.hub.broadcast(crate::net::canvas_msg(&c));
+                        } else {
+                            self.hub.broadcast(Msg::Layout {
+                                side: new_l.side,
+                                offset: new_l.offset,
+                                scale: new_l.scale,
+                                rev,
+                            });
+                        }
+                        self.persist_cfg(&c, "IPC 保存排布失败", |d| {
+                            d.layout.layout = new_l;
+                            d.layout.rev = d.layout.rev.max(rev);
+                            if let Some(cv) = updated_canvas {
+                                d.canvas = cv;
+                            }
+                        });
+                    }
+                    Ok(())
+                }
+            },
+            UiCmd::SetCanvas { nodes } => {
+                if nodes.is_empty() || nodes.len() > 32 {
+                    Err("排布节点无效".into())
+                } else {
+                    let mut sanitized: BTreeMap<String, NodePos> = BTreeMap::new();
+                    let mut bad = false;
+                    for (k, pos) in nodes {
+                        let id = k.trim();
+                        if id.is_empty() || id.len() > 64 || id.chars().any(char::is_control) || !pos.sane() {
+                            bad = true;
+                            break;
+                        }
+                        sanitized.insert(id.to_string(), crate::ipc::sanitize_node_pos(pos));
+                    }
+                    if bad || sanitized.is_empty() {
+                        Err("排布坐标无效".into())
+                    } else {
+                        let cur = self.hub.cfg();
+                        if !cur.node_id.is_empty() && !sanitized.contains_key(&cur.node_id) {
+                            let lp = cur.canvas.nodes.get(&cur.node_id).copied().unwrap_or_default();
+                            sanitized.insert(cur.node_id.clone(), lp);
+                        }
+                        let changed = cur.canvas.nodes != sanitized;
+                        if changed {
+                            let st = self.hub.status();
+                            let cache = config::load_peers_cache();
+                            let rev = config::next_rev(cur.canvas.rev);
+                            let mut saved_canvas = None;
+                            let mut saved_layout = None;
+                            if let Ok(mut g) = self.hub.cfg.write() {
+                                g.canvas.nodes = sanitized;
+                                g.canvas.rev = rev;
+                                self.sync_layout_from_canvas(&mut g, &st, &cache);
+                                saved_canvas = Some(g.canvas.clone());
+                                saved_layout = Some(g.layout.clone());
+                            }
+                            let c = self.hub.cfg();
+                            self.hub.to_input(ToInput::Config(Box::new(c.clone())));
+                            self.hub.broadcast(crate::net::canvas_msg(&c));
+                            self.persist_cfg(&c, "IPC 保存多机排布失败", |d| {
+                                if let Some(cv) = saved_canvas {
+                                    d.canvas = cv;
+                                }
+                                if let Some(ly) = saved_layout {
+                                    d.layout = ly;
+                                }
+                            });
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            UiCmd::SetCanvasNode { id, x, y, scale } => {
+                let id_trim = id.trim();
+                let raw_pos = NodePos { x, y, scale };
+                if id_trim.is_empty() || id_trim.len() > 64 || id_trim.chars().any(char::is_control) {
+                    Err("节点标识无效".into())
+                } else if !raw_pos.sane() {
+                    Err("排布坐标无效".into())
+                } else {
+                    let pos = crate::ipc::sanitize_node_pos(raw_pos);
+                    let cur = self.hub.cfg();
+                    let changed = cur.canvas.nodes.get(id_trim) != Some(&pos);
+                    if changed {
+                        let st = self.hub.status();
+                        let cache = config::load_peers_cache();
+                        let rev = config::next_rev(cur.canvas.rev);
+                        let mut saved_canvas = None;
+                        let mut saved_layout = None;
+                        if let Ok(mut g) = self.hub.cfg.write() {
+                            if !g.node_id.is_empty() {
+                                let my_nid = g.node_id.clone();
+                                g.canvas.nodes.entry(my_nid).or_default();
+                            }
+                            g.canvas.nodes.insert(id_trim.to_string(), pos);
+                            g.canvas.rev = rev;
+                            self.sync_layout_from_canvas(&mut g, &st, &cache);
+                            saved_canvas = Some(g.canvas.clone());
+                            saved_layout = Some(g.layout.clone());
+                        }
+                        let c = self.hub.cfg();
+                        self.hub.to_input(ToInput::Config(Box::new(c.clone())));
+                        self.hub.broadcast(crate::net::canvas_msg(&c));
+                        self.persist_cfg(&c, "IPC 保存节点排布失败", |d| {
+                            if let Some(cv) = saved_canvas {
+                                d.canvas = cv;
+                            }
+                            if let Some(ly) = saved_layout {
+                                d.layout = ly;
+                            }
+                        });
+                    }
+                    Ok(())
+                }
+            }
+            UiCmd::SetLocalName { name } => match crate::ipc::clean_name(&name) {
+                None => Err("名字不能为空且最多 16 字".into()),
+                Some(clean) => {
+                    let changed = self.hub.cfg().name != clean;
+                    if changed {
+                        if let Ok(mut g) = self.hub.cfg.write() {
+                            g.name = clean.clone();
+                        }
+                        let c = self.hub.cfg();
+                        self.hub.send(hello(&c, self.desk.clone(), self.dpis.clone()));
+                        self.persist_cfg(&c, "IPC 保存本机名失败", |d| d.name = clean);
+                    }
+                    Ok(())
+                }
+            },
+            UiCmd::RenamePeer { name } => match crate::ipc::clean_name(&name) {
+                None => Err("名字不能为空且最多 16 字".into()),
+                Some(clean) => {
+                    let st = self.hub.status();
+                    if !st.connected {
+                        Err("未连接对方".into())
+                    } else {
+                        log!("IPC：把对方改名为 {clean}");
+                        if let Some(pid) = self.primary_peer_id(&self.hub.cfg(), &st)
+                            && st.peers.get(&pid).is_some_and(|p| p.connected)
+                        {
+                            self.hub.send_to(pid, Msg::Rename { name: clean });
+                        } else {
+                            self.hub.send(Msg::Rename { name: clean });
+                        }
+                        Ok(())
+                    }
+                }
+            },
+            UiCmd::RenamePeerById { id, name } => match crate::ipc::clean_name(&name) {
+                None => Err("名字不能为空且最多 16 字".into()),
+                Some(clean) => {
+                    let id_trim = id.trim();
+                    let cur = self.hub.cfg();
+                    if !id_trim.is_empty() && id_trim == cur.node_id {
+                        if cur.name != clean {
+                            if let Ok(mut g) = self.hub.cfg.write() {
+                                g.name = clean.clone();
+                            }
+                            let c = self.hub.cfg();
+                            self.hub.send(hello(&c, self.desk.clone(), self.dpis.clone()));
+                            self.persist_cfg(&c, "IPC 保存本机名失败", |d| d.name = clean);
+                        }
+                        Ok(())
+                    } else if self.hub.status().peers.get(id_trim).is_some_and(|p| p.connected) {
+                        log!("IPC：把对方 {id_trim} 改名为 {clean}");
+                        self.hub.send_to(id_trim, Msg::Rename { name: clean });
+                        Ok(())
+                    } else {
+                        Err("未连接对方".into())
+                    }
+                }
+            },
+            UiCmd::SetPeerAddr { peer } => {
+                self.local_ips = crate::ipc::lan_ips();
+                self.ips_at = Instant::now();
+                match crate::ipc::validate_peer_addr(&peer, &self.local_ips) {
+                    Err(e) => Err(e.into()),
+                    Ok(valid) => {
+                        let cache = config::load_peers_cache();
+                        let st_before = self.hub.status();
+                        let mut changed = false;
+                        let mut saved_peers = Vec::new();
+                        let mut saved_peer = String::new();
+                        let mut disconnect_ids: Vec<String> = Vec::new();
+                        if let Ok(mut g) = self.hub.cfg.write() {
+                            let port = g.port;
+                            let target_canon = crate::ipc::canonical_peer_addr(&valid, port);
+                            let before = (g.peer.clone(), g.peers.clone());
+                            let prev_first = g.peers.first().cloned().or_else(|| {
+                                let t = g.peer.trim();
+                                (!t.is_empty()).then(|| config::PeerCfg {
+                                    addr: t.to_string(),
+                                    node_id: String::new(),
+                                    name: String::new(),
+                                })
+                            });
+                            if valid.is_empty() {
+                                if !g.peers.is_empty() {
+                                    g.peers.remove(0);
+                                }
+                                g.peer.clear();
+                            } else {
+                                let matched = cache.iter().find(|(cid, entry)| {
+                                    cid.as_str() != g.node_id
+                                        && !entry.last_addr.trim().is_empty()
+                                        && crate::ipc::canonical_peer_addr(&entry.last_addr, port) == target_canon
+                                });
+                                if g.peers.is_empty() {
+                                    g.peers.push(config::PeerCfg {
+                                        addr: valid.clone(),
+                                        node_id: matched.map(|(cid, _)| cid.clone()).unwrap_or_default(),
+                                        name: matched.map(|(_, e)| e.name.trim().to_string()).unwrap_or_default(),
+                                    });
+                                } else {
+                                    let same = crate::ipc::canonical_peer_addr(&g.peers[0].addr, port) == target_canon;
+                                    g.peers[0].addr = valid.clone();
+                                    if !same {
+                                        g.peers[0].node_id = matched.map(|(cid, _)| cid.clone()).unwrap_or_default();
+                                        g.peers[0].name = matched.map(|(_, e)| e.name.trim().to_string()).unwrap_or_default();
+                                    }
+                                }
+                            }
+                            g.migrate_peers();
+                            disconnect_ids = replaced_primary_peer_ids(
+                                prev_first.as_ref(),
+                                &valid,
+                                &g.peers,
+                                &st_before,
+                                port,
+                            );
+                            changed = before.0 != g.peer || before.1 != g.peers;
+                            saved_peer = g.peer.clone();
+                            saved_peers = g.peers.clone();
+                        }
+                        if !disconnect_ids.is_empty() {
+                            let drop_set: HashSet<&str> = disconnect_ids.iter().map(String::as_str).collect();
+                            {
+                                let mut st = self.hub.status.lock().unwrap_or_else(|e| e.into_inner());
+                                for rid in &disconnect_ids {
+                                    st.peers.remove(rid);
+                                }
+                                if st.driving_id.as_deref().is_some_and(|x| drop_set.contains(x)) {
+                                    st.driving_id = None;
+                                }
+                                if st.driven_by.as_deref().is_some_and(|x| drop_set.contains(x)) {
+                                    st.driven_by = None;
+                                }
+                                if st.kbd_out_id.as_deref().is_some_and(|x| drop_set.contains(x)) {
+                                    st.kbd_out_id = None;
+                                }
+                                if st.kbd_in_id.as_deref().is_some_and(|x| drop_set.contains(x)) {
+                                    st.kbd_in_id = None;
+                                }
+                                st.refresh_summary(None);
+                            }
+                            for rid in disconnect_ids {
+                                self.hub.to_net(Out::DisconnectPeer { node_id: rid });
+                            }
+                        }
+                        if changed {
+                            let c = self.hub.cfg();
+                            self.persist_cfg(&c, "IPC 保存对方地址失败", |d| {
+                                d.peer = saved_peer;
+                                d.peers = saved_peers;
+                                d.migrate_peers();
+                            });
+                            self.hub.to_net(Out::WakeDialer);
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            UiCmd::AddPeer { addr } => {
+                self.local_ips = crate::ipc::lan_ips();
+                self.ips_at = Instant::now();
+                let trimmed = addr.trim();
+                if trimmed.is_empty() {
+                    Err("请输入对方地址".into())
+                } else {
+                    match crate::ipc::validate_peer_addr(trimmed, &self.local_ips) {
+                        Err(e) => Err(e.into()),
+                        Ok(valid) => {
+                            let cache = config::load_peers_cache();
+                            let mut err_msg: Option<&'static str> = None;
+                            let mut saved_peers = Vec::new();
+                            let mut saved_peer = String::new();
+                            if let Ok(mut g) = self.hub.cfg.write() {
+                                let port = g.port;
+                                let target_canon = crate::ipc::canonical_peer_addr(&valid, port);
+                                if g.peers
+                                    .iter()
+                                    .any(|p| crate::ipc::canonical_peer_addr(&p.addr, port) == target_canon)
+                                {
+                                    err_msg = Some("该地址已存在");
+                                } else if g.peers.len() >= proto::MAX_PEERS {
+                                    err_msg = Some("最多支持 8 台对方电脑");
+                                } else {
+                                    let matched = cache.iter().find(|(cid, entry)| {
+                                        cid.as_str() != g.node_id
+                                            && !entry.last_addr.trim().is_empty()
+                                            && crate::ipc::canonical_peer_addr(&entry.last_addr, port) == target_canon
+                                    });
+                                    g.peers.push(config::PeerCfg {
+                                        addr: valid,
+                                        node_id: matched.map(|(cid, _)| cid.clone()).unwrap_or_default(),
+                                        name: matched.map(|(_, e)| e.name.trim().to_string()).unwrap_or_default(),
+                                    });
+                                    g.migrate_peers();
+                                    saved_peer = g.peer.clone();
+                                    saved_peers = g.peers.clone();
+                                }
+                            }
+                            if let Some(e) = err_msg {
+                                Err(e.into())
+                            } else {
+                                let c = self.hub.cfg();
+                                self.persist_cfg(&c, "IPC 添加对方失败", |d| {
+                                    d.peer = saved_peer;
+                                    d.peers = saved_peers;
+                                    d.migrate_peers();
+                                });
+                                self.hub.to_net(Out::WakeDialer);
+                                Ok(())
+                            }
+                        }
+                    }
+                }
+            }
+            UiCmd::RemovePeer { id, addr } => {
+                let id_trim = id.trim();
+                let addr_trim = addr.as_deref().map(str::trim).unwrap_or("");
+                if id_trim.is_empty() && addr_trim.is_empty() {
+                    Err("缺少目标标识".into())
+                } else {
+                    let mut removed_ids: HashSet<String> = HashSet::new();
+                    if !id_trim.is_empty() {
+                        removed_ids.insert(id_trim.to_string());
+                    }
+                    let synth_addr = id_trim.strip_prefix("addr:").unwrap_or("");
+                    let cur = self.hub.cfg();
+                    let port = cur.port;
+                    let addr_canon = crate::ipc::canonical_peer_addr(addr_trim, port);
+                    let synth_canon = crate::ipc::canonical_peer_addr(synth_addr, port);
+
+                    // 同时匹配活跃会话里按地址对应到的 node_id
+                    let st_before = self.hub.status();
+                    for (rid, rt) in &st_before.peers {
+                        let rt_canon = crate::ipc::canonical_peer_addr(&rt.addr, port);
+                        if rid == id_trim
+                            || (!addr_canon.is_empty() && rt_canon == addr_canon)
+                            || (!synth_canon.is_empty() && rt_canon == synth_canon)
+                        {
+                            removed_ids.insert(rid.clone());
+                        }
+                    }
+
+                    let mut canvas_changed = false;
+                    let mut audio_changed = false;
+                    let mut saved_peer = String::new();
+                    let mut saved_peers = Vec::new();
+                    let mut saved_canvas = None;
+                    let mut saved_audio = None;
+                    if let Ok(mut g) = self.hub.cfg.write() {
+                        g.peers.retain(|p| {
+                            let p_canon = crate::ipc::canonical_peer_addr(&p.addr, port);
+                            let match_id = !id_trim.is_empty()
+                                && ((!p.node_id.is_empty() && p.node_id == id_trim)
+                                    || (p.node_id.is_empty() && format!("addr:{}", p.addr) == id_trim));
+                            let match_addr = !addr_canon.is_empty() && !p_canon.is_empty() && p_canon == addr_canon;
+                            let match_synth = !synth_canon.is_empty() && !p_canon.is_empty() && p_canon == synth_canon;
+                            let remove = match_id || match_addr || match_synth;
+                            if remove {
+                                if !p.node_id.is_empty() {
+                                    removed_ids.insert(p.node_id.clone());
+                                }
+                                if !p.addr.is_empty() {
+                                    removed_ids.insert(format!("addr:{}", p.addr));
+                                }
+                            }
+                            !remove
+                        });
+                        g.migrate_peers();
+                        for rid in &removed_ids {
+                            if rid != &g.node_id && g.canvas.nodes.remove(rid).is_some() {
+                                canvas_changed = true;
+                            }
+                        }
+                        if canvas_changed {
+                            g.canvas.rev = config::next_rev(g.canvas.rev);
+                        }
+                        if removed_ids.contains(g.audio.target.trim()) {
+                            let nid = g.node_id.clone();
+                            g.audio.set_target("off", &nid);
+                            g.audio.rev = config::next_rev(g.audio.rev);
+                            g.audio.rev_mode = Some(AudioMode::Off);
+                            audio_changed = true;
+                        }
+                        if removed_ids.contains(g.audio.last_target.trim()) {
+                            g.audio.last_target = "all".into();
+                            g.audio.last = AudioMode::Both;
+                        }
+                        saved_peer = g.peer.clone();
+                        saved_peers = g.peers.clone();
+                        saved_canvas = Some(g.canvas.clone());
+                        saved_audio = Some(g.audio.clone());
+                    }
+
+                    // 同步从运行态 Status 和 peers.json 缓存清除，保证本次 CmdReply 快照立刻不含被删节点
+                    {
+                        let mut st = self.hub.status.lock().unwrap_or_else(|e| e.into_inner());
+                        for rid in &removed_ids {
+                            st.peers.remove(rid);
+                        }
+                        if st.driving_id.as_deref().is_some_and(|x| removed_ids.contains(x)) {
+                            st.driving_id = None;
+                        }
+                        if st.driven_by.as_deref().is_some_and(|x| removed_ids.contains(x)) {
+                            st.driven_by = None;
+                        }
+                        if st.kbd_out_id.as_deref().is_some_and(|x| removed_ids.contains(x)) {
+                            st.kbd_out_id = None;
+                        }
+                        if st.kbd_in_id.as_deref().is_some_and(|x| removed_ids.contains(x)) {
+                            st.kbd_in_id = None;
+                        }
+                        st.refresh_summary(None);
+                    }
+                    let cache_before = config::load_peers_cache();
+                    for (cid, entry) in &cache_before {
+                        let e_canon = crate::ipc::canonical_peer_addr(&entry.last_addr, port);
+                        if removed_ids.contains(cid)
+                            || (!addr_canon.is_empty() && !e_canon.is_empty() && e_canon == addr_canon)
+                            || (!synth_canon.is_empty() && !e_canon.is_empty() && e_canon == synth_canon)
+                        {
+                            config::remove_peer_cache_entry(cid);
+                        }
+                    }
+
+                    let c = self.hub.cfg();
+                    self.persist_cfg(&c, "IPC 删除对方失败", |d| {
+                        d.peer = saved_peer;
+                        d.peers = saved_peers;
+                        if let Some(cv) = saved_canvas {
+                            d.canvas = cv;
+                        }
+                        if let Some(au) = saved_audio {
+                            d.audio = au;
+                        }
+                        d.migrate_peers();
+                    });
+                    self.hub.to_input(ToInput::Config(Box::new(c.clone())));
+                    if canvas_changed {
+                        self.hub.broadcast(crate::net::canvas_msg(&c));
+                    }
+                    if audio_changed {
+                        self.hub.broadcast(Msg::AudioRoute {
+                            target: c.audio.target.clone(),
+                            rev: c.audio.rev,
+                        });
+                    }
+                    for rid in removed_ids {
+                        if !rid.starts_with("addr:") {
+                            self.hub.to_net(Out::DisconnectPeer { node_id: rid });
+                        }
+                    }
+                    self.hub.to_net(Out::WakeDialer);
+                    Ok(())
+                }
+            }
+            UiCmd::SetKey { key } => {
+                let k: String = key.chars().filter(|c| !c.is_whitespace()).collect();
+                if config::parse_key(&k).is_none() {
+                    Err("须为 64 位十六进制".into())
+                } else {
+                    let lower = k.to_ascii_lowercase();
+                    if self.hub.cfg().key != lower {
+                        if let Ok(mut g) = self.hub.cfg.write() {
+                            g.key = lower.clone();
+                        }
+                        let c = self.hub.cfg();
+                        self.persist_cfg(&c, "IPC 保存密钥失败", |d| d.key = lower);
+                    }
+                    Ok(())
+                }
+            }
+            UiCmd::RotateKey => {
+                let fresh = config::new_key_hex();
+                if let Ok(mut g) = self.hub.cfg.write() {
+                    g.key = fresh.clone();
+                }
+                let c = self.hub.cfg();
+                self.persist_cfg(&c, "IPC 换新密钥失败", |d| d.key = fresh);
+                Ok(())
+            }
+            UiCmd::SetAutostart { enabled } => {
+                sys::autostart_set(enabled);
+                let actual = sys::autostart_get().is_some();
+                self.items.autostart.set_checked(actual);
+                self.save_autostart(actual);
+                Ok(())
+            }
+            UiCmd::SetHotkey { vk } => {
+                if !crate::ipc::hotkey_ok(vk) {
+                    Err("只能用功能键".into())
+                } else {
+                    if let Ok(mut g) = self.hub.cfg.write() {
+                        g.input.hotkey_vk = vk;
+                    }
+                    let c = self.hub.cfg();
+                    self.hub.to_input(ToInput::Config(Box::new(c.clone())));
+                    self.persist_cfg(&c, "IPC 保存热键失败", |d| d.input.hotkey_vk = vk);
+                    Ok(())
+                }
+            }
+            UiCmd::CheckUpdate => {
+                crate::update::check_now();
+                Ok(())
+            }
+            UiCmd::StartUpdate => {
+                crate::update::update_both();
+                Ok(())
+            }
+            UiCmd::OpenSettings => {
+                crate::ipc::hide_tray();
+                if crate::ipc::open_settings() {
+                    Ok(())
+                } else {
+                    Err("未找到 Tauri 界面".into())
+                }
+            }
+            UiCmd::OpenConfigDir => {
+                open_config_dir();
+                Ok(())
+            }
+            UiCmd::Quit => {
+                log!("IPC：退出");
+                self.tray = None;
+                self.hub.to_input(ToInput::Quit);
+                keep_running = false;
+                Ok(())
+            }
+        };
+        let snap = self.ipc_snapshot(false);
+        let reply = match res {
+            Ok(()) => CmdReply::ok(snap.clone()),
+            Err(e) => CmdReply::err(e),
+        };
+        let _ = reply_tx.send(reply);
+        crate::ipc::push_snapshot(snap);
+        crate::panel::refresh(self.panel_view());
+        keep_running
     }
 
     /// 菜单事件；返回 false 表示退出。
@@ -1261,9 +2237,7 @@ impl State {
         }
         let c = self.hub.cfg();
         self.hub.to_input(ToInput::Config(Box::new(c.clone())));
-        if let Err(e) = config::update(&c, |c| c.input.kbd_follow = on) {
-            log!("保存配置失败：{e}");
-        }
+        self.persist_cfg(&c, "保存配置失败", |c| c.input.kbd_follow = on);
     }
 
     /// 托盘面板的鼠标 / 键盘开关：内存里先改（新 rev），马上通知 input、发给对方，再存进配置文件（只动这一项）。
@@ -1281,32 +2255,75 @@ impl State {
         let c = self.hub.cfg();
         self.hub.to_input(ToInput::Config(Box::new(c.clone())));
         self.hub.send(crate::net::share_msg(&c));
-        if let Err(e) = config::update(&c, |d| d.share = share) {
-            log!("保存配置失败：{e}");
-        }
+        self.persist_cfg(&c, "保存配置失败", |d| d.share = share);
     }
 
-    /// 托盘“声音”：内存里先改（新 rev，声音控制线程马上同步给对方），再存进配置文件（只动声音模式）。
-    fn save_audio(&mut self, m: AudioMode) {
-        let cur = self.hub.cfg().audio;
-        if cur.mode == m {
+    /// 托盘面板的剪贴板开关：内存里先改，再存进配置文件（只动 clipboard.enabled）。
+    fn save_clip(&mut self, on: bool) {
+        if self.hub.cfg().clipboard.enabled == on {
             return;
         }
-        log!("托盘：声音 {}", m.as_str());
-        let rev = config::next_rev(cur.rev);
+        log!("托盘：剪贴板{}", if on { "开" } else { "关" });
         if let Ok(mut g) = self.hub.cfg.write() {
-            g.audio.set_mode(m);
-            g.audio.rev = rev;
-            g.audio.rev_mode = Some(m);
+            g.clipboard.enabled = on;
+        }
+        if !on {
+            sync(|s| s.forget());
         }
         let c = self.hub.cfg();
-        if let Err(e) = config::update(&c, |d| {
-            d.audio.set_mode(m);
-            d.audio.rev = d.audio.rev.max(rev);
-            d.audio.rev_mode = Some(m);
-        }) {
-            log!("保存配置失败：{e}");
+        self.persist_cfg(&c, "保存配置失败", |d| d.clipboard.enabled = on);
+    }
+
+    /// 托盘“声音”（旧版 2-PC AudioMode 入口）：转换为多机目标并统一走 `save_audio_target`。
+    fn save_audio(&mut self, m: AudioMode) {
+        let c = self.hub.cfg();
+        let st = self.hub.status();
+        let pid = self.primary_peer_id(&c, &st);
+        let target = config::mode_to_target(m, &c.node_id, pid.as_deref());
+        self.save_audio_target(&target);
+    }
+
+    /// 多机声音路由目标保存与广播（同时镜像到旧版 `audio.mode` 与托盘勾选项）。
+    fn save_audio_target(&mut self, target: &str) {
+        let cur = self.hub.cfg();
+        let st = self.hub.status();
+        let pid = self.primary_peer_id(&cur, &st);
+        let prev_eff = cur.audio.effective_target(&cur.node_id, pid.as_deref());
+        let next = if target.trim().eq_ignore_ascii_case("off") || target.trim().is_empty() {
+            "off".to_string()
+        } else if target.trim().eq_ignore_ascii_case("all") {
+            "all".to_string()
+        } else {
+            target.trim().to_string()
+        };
+        if prev_eff == next && cur.audio.target == next {
+            return;
         }
+        log!("声音路由：{next}");
+        let rev = config::next_rev(cur.audio.rev);
+        let m = config::target_to_mode(&next, &cur.node_id);
+        let mut saved_audio = None;
+        if let Ok(mut g) = self.hub.cfg.write() {
+            let nid = g.node_id.clone();
+            g.audio.set_target(&next, &nid);
+            g.audio.rev = rev;
+            g.audio.rev_mode = Some(m);
+            saved_audio = Some(g.audio.clone());
+        }
+        let c = self.hub.cfg();
+        let slot = config::audio_mode_slot(c.audio.mode, c.me_one());
+        self.items.check_audio(slot);
+        self.hub.broadcast(Msg::AudioRoute { target: next, rev });
+        self.persist_cfg(&c, "保存配置失败", |d| {
+            if let Some(au) = saved_audio {
+                d.audio.mode = au.mode;
+                d.audio.last = au.last;
+                d.audio.target = au.target;
+                d.audio.last_target = au.last_target;
+                d.audio.rev = d.audio.rev.max(rev);
+                d.audio.rev_mode = Some(m);
+            }
+        });
     }
 
     /// 托盘勾选和当前声音模式对齐（设置窗口改的、对方同步过来的都在这里跟上）。
@@ -1325,15 +2342,14 @@ impl State {
         self.audio_shown = Some((slot, labels));
     }
 
-    /// 把 autostart 存进配置文件（读-改-写，只动这一项）。不更新 cfg_mtime：让 check_config 照常重新加载，
-    /// 免得吞掉设置窗口刚存的修改；内存里已先改好，重新加载时不会再切一次注册表。
+    /// 把 autostart 存进配置文件（读-改-写，只动这一项）：若写前磁盘无外部未加载修改，写后刷新 cfg_mtime 避免冗余重载；
+    /// 若写前已有外部修改，保留旧 cfg_mtime 让 check_config 照常吸收，绝不吞掉外部修改。
     fn save_autostart(&mut self, on: bool) {
         if let Ok(mut g) = self.hub.cfg.write() {
             g.autostart = on;
         }
-        if let Err(e) = config::update(&self.hub.cfg(), |c| c.autostart = on) {
-            log!("保存配置失败：{e}");
-        }
+        let c = self.hub.cfg();
+        self.persist_cfg(&c, "保存配置失败", |c| c.autostart = on);
     }
 
     fn on_timer(&mut self, id: usize) {
@@ -1370,6 +2386,7 @@ impl State {
                 // status.json 上次没写成就重试（内容没变时是空操作）
                 let st = self.hub.status();
                 self.write_status(&st);
+                self.push_ipc_snapshot();
                 // 兜底：万一叫醒消息丢了
                 self.pump();
             }
@@ -1407,7 +2424,7 @@ impl State {
         }
         let max_text = c.clipboard.max_text_kb as usize * 1024;
         let max_image = c.clipboard.max_image_mb as usize * 1024 * 1024;
-        let want_files = c.clipboard.files && st.peer_caps & crate::proto::CAP_FILES != 0;
+        let want_files = c.clipboard.files && st.any_peer_cap(crate::proto::CAP_FILES);
         let content = match clip::read(self.hwnd, max_text, c.clipboard.images, max_image, want_files) {
             Ok(x) => x,
             Err(clip::Busy) => {
@@ -1453,6 +2470,7 @@ impl State {
                 // 先让 net 丢掉还没发完的旧图片，再发新内容
                 self.hub.to_net(Out::CancelClip);
                 self.hub.send(Msg::ClipText { text });
+                sync(|s| s.mark_sent(h, Instant::now()));
                 self.note(&Note { who: c.name.clone(), kind: Kind::Text, detail, ok: true });
             }
             clip::Content::Text(text) => {
@@ -1502,6 +2520,7 @@ impl State {
         self.dpis = dpis.clone();
         let c = self.hub.cfg();
         self.hub.send(hello(&c, d, dpis));
+        self.push_ipc_snapshot();
     }
 
     fn check_config(&mut self) {
@@ -1526,38 +2545,46 @@ impl State {
         if c.audio.claim_hand_edit() {
             // 手改的声音模式：rev 变新，才能同步给对方（对方的 rev 不比它新）
             let a = c.audio.clone();
-            if let Err(e) = config::update(&c, |d| {
+            self.persist_cfg(&c, "保存配置失败", |d| {
                 if d.audio.mode == a.mode {
                     d.audio.rev = d.audio.rev.max(a.rev);
                     d.audio.rev_mode = a.rev_mode;
                 }
-            }) {
-                log!("保存配置失败：{e}");
-            }
+            });
         }
         if c.share.rev == old.share.rev && (c.share.mouse, c.share.keyboard) != (old.share.mouse, old.share.keyboard) {
             // 手改的鼠标/键盘开关：rev 变新才能同步给对方
             c.share.rev = config::next_rev(c.share.rev);
             let s = c.share.clone();
-            if let Err(e) = config::update(&c, |d| {
+            self.persist_cfg(&c, "保存配置失败", |d| {
                 if (d.share.mouse, d.share.keyboard) == (s.mouse, s.keyboard) {
                     d.share.rev = d.share.rev.max(s.rev);
                 }
-            }) {
-                log!("保存配置失败：{e}");
-            }
+            });
         }
+        merge_reloaded_cfg(&old, &mut c);
         if let Ok(mut g) = self.hub.cfg.write() {
             *g = c.clone();
         }
         self.hub.to_input(ToInput::Config(Box::new(c.clone())));
-        if c.share.rev != old.share.rev {
+        if c.share.rev > old.share.rev {
             self.hub.send(crate::net::share_msg(&c));
         }
-        // 只在 rev 变了时发：采用对方排布后的重新加载（rev 相同）不回发
-        if c.layout.rev != old.layout.rev {
+        // 只在 rev 严格推进时广播：采用对方排布或内存保底合并后不回发、绝不广播退步版本
+        if c.canvas.rev > old.canvas.rev {
+            self.hub.broadcast(crate::net::canvas_msg(&c));
+        } else if c.layout.rev > old.layout.rev {
             let l = c.layout.layout;
             self.hub.send(Msg::Layout { side: l.side, offset: l.offset, scale: l.scale, rev: c.layout.rev });
+        }
+        if c.audio.rev > old.audio.rev {
+            let st = self.hub.status();
+            let pid = self.primary_peer_id(&c, &st);
+            let target = c.audio.effective_target(&c.node_id, pid.as_deref());
+            self.hub.broadcast(Msg::AudioRoute { target, rev: c.audio.rev });
+        }
+        if c.peers != old.peers || c.peer != old.peer {
+            self.hub.to_net(Out::WakeDialer);
         }
         if c.name != old.name || c.port != old.port || c.num != old.num {
             self.hub.send(hello(&c, self.desk.clone(), self.dpis.clone()));
@@ -1569,6 +2596,7 @@ impl State {
             sys::autostart_set(c.autostart);
             self.items.autostart.set_checked(sys::autostart_get().is_some());
         }
+        self.push_ipc_snapshot();
     }
 }
 
@@ -1583,6 +2611,9 @@ fn hello(c: &Config, d: Desk, dpis: Vec<u32>) -> Msg {
         caps: crate::proto::CAPS,
         num: c.num,
         app: crate::update::VERSION.into(),
+        node_id: c.node_id.clone(),
+        listen_port: c.port,
+        lan_ips: crate::net::local_lan_ips(),
     }
 }
 
@@ -1597,7 +2628,7 @@ fn status_file(st: &Status, t: u64) -> StatusFile {
         t,
         app: crate::update::VERSION.into(),
         peer_app: st.peer_app.clone(),
-        peer_upd: st.connected && st.peer_caps & crate::proto::CAP_UPDATE != 0,
+        peer_upd: st.any_peer_cap(crate::proto::CAP_UPDATE),
         ..crate::update::status_fields()
     }
 }
@@ -1616,7 +2647,7 @@ fn go_home(why: &str) {
     HUB.with(|h| {
         if let Some(hub) = h.get() {
             log!("{why}：回到本机");
-            hub.to_input(ToInput::GoHome);
+            hub.to_input(ToInput::GoHome { node_id: None });
         }
     });
 }
@@ -1628,7 +2659,7 @@ fn end_session() {
     log!("系统注销/关机：退出");
     // 先移除托盘图标（借不到状态就算了）
     let _ = with_state(|s| s.tray = None);
-    hub.to_input(ToInput::GoHome);
+    hub.to_input(ToInput::GoHome { node_id: None });
     hub.to_input(ToInput::Quit);
     let end = Instant::now() + END_WAIT;
     while Instant::now() < end {
@@ -1783,12 +2814,12 @@ fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, first_run: bool) {
     // 菜单事件 → 本线程（投给隐藏窗口，模态循环里也不丢）
     let (mtx, mrx) = unbounded::<MenuId>();
     let hv = hwnd.0 as isize;
-    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
         let _ = mtx.send(e.id);
         unsafe {
             let _ = PostMessageW(Some(HWND(hv as *mut core::ffi::c_void)), WM_APP_WAKE, WPARAM(0), LPARAM(0));
         }
-    }));
+    })));
     // 托盘图标左键抬起 → 设置窗口；右键抬起 → 托盘面板（panel.rs）；别的鼠标事件丢掉（免得堆在内部无界队列里）
     let (ttx, trx) = unbounded::<(RECT, bool)>();
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
@@ -1861,7 +2892,10 @@ fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, first_run: bool) {
         upd_tip_seen: None,
         upd_pending: None,
         upd_done_at: matches!(crate::update::state(), crate::update::State::Updated(_)).then(|| Instant::now() + Duration::from_secs(2)),
+        local_ips: crate::ipc::lan_ips(),
+        ips_at: Instant::now(),
     };
+    let init_snap = crate::ipc::build_snapshot(&cfg, &st, state.local_ips.clone());
     STATE.with(|s| *s.borrow_mut() = Some(state));
 
     unsafe {
@@ -1869,6 +2903,7 @@ fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, first_run: bool) {
     }
     hub.set_desktop_tid(tid);
     hub.set_desktop_hwnd(hwnd.0 as isize);
+    crate::ipc::start(hub.clone(), init_snap);
     // 登记前可能已有 Status 等消息：先刷新一次（也写启动时的 status.json）
     let _ = with_state(|s| s.refresh_tray());
 
@@ -1894,7 +2929,7 @@ fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, first_run: bool) {
 
     // 清理：之后的叫醒改回线程消息（没人收也无妨）
     hub.set_desktop_hwnd(0);
-    MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+    MenuEvent::set_event_handler(None);
     unsafe {
         let _ = RemoveClipboardFormatListener(hwnd);
         let _ = KillTimer(Some(hwnd), TIMER_CONFIG);
@@ -2005,6 +3040,38 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_race_window() {
+        let mut s = ClipSync::new();
+        let t0 = Instant::now();
+        let (a, b) = (hash_text("a"), hash_text("b"));
+        assert!(!s.in_race_window(t0));
+        let g = s.local();
+        assert!(s.offer(g, a));
+        // offer 还没提交发送时不算进决胜窗口
+        assert!(!s.in_race_window(t0));
+        s.mark_sent(a, t0);
+        // 窗口内（< 80ms，小于 100ms 防抖）：并发冲突命中
+        assert!(s.in_race_window(t0 + Duration::from_millis(20)));
+        assert!(s.in_race_window(t0 + Duration::from_millis(79)));
+        // 窗口外（>= 80ms，对方正常收到后再编辑的合法新内容）：不拦
+        assert!(!s.in_race_window(t0 + RACE_WINDOW));
+        // forget / unoffer / written 都会清掉决胜窗口
+        s.forget();
+        assert!(!s.in_race_window(t0 + Duration::from_millis(5)));
+        let g2 = s.local();
+        assert!(s.offer(g2, a));
+        s.mark_sent(a, t0);
+        s.unoffer(a);
+        assert!(!s.in_race_window(t0 + Duration::from_millis(5)));
+        let g3 = s.local();
+        assert!(s.offer(g3, a));
+        s.mark_sent(a, t0);
+        let v = s.incoming();
+        s.written(v, b);
+        assert!(!s.in_race_window(t0 + Duration::from_millis(5)));
+    }
+
+    #[test]
     fn image_digest_ignores_header_version() {
         let dib = make_dib(40, 2, 2, 32, 0, 0, 0, 16);
         let v5 = make_dib(124, 2, 2, 32, 3, 0, 0, 16);
@@ -2023,41 +3090,49 @@ mod tests {
         clip::Blob { format, mem: clip::Global::alloc(len).unwrap(), hash: 1, text_len }
     }
 
+    fn clip_text(s: &str) -> ToDesktop {
+        ToDesktop::ClipText { from_id: "peer-a".into(), from_name: "PeerA".into(), text: s.into() }
+    }
+
+    fn clip_data(b: clip::Blob) -> ToDesktop {
+        ToDesktop::ClipData { from_id: "peer-a".into(), from_name: "PeerA".into(), blob: b }
+    }
+
     #[test]
     fn forget_after_latest_clip() {
         // 先文字后 ClipForget：写入之后还要清
-        let (rest, clip, after) = latest_clip(vec![ToDesktop::ClipText("x".into()), ToDesktop::ClipForget].into_iter());
+        let (rest, clip, after) = latest_clip(vec![clip_text("x"), ToDesktop::ClipForget].into_iter());
         assert!(rest.is_empty() && clip.is_some() && after);
         // ClipForget 在前：照常先处理，写入后不清
-        let (rest, clip, after) = latest_clip(vec![ToDesktop::ClipForget, ToDesktop::ClipText("x".into())].into_iter());
+        let (rest, clip, after) = latest_clip(vec![ToDesktop::ClipForget, clip_text("x")].into_iter());
         assert!(matches!(rest[..], [ToDesktop::ClipForget]) && clip.is_some() && !after);
         // 文字、ClipForget、更新的文字：以最新那条为准，不清
         let (_, clip, after) =
-            latest_clip(vec![ToDesktop::ClipText("a".into()), ToDesktop::ClipForget, ToDesktop::ClipText("b".into())].into_iter());
-        assert!(matches!(clip, Some(ToDesktop::ClipText(ref t)) if t == "b") && !after);
+            latest_clip(vec![clip_text("a"), ToDesktop::ClipForget, clip_text("b")].into_iter());
+        assert!(matches!(clip, Some(ToDesktop::ClipText { ref text, .. }) if text == "b") && !after);
     }
 
     #[test]
     fn keeps_only_latest_clip() {
         let msgs = vec![
-            ToDesktop::ClipText("old".into()),
+            clip_text("old"),
             ToDesktop::Status,
-            ToDesktop::ClipData(blob(8, 1000, 0)),
+            clip_data(blob(8, 1000, 0)),
             ToDesktop::HideCursor,
-            ToDesktop::ClipText("new".into()),
+            clip_text("new"),
             ToDesktop::Quit,
         ];
         let (rest, clip, _) = latest_clip(msgs.into_iter());
-        assert!(matches!(clip, Some(ToDesktop::ClipText(ref t)) if t == "new"));
+        assert!(matches!(clip, Some(ToDesktop::ClipText { ref text, .. }) if text == "new"));
         assert_eq!(rest.len(), 3);
         assert!(matches!(rest[0], ToDesktop::Status));
         assert!(matches!(rest[1], ToDesktop::HideCursor));
         assert!(matches!(rest[2], ToDesktop::Quit));
         // 最新的是图片
         let (rest, clip, _) =
-            latest_clip(vec![ToDesktop::ClipText("a".into()), ToDesktop::ClipData(blob(17, 10, 0))].into_iter());
+            latest_clip(vec![clip_text("a"), clip_data(blob(17, 10, 0))].into_iter());
         assert!(rest.is_empty());
-        assert!(matches!(clip, Some(ToDesktop::ClipData(ref b)) if b.format == 17));
+        assert!(matches!(clip, Some(ToDesktop::ClipData { ref blob, .. }) if blob.format == 17));
         let (rest, clip, _) = latest_clip(vec![ToDesktop::Status].into_iter());
         assert_eq!(rest.len(), 1);
         assert!(clip.is_none());
@@ -2067,22 +3142,22 @@ mod tests {
     fn incoming_rules() {
         let mut c = config::ClipCfg { enabled: true, images: true, max_text_kb: 1, max_image_mb: 1, notify: true, files: true };
         let ok = |m: ToDesktop, c: &config::ClipCfg, paused: bool| accept_incoming(m, c, paused).is_some();
-        assert!(ok(ToDesktop::ClipText("a".into()), &c, false));
-        assert!(!ok(ToDesktop::ClipText(String::new()), &c, false));
-        assert!(!ok(ToDesktop::ClipText("a".repeat(1025)), &c, false));
-        assert!(!ok(ToDesktop::ClipText("a".into()), &c, true)); // 暂停
-        assert!(ok(ToDesktop::ClipData(blob(13, 10, 1024)), &c, false));
-        assert!(!ok(ToDesktop::ClipData(blob(13, 10, 1025)), &c, false)); // UTF-8 超限
-        assert!(!ok(ToDesktop::ClipData(blob(13, 10, 0)), &c, false)); // 空文字
-        assert!(ok(ToDesktop::ClipData(blob(8, 10, 0)), &c, false));
-        assert!(ok(ToDesktop::ClipData(blob(17, 10, 0)), &c, false));
-        assert!(!ok(ToDesktop::ClipData(blob(2, 10, 0)), &c, false)); // 不认识的格式
+        assert!(ok(clip_text("a"), &c, false));
+        assert!(!ok(clip_text(""), &c, false));
+        assert!(!ok(clip_text(&"a".repeat(1025)), &c, false));
+        assert!(!ok(clip_text("a"), &c, true)); // 暂停
+        assert!(ok(clip_data(blob(13, 10, 1024)), &c, false));
+        assert!(!ok(clip_data(blob(13, 10, 1025)), &c, false)); // UTF-8 超限
+        assert!(!ok(clip_data(blob(13, 10, 0)), &c, false)); // 空文字
+        assert!(ok(clip_data(blob(8, 10, 0)), &c, false));
+        assert!(ok(clip_data(blob(17, 10, 0)), &c, false));
+        assert!(!ok(clip_data(blob(2, 10, 0)), &c, false)); // 不认识的格式
         c.images = false;
-        assert!(!ok(ToDesktop::ClipData(blob(17, 10, 0)), &c, false));
-        assert!(ok(ToDesktop::ClipData(blob(13, 10, 5)), &c, false));
+        assert!(!ok(clip_data(blob(17, 10, 0)), &c, false));
+        assert!(ok(clip_data(blob(13, 10, 5)), &c, false));
         c.enabled = false;
-        assert!(!ok(ToDesktop::ClipData(blob(13, 10, 5)), &c, false));
-        assert!(!ok(ToDesktop::ClipText("a".into()), &c, false));
+        assert!(!ok(clip_data(blob(13, 10, 5)), &c, false));
+        assert!(!ok(clip_text("a"), &c, false));
     }
 
     #[test]
@@ -2107,6 +3182,80 @@ mod tests {
     }
 
     #[test]
+    fn self_cfg_write_suppresses_spurious_reload_without_swallowing_external_edits() {
+        let t = |s: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+        // 1. 磁盘干净时本线程通过 IPC 写配置：刷新 loaded，后续 check_config 不会冗余重载
+        let mut loaded = t(10);
+        let mut seen = None;
+        ack_self_cfg_write(&mut loaded, &mut seen, t(10), t(11));
+        assert_eq!(loaded, t(11));
+        assert_eq!(seen, None);
+        assert!(!cfg_due(loaded, &mut seen, t(11)));
+        assert!(!cfg_due(loaded, &mut seen, t(11)));
+
+        // 2. 写前磁盘已被外部修改（before != loaded）：不吞掉外部变动，check_config 照常重载
+        let mut loaded = t(10);
+        let mut seen = None;
+        ack_self_cfg_write(&mut loaded, &mut seen, t(12), t(13));
+        assert_eq!(loaded, t(10));
+        assert!(!cfg_due(loaded, &mut seen, t(13)));
+        assert!(cfg_due(loaded, &mut seen, t(13)));
+
+        // 3. check_config 已看到一次外部修改（seen.is_some()）时发生自写：同样不吞掉
+        let mut loaded = t(10);
+        let mut seen = t(12);
+        ack_self_cfg_write(&mut loaded, &mut seen, t(10), t(13));
+        assert_eq!(loaded, t(10));
+        assert!(!cfg_due(loaded, &mut seen, t(13)));
+        assert!(cfg_due(loaded, &mut seen, t(13)));
+
+        // 4. 写后读取元数据瞬时失败（after == None）：保留旧 loaded，不置空
+        let mut loaded = t(10);
+        let mut seen = None;
+        ack_self_cfg_write(&mut loaded, &mut seen, t(10), None);
+        assert_eq!(loaded, t(10));
+        assert_eq!(seen, None);
+    }
+
+    #[test]
+    fn self_cfg_write_real_atomic_rename_on_disk() {
+        let dir = std::env::temp_dir().join(format!("kmlink-cfg-mtime-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_p = dir.join("config.toml");
+        let atomic_write = |body: &str| {
+            let tmp = dir.join("config.toml.tmp");
+            std::fs::write(&tmp, body).unwrap();
+            std::fs::rename(&tmp, &cfg_p).unwrap();
+        };
+
+        atomic_write("name = \"A\"\n");
+        let mut loaded = cfg_mtime(&cfg_p);
+        let mut seen = None;
+        assert!(loaded.is_some());
+
+        // 模拟真实 IPC 自写（等待跨越 NTFS 文件时间刻度）
+        std::thread::sleep(Duration::from_millis(30));
+        let before = cfg_mtime(&cfg_p);
+        atomic_write("name = \"B\"\n");
+        let after = cfg_mtime(&cfg_p);
+        ack_self_cfg_write(&mut loaded, &mut seen, before, after);
+        assert_eq!(loaded, after);
+        assert!(!cfg_due(loaded, &mut seen, cfg_mtime(&cfg_p)));
+        assert!(!cfg_due(loaded, &mut seen, cfg_mtime(&cfg_p)));
+
+        // 模拟随后的外部手动编辑：连续两次 poll 后必须触发重载
+        std::thread::sleep(Duration::from_millis(30));
+        atomic_write("name = \"External\"\n");
+        let ext = cfg_mtime(&cfg_p);
+        assert_ne!(ext, loaded);
+        assert!(!cfg_due(loaded, &mut seen, ext));
+        assert!(cfg_due(loaded, &mut seen, ext));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rate_limit() {
         let t0 = Instant::now();
         let mut last = None;
@@ -2115,13 +3264,14 @@ mod tests {
         assert!(every(&mut last, t0 + Duration::from_secs(61), Duration::from_secs(60)));
     }
 
-    /// 起一个压缩线程把 data 流进管道；返回 (接收端, 线程)。线程结果 = stream_out 是否送完。
+    /// 起一个压缩线程把 data 流进扇出管道（单订阅者）；返回 (接收端, 线程)。线程结果 = stream_out 是否送完。
     fn produce(
         data: Payload,
         limit: usize,
         live: impl Fn() -> bool + Send + 'static,
     ) -> (hub::StreamRx, std::thread::JoinHandle<bool>) {
-        let (tx, rx) = hub::clip_stream(limit);
+        let (tx, rx) = hub::fanout_stream(limit);
+        let sub = rx.fanout(1).into_iter().next().unwrap();
         let t = std::thread::spawn(move || {
             let ok = stream_out(&data, &tx, &live);
             if ok {
@@ -2129,7 +3279,7 @@ mod tests {
             }
             ok
         });
-        (rx, t)
+        (sub, t)
     }
 
     /// 从管道取完并解压。
@@ -2184,7 +3334,8 @@ mod tests {
         getrandom::fill(&mut noise).unwrap();
         // 没人取：压缩线程填满上限后等着，排队的不超过上限
         let limit = 256 * 1024;
-        let (tx, rx) = hub::clip_stream(limit);
+        let (tx, fan_rx) = hub::fanout_stream(limit);
+        let rx = fan_rx.fanout(1).into_iter().next().unwrap();
         let data = Payload::Image(noise.clone());
         let t = std::thread::spawn(move || stream_out(&data, &tx, &|| true));
         std::thread::sleep(Duration::from_millis(500));
@@ -2248,9 +3399,9 @@ mod tests {
             assert_eq!(px(0, 0)[3], 0); // 角落透明
             assert_eq!(px(31, 0)[3], 0);
             assert_eq!(px(0, 31)[3], 0);
-            assert_eq!(px(6, 6)[3], 255); // 后方块
-            assert_eq!(px(22, 22)[3], 255); // 前方块
-            assert_eq!(px(16, 11)[3], 0); // 两块之间的缝
+            assert_eq!(px(31, 31)[3], 0);
+            assert_eq!(px(16, 16)[3], 255); // 键帽中心不透明
+            assert_eq!(px(16, 27)[3], 255); // 底部陶釉边不透明
             assert!(Icon::from_rgba(v, ICON_SIZE, ICON_SIZE).is_ok());
         }
         assert_ne!(icon_rgba(true), icon_rgba(false));
@@ -2268,6 +3419,92 @@ mod tests {
         assert_eq!(status_line(&s), "已连接 OFFICE（已暂停）");
         s.peer_name = "x".repeat(200);
         assert!(tip_text(&s).chars().count() < 128);
+    }
+
+    #[test]
+    fn check_config_reload_preserves_canvas_and_prevents_regression() {
+        let mut old = Config {
+            node_id: "aaaa1111bbbb2222".into(),
+            ..Default::default()
+        };
+        old.canvas.rev = 200;
+        old.canvas.nodes.insert("aaaa1111bbbb2222".into(), NodePos { x: 0, y: 0, scale: 1.0 });
+        old.canvas.nodes.insert("cccc3333dddd4444".into(), NodePos { x: 1920, y: 0, scale: 1.0 });
+
+        // 1. 磁盘版本落后且缺 node_id：保留内存高版本画布与 node_id，不回退
+        let mut stale = Config::default();
+        stale.node_id.clear();
+        stale.canvas.rev = 100;
+        stale.canvas.nodes.insert("aaaa1111bbbb2222".into(), NodePos { x: 10, y: 20, scale: 1.0 });
+        merge_reloaded_cfg(&old, &mut stale);
+        assert_eq!(stale.node_id, old.node_id);
+        assert_eq!(stale.canvas.rev, 200);
+        assert_eq!(stale.canvas.nodes, old.canvas.nodes);
+
+        // 2. 同 rev 重载（如 bind_configured_peer_meta 写盘触发）：补回内存自动落位节点
+        let mut same = Config {
+            node_id: old.node_id.clone(),
+            ..Default::default()
+        };
+        same.canvas.rev = 200;
+        same.canvas.nodes.insert("aaaa1111bbbb2222".into(), NodePos { x: 0, y: 0, scale: 1.0 });
+        merge_reloaded_cfg(&old, &mut same);
+        assert_eq!(same.canvas.rev, 200);
+        assert_eq!(
+            same.canvas.nodes.get("cccc3333dddd4444"),
+            Some(&NodePos { x: 1920, y: 0, scale: 1.0 })
+        );
+
+        // 3. 更高 rev 重载：完整采用磁盘新画布
+        let mut newer = Config {
+            node_id: old.node_id.clone(),
+            ..Default::default()
+        };
+        newer.canvas.rev = 300;
+        newer.canvas.nodes.insert("aaaa1111bbbb2222".into(), NodePos { x: 0, y: 0, scale: 1.0 });
+        merge_reloaded_cfg(&old, &mut newer);
+        assert_eq!(newer.canvas.rev, 300);
+        assert!(!newer.canvas.nodes.contains_key("cccc3333dddd4444"));
+    }
+
+    #[test]
+    fn set_peer_addr_disconnects_replaced_or_cleared_primary() {
+        let mut st = Status::default();
+        st.peers.insert(
+            "peer-old".into(),
+            crate::hub::PeerRuntime {
+                id: "peer-old".into(),
+                addr: "192.168.1.20:47900".into(),
+                connected: true,
+                ..Default::default()
+            },
+        );
+        let prev = config::PeerCfg {
+            addr: "192.168.1.20".into(),
+            node_id: String::new(),
+            name: String::new(),
+        };
+        // 清空主地址：通过规范化地址命中活跃会话 peer-old，要求断开
+        let dropped = replaced_primary_peer_ids(Some(&prev), "", &[], &st, 47900);
+        assert_eq!(dropped, vec!["peer-old".to_string()]);
+
+        // 替换为不同地址：要求断开 peer-old
+        let new_peers = vec![config::PeerCfg { addr: "192.168.1.30".into(), node_id: String::new(), name: String::new() }];
+        let dropped = replaced_primary_peer_ids(Some(&prev), "192.168.1.30", &new_peers, &st, 47900);
+        assert_eq!(dropped, vec!["peer-old".to_string()]);
+
+        // 同地址带端口等价形式：不断开
+        let same_peers = vec![config::PeerCfg { addr: "192.168.1.20:47900".into(), node_id: String::new(), name: String::new() }];
+        let dropped = replaced_primary_peer_ids(Some(&prev), "192.168.1.20:47900", &same_peers, &st, 47900);
+        assert!(dropped.is_empty());
+
+        // 若旧地址仍在 peers[1] 保留，也不断开
+        let kept_peers = vec![
+            config::PeerCfg { addr: "192.168.1.30".into(), node_id: String::new(), name: String::new() },
+            config::PeerCfg { addr: "192.168.1.20".into(), node_id: "peer-old".into(), name: String::new() },
+        ];
+        let dropped = replaced_primary_peer_ids(Some(&prev), "192.168.1.30", &kept_peers, &st, 47900);
+        assert!(dropped.is_empty());
     }
 }
 

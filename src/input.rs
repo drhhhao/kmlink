@@ -90,13 +90,23 @@
 //!   对方的键盘新打到本机时由 injector 弹（inject.rs）。跨屏也弹：跨过去由对方的 injector 弹，跨回本机（推回边、热键）
 //!   在本机弹；被对方请回、出错回来不弹。键盘本来就在那台（只转发键盘 ↔ 驱动互转）不弹。意外收回弹“键盘 已收回”。
 //! - LAST_PHYSICAL 只记在本机生效（Pass）的按键：转发给对方的按键不算本机在用。
+//!
+//! 远程控制保护（兼容 UU 远程 VHF 虚拟 HID、ToDesk / 向日葵 / RustDesk 等 SendInput、Windows RDP）：
+//! - 三路识别：1) Windows 远程桌面会话（SM_REMOTESESSION）；2) 低级钩子里别的程序注入的鼠标移动/点击（LLMHF_INJECTED）；
+//!   3) 本线程隐藏消息窗口收的 Raw Input（WM_INPUT，只看 hDevice != 0 的硬件/虚拟驱动事件，绝不误伤本程序 SendInput）：
+//!      识别虚拟 HID 远控驱动（HID_DEVICE_SYSTEM_VHF、RDP_MOU/KBD 等）和绝对坐标鼠标（MOUSE_MOVE_ABSOLUTE，并按句柄记住该设备）。
+//! - 触发后进入远程控制保护（remote_guard）：立刻结束驱动（不把远控光标强拉回边上）、停止只转发键盘、被控时发纯 Yield
+//!   （不发 Active，免得抢对方键盘）、收到对方键盘时请对方收回（YieldKbd）、拒绝跨屏且忽略 PeerActive；
+//!   同时更新 LAST_REMOTE，被控端（inject）在 REMOTE_BUSY_MS 内拒绝对方接管。
+//! - 解除：一旦本机真实物理键鼠（WM_INPUT 物理设备按任意键/鼠标按钮/滚轮，或相对位移累计 > PHYSICAL_CLAIM_PX）活动，立刻解除保护。
 
 use crate::config::Config;
-use crate::geom::{Desk, Layout, Point, Side, Step, VirtualCursor};
+use crate::geom::{CanvasNode, Desk, Layout, NodePos, Point, Side, StepMulti, VirtualCursor};
 use crate::hub::{Hub, Out, ToInput, WM_APP_WAKE};
 use crate::proto::{Button, INJECT_MARK, Msg};
 use crossbeam_channel::Receiver;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -105,29 +115,29 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// 状态机要求外界做的事（钩子回调在释放状态借用之后执行）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    /// hub.send
-    Send(Msg),
+    /// 定向发给指定对端 `node_id`（Enter/Leave/Button/Wheel/Key/KbdEnter/KbdLeave）
+    SendTo { target: String, msg: Msg },
     /// hub.to_net(Out::Move)
-    Move { epoch: u32, seq: u32, x: i32, y: i32 },
+    Move { target: String, epoch: u32, seq: u32, x: i32, y: i32 },
     /// SetCursorPos
     SetCursor(Point),
     /// cursor::request_hide(本线程, token)：隐藏完成后消息循环收到 WM_APP_HIDDEN(token) → Kvm::hidden
     HideCursor(u32),
     ShowCursor,
-    /// hub.send(Msg::Yield{epoch = inject::driven_epoch()})
+    /// hub.send_to(driven_node_id, Msg::Yield{epoch = inject::driven_epoch()})
     Yield,
-    /// hub.send(Msg::Yield{epoch = inject::kbd_epoch()})：请对方收回打到本机的键盘
+    /// hub.send_to(kbd_node_id, Msg::Yield{epoch = inject::kbd_epoch()})：请对方收回打到本机的键盘
     YieldKbd,
-    /// hub.send(Msg::Active{epoch})：本机鼠标真的在用。true = 本机正被接管（epoch = inject::driven_epoch()），false = 0
-    Active(bool),
-    /// hub.set_status(kbd_out)
-    KbdOut(bool),
+    /// hub.broadcast(Msg::Active{epoch: 0})：本机鼠标在本机真的在用（广播给支持 CAP_KBD 的对端）
+    Active,
+    /// hub.set_status(kbd_out_id)
+    KbdOut(Option<String>),
     /// 键盘被意外收回：弹提示（hub.to_desktop(KbdNote(false))）
     KbdLost,
     /// 键盘刚回到本机（本机鼠标在用 / 热键收回 / 跨屏回来）：马上在本机弹“键盘”（hub.to_desktop(KbdNote(true))）
     KbdHere,
-    /// hub.set_status(driving)
-    Driving(bool),
+    /// hub.set_status(driving_id)
+    Driving(Option<String>),
     /// hub.set_status(paused)
     Paused(bool),
     /// on：status.last_error = msg；off：last_error 仍是 msg 时清掉。
@@ -172,7 +182,7 @@ pub struct KeyEv {
     pub down: bool,
     pub time: u32,
     pub injected: bool,
-    /// AltGr 产生的假 LCtrl（scanCode 0x21D）：不转发
+    /// Windows 合成的假修饰键（AltGr 的假 LCtrl 0x21D、Shift+小键盘的假 LShift 0x22A / RShift 0x236）：不转发
     pub fake: bool,
 }
 
@@ -181,7 +191,25 @@ pub type KeyProbe = Box<dyn Fn(usize) -> bool>;
 
 const MOUSE_VKS: [usize; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
 const VK_PACKET: u32 = 0xE7;
+const VK_CANCEL: u32 = 0x03;
 const VK_PAUSE: u32 = 0x13;
+const VK_SNAPSHOT: u32 = 0x2C;
+const VK_LWIN: u32 = 0x5B;
+const VK_RWIN: u32 = 0x5C;
+const VK_APPS: u32 = 0x5D;
+const VK_SLEEP: u32 = 0x5F;
+const VK_MULTIPLY: u32 = 0x6A;
+const VK_DIVIDE: u32 = 0x6F;
+const VK_NUMLOCK: u32 = 0x90;
+const VK_SCROLL: u32 = 0x91;
+const VK_LSHIFT: u32 = 0xA0;
+const VK_RSHIFT: u32 = 0xA1;
+const VK_LCONTROL: u32 = 0xA2;
+const VK_RCONTROL: u32 = 0xA3;
+const VK_LMENU: u32 = 0xA4;
+const VK_RMENU: u32 = 0xA5;
+const VK_BROWSER_BACK: u32 = 0xA6;
+const VK_LAUNCH_APP2: u32 = 0xB7;
 /// 在钩子回调外停放后这段时间内，可能还有停放前算好坐标的事件。
 const STALE_MS: i32 = 50;
 /// 回调外停放后只对头几个移动事件做旧坐标过滤。
@@ -190,12 +218,8 @@ const STALE_EVENTS: u8 = 3;
 const REPARK_DIST: i64 = 50;
 /// 跨屏后等光标线程隐藏完再停放；等这么久还没回就直接停放。
 const PARK_WAIT_MS: i32 = 40;
-/// 被控时发 Yield 的最小间隔。
+/// 被控时因远控保护发 Yield 的最小间隔。
 const YIELD_MS: i32 = 300;
-/// 被控时本机鼠标累计位移超过这么多像素才发 Yield（手碰一下桌子不算）。
-const YIELD_MOVE_PX: i64 = 8;
-/// 被控时鼠标停这么久，累计位移清零。
-const YIELD_IDLE_MS: i32 = 500;
 /// 回到本机后光标一直贴着跨屏那条边：从回来后第一次移动起过了这么久，再往外推就放行。
 const REARM_MS: i32 = 300;
 /// 回到本机后贴着边往外推的累计像素（原始位移）超过这么多，就放行（手抖一两个像素不会弹回去）。
@@ -218,6 +242,16 @@ const KBD_STOP_WAIT_MS: i32 = 500;
 const KBD_COOL_MS: i32 = 1500;
 /// 接受对方 Yield 回到本机后，这么久之内不跨屏。
 const YIELD_COOLDOWN_MS: i32 = 1500;
+/// 软件注入（SendInput）的鼠标累计位移超过这么多像素，视为远控操作（避开 0~1px 防休眠抖动）。
+const REMOTE_MOVE_PX: i64 = 4;
+/// 软件注入鼠标位移累计的停顿清零窗口。
+const REMOTE_IDLE_MS: i32 = 500;
+/// 本机物理鼠标累计位移超过这么多像素才解除远程控制保护（避开 1~2px 桌面震动）。
+const PHYSICAL_CLAIM_PX: i64 = 12;
+/// 本机物理鼠标解除远程保护的位移累计窗口。
+const PHYSICAL_CLAIM_IDLE_MS: i32 = 500;
+/// 远程控制输入后这么久内，被控端拒绝对方跨屏/键盘接管。
+const REMOTE_BUSY_MS: u32 = 1500;
 /// 驱动中钩子这么久没被调用（而光标被挪走了、也有输入）：钩子丢了。
 const HOOK_IDLE_MS: u32 = 250;
 /// 最后一次输入比最后一次钩子回调晚这么多才算“钩子之后还有输入”（容掉 GetTickCount 的粒度）。
@@ -226,8 +260,21 @@ const INPUT_AFTER_HOOK_MS: i32 = 50;
 const MASK_VKS: [usize; 5] = [0x12, 0xA4, 0xA5, 0x5B, 0x5C];
 /// 修饰键（通用 Shift/Ctrl/Alt + 左右 Shift/Ctrl/Alt/Win）：交出键盘时按着它们可以一起交过去。
 const MOD_VKS: [usize; 11] = [0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
-/// 不在任何显示器上的桌面：传给 VirtualCursor::step 当“本机”，就不会回到本机（拖动中贴边停住）。
-static NO_DESK: Desk = Desk { monitors: Vec::new() };
+
+/// 跨屏防回弹状态：记录哪条边需要离开/推满才能再次跨屏（从右边回来不挡左边）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Disarm {
+    Armed,
+    Side(Side),
+    /// 被控结束：离开当前所在的任何外边缘即就绪。
+    Any,
+}
+
+#[derive(Clone, Debug)]
+struct PeerState {
+    desk: Desk,
+    caps: u32,
+}
 
 fn dist2(a: Point, b: Point) -> i64 {
     let dx = a.x as i64 - b.x as i64;
@@ -278,14 +325,18 @@ impl KbdFwd {
     /// 开始时就按着的键：抬起还给本机（Alt/Win 防菜单）、自动重复吞掉。不是这种键返回 None。
     fn held(&mut self, ev: &KeyEv, out: &mut Vec<Action>) -> Option<Verdict> {
         let vk = (ev.vk & 0xFF) as usize;
-        if !self.local_held[vk] {
+        let held_vk = if self.local_held[vk] {
+            vk
+        } else if let Some(s) = sibling_vk(vk, ev.ext).filter(|&s| self.local_held[s]) {
+            s
+        } else {
             return None;
-        }
+        };
         if ev.down {
             return Some(Verdict::Swallow);
         }
-        self.local_held[vk] = false;
-        if self.forwarded && MASK_VKS.contains(&vk) {
+        self.local_held[held_vk] = false;
+        if self.forwarded && MASK_VKS.contains(&held_vk) {
             // 本机只看到 Alt/Win 按下又抬起会弹菜单：改成先注入掩码键再抬起
             out.push(mask(ev));
             return Some(Verdict::Swallow);
@@ -294,31 +345,43 @@ impl KbdFwd {
     }
 
     /// 转发一个按键（吞掉）。swallow_keys：本机不再需要吞它的抬起。
-    fn send(&mut self, swallow_keys: &mut [bool; 256], epoch: u32, ev: &KeyEv, out: &mut Vec<Action>) -> Verdict {
+    fn send(&mut self, target: &str, swallow_keys: &mut [bool; 256], epoch: u32, ev: &KeyEv, out: &mut Vec<Action>) -> Verdict {
         if ev.fake || ev.vk == VK_PACKET {
             return Verdict::Swallow;
         }
         let vk = (ev.vk & 0xFF) as usize;
         self.remote_keys[vk] = ev.down;
-        self.forwarded = true;
         swallow_keys[vk] = false;
-        out.push(Action::Send(Msg::Key { epoch, scan: ev.scan, ext: ev.ext, vk: ev.vk as u16, down: ev.down }));
+        if !ev.down {
+            if let Some(s) = sibling_vk(vk, ev.ext) {
+                self.remote_keys[s] = false;
+                swallow_keys[s] = false;
+            }
+        }
+        self.forwarded = true;
+        out.push(Action::SendTo {
+            target: target.to_string(),
+            msg: Msg::Key { epoch, scan: ev.scan, ext: ev.ext, vk: ev.vk as u16, down: ev.down },
+        });
         Verdict::Swallow
     }
 }
 
-/// 只转发键盘（键盘跟随）：光标留在本机、照常用，本机物理键盘打到对方。
+/// 只转发键盘（键盘跟随）：光标留在本机、照常用，本机物理键盘打到指定目标对端。
 struct Kbd {
+    target_id: String,
     epoch: u32,
     keys: KbdFwd,
     /// 要收回了，但还有转发出去没抬起的键：等它们抬起（最多 KBD_STOP_WAIT_MS）
     stop_at: Option<u32>,
 }
 
-/// 驱动对方期间的状态。
+/// 驱动某台对端期间的状态。
 struct Drive {
+    target_id: String,
     vc: VirtualCursor,
     exit: Point,
+    exit_side: Side,
     park: Point,
     /// 已停放（跨屏后等光标隐藏完才停放，之前光标还在出口点）
     parked: bool,
@@ -354,13 +417,16 @@ pub struct Kvm {
     pub trace_n: usize,
     /// 最近一次回到本机是哪行代码触发的、当时对方光标在哪（定时器里写日志，钩子里不写）。
     pub home_note: Option<(&'static std::panic::Location<'static>, Point)>,
+    local_id: String,
     mine: Desk,
-    peer: Option<Desk>,
+    peers: BTreeMap<String, PeerState>,
+    canvas: BTreeMap<String, NodePos>,
     layout: Layout,
     speed: f64,
     hotkey: u32,
     paused: bool,
     driven: bool,
+    driven_by: Option<String>,
     epoch: u32,
     seq: u32,
     drive: Option<Drive>,
@@ -370,14 +436,11 @@ pub struct Kvm {
     /// 热键按着（防止自动重复反复切换）
     hotkey_held: bool,
     last_yield: Option<u32>,
-    /// 被控期间本机鼠标的累计位移（像素）和最后一次移动的时间
-    yield_acc: i64,
-    yield_acc_at: Option<u32>,
-    /// 最近一次接受对方 Yield（回到本机）的时间：之后 YIELD_COOLDOWN_MS 内不跨屏
-    yielded_at: Option<u32>,
+    /// 最近一次接受某对端 Yield（回到本机）的 (node_id, 时间)：之后 YIELD_COOLDOWN_MS 内不再跨进该对端
+    yielded_at: Option<(String, u32)>,
     probe: KeyProbe,
-    /// 跨屏已就绪：回到本机/被控结束后，要先看到光标离开过跨屏那条边
-    armed: bool,
+    /// 跨屏防回弹状态：回到本机只撤防对应边（从右边回来不挡左边）
+    disarm: Disarm,
     /// 没就绪时：回来后第一次移动的时间、贴边往外推的累计像素
     disarmed_at: Option<u32>,
     push: i64,
@@ -394,15 +457,14 @@ pub struct Kvm {
     // ── 键盘跟随 ──
     /// 本机开关（cfg.input.kbd_follow）：本机键盘跟随最后真正在用的鼠标
     follow: bool,
-    /// 鼠标、键盘开关（cfg.share，两台同步）：鼠标关 = 不跨屏；键盘关 = 键盘不打到对方（跨过去时按键留在本机）
+    /// 鼠标、键盘开关（cfg.share，多机同步）：鼠标关 = 不跨屏；键盘关 = 键盘不打到对方（跨过去时按键留在本机）
     mouse_on: bool,
     kbd_on: bool,
-    /// 对方支持键盘跟随（Hello.caps 带 CAP_KBD）
-    peer_kbd: bool,
     /// 只转发键盘中
     kbd: Option<Kbd>,
     /// 对方的键盘正打到本机（injector 通知）
     kbd_in: bool,
+    kbd_in_id: Option<String>,
     /// 已为这次 kbd_in 请过对方收回（管理员窗口/安全桌面）
     kbd_yielded: bool,
     /// 本机鼠标（在本机时）“在用”的累计位移和最后一次移动的时间
@@ -413,8 +475,8 @@ pub struct Kvm {
     act_sent: Option<u32>,
     /// 本机最近一次在本机生效的物理按键
     key_at: Option<u32>,
-    /// 对方鼠标在用、还没满足的请求（收到的时间）
-    peer_req: Option<u32>,
+    /// 某对端鼠标在用、还没满足的请求：(node_id, 收到时间)
+    peer_req: Option<(String, u32)>,
     /// 对方拒绝 / 热键收回的时间：之后 KBD_COOL_MS 内不交出键盘
     kbd_cool: Option<u32>,
     /// 本机鼠标真的在用、但当时被管理员窗口/安全桌面挡住没发 Active：条件恢复后（1 秒内）补发
@@ -423,18 +485,39 @@ pub struct Kvm {
     phys_down: [bool; 256],
     /// 钩子最近一次看到各键的 (scan, ext)：交出键盘时把按着的修饰键原样补给对方
     phys_scan: [(u16, bool); 256],
+    // ── 远程控制保护 ──
+    /// 当前处于 Windows 远程桌面（RDP）会话
+    rdp: bool,
+    /// 最近收到远程控制输入（SendInput 移动/点击、虚拟 HID、绝对坐标鼠标）：阻止跨屏与键盘抢占，直到本机物理键鼠活动
+    remote_guard: bool,
+    /// 已启用 Raw Input 硬件来源区分（启用时只有物理设备的 WM_INPUT 能解除 remote_guard，防虚拟 HID 误解除）
+    raw_enabled: bool,
+    /// 软件注入（injected）鼠标的累计位移和最后一次时间
+    inj_move_acc: i64,
+    inj_move_at: Option<u32>,
+    /// 本机物理鼠标解除 remote_guard 用的累计位移和最后一次时间
+    phys_claim_acc: i64,
+    phys_claim_at: Option<u32>,
 }
 
 impl Kvm {
     pub fn new(mine: Desk, cfg: &Config, epoch: u32, probe: KeyProbe) -> Self {
+        let local_id = if cfg.node_id.trim().is_empty() {
+            "local".to_string()
+        } else {
+            cfg.node_id.trim().to_string()
+        };
         let mut k = Kvm {
+            local_id,
             mine,
-            peer: None,
+            peers: BTreeMap::new(),
+            canvas: BTreeMap::new(),
             layout: Layout::default(),
             speed: 1.0,
             hotkey: 0,
             paused: false,
             driven: false,
+            driven_by: None,
             epoch,
             seq: 0,
             drive: None,
@@ -442,8 +525,6 @@ impl Kvm {
             swallow_buttons: [false; 5],
             hotkey_held: false,
             last_yield: None,
-            yield_acc: 0,
-            yield_acc_at: None,
             yielded_at: None,
             home_note: None,
             refused: "",
@@ -451,7 +532,7 @@ impl Kvm {
             trace: [(0, 0, 0, 0, 0, 0, 0); 32],
             trace_n: 0,
             probe,
-            armed: true,
+            disarm: Disarm::Armed,
             disarmed_at: None,
             push: 0,
             fg_blocked: false,
@@ -462,9 +543,9 @@ impl Kvm {
             follow: false,
             mouse_on: true,
             kbd_on: true,
-            peer_kbd: false,
             kbd: None,
             kbd_in: false,
+            kbd_in_id: None,
             kbd_yielded: false,
             act_acc: 0,
             act_acc_at: None,
@@ -476,14 +557,96 @@ impl Kvm {
             act_pend: None,
             phys_down: [false; 256],
             phys_scan: [(0, false); 256],
+            rdp: false,
+            remote_guard: false,
+            raw_enabled: false,
+            inj_move_acc: 0,
+            inj_move_at: None,
+            phys_claim_acc: 0,
+            phys_claim_at: None,
         };
         k.apply_config(cfg);
         k
     }
 
+    /// 正处于远程控制（RDP 会话或刚收到远控输入）：不跨屏、不转发键盘、不发 Active。
+    pub fn remote_blocked(&self) -> bool {
+        self.rdp || self.remote_guard
+    }
+
+    pub fn set_raw_enabled(&mut self, on: bool) {
+        self.raw_enabled = on;
+    }
+
+    /// 定时器刷新 Windows 远程桌面会话状态（SM_REMOTESESSION）。
+    pub fn poll_rdp(&mut self, rdp: bool, now: u32, out: &mut Vec<Action>) {
+        self.rdp = rdp;
+        if rdp {
+            self.release_for_remote(now, out);
+        }
+    }
+
+    /// Raw Input 检测到虚拟 HID / 远控设备或绝对坐标鼠标事件。
+    pub fn raw_remote(&mut self, now: u32, out: &mut Vec<Action>) {
+        self.enter_remote(now, out);
+    }
+
+    /// Raw Input 检测到本机物理键鼠按键/按钮/滚轮：立刻解除远程控制保护。
+    pub fn raw_physical_active(&mut self) {
+        self.remote_guard = false;
+        self.phys_claim_acc = 0;
+        self.phys_claim_at = None;
+    }
+
+    /// Raw Input 检测到本机物理鼠标相对移动：累计超过 PHYSICAL_CLAIM_PX 解除远程控制保护（避开桌面微震）。
+    pub fn raw_physical_move(&mut self, dist: i64, now: u32) {
+        if !self.remote_guard || dist <= 0 {
+            return;
+        }
+        if self.phys_claim_at.is_some_and(|t| !(0..=PHYSICAL_CLAIM_IDLE_MS).contains(&since(now, t))) {
+            self.phys_claim_acc = 0;
+        }
+        self.phys_claim_at = Some(now);
+        self.phys_claim_acc = self.phys_claim_acc.saturating_add(dist);
+        if self.phys_claim_acc > PHYSICAL_CLAIM_PX {
+            self.raw_physical_active();
+        }
+    }
+
+    fn enter_remote(&mut self, now: u32, out: &mut Vec<Action>) {
+        self.remote_guard = true;
+        self.release_for_remote(now, out);
+    }
+
+    /// 进入或维持远程控制保护：释放驱动、只转发键盘、被控状态与对方键盘注入，避免远控被吞或抢对方键盘。
+    fn release_for_remote(&mut self, now: u32, out: &mut Vec<Action>) {
+        self.phys_claim_acc = 0;
+        self.phys_claim_at = None;
+        self.peer_req = None;
+        self.act_pend = None;
+        if self.drive.is_some() {
+            self.go_home_remote(out);
+        }
+        if self.kbd.is_some() {
+            self.kbd_stop(true, out);
+        }
+        if self.driven {
+            self.yield_now(now, out);
+        }
+        if self.kbd_in && !self.kbd_yielded {
+            self.kbd_yielded = true;
+            out.push(Action::YieldKbd);
+        }
+    }
+
     #[cfg(test)]
     pub fn driving(&self) -> bool {
         self.drive.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn driving_target(&self) -> Option<&str> {
+        self.drive.as_ref().map(|d| d.target_id.as_str())
     }
 
     /// 正在驱动且已停放（驱动中看门狗只在这时查）。
@@ -492,10 +655,18 @@ impl Kvm {
     }
 
     fn apply_config(&mut self, cfg: &Config) {
+        if !cfg.node_id.trim().is_empty() {
+            self.local_id = cfg.node_id.trim().to_string();
+        }
         self.layout = cfg.layout.layout;
+        self.canvas = cfg.canvas.nodes.clone();
         let s = cfg.input.speed;
         self.speed = if s.is_finite() && s > 0.0 { s.min(20.0) } else { 1.0 };
-        self.hotkey = cfg.input.hotkey_vk & 0xFF;
+        let hotkey = cfg.input.hotkey_vk & 0xFF;
+        if hotkey != self.hotkey {
+            self.hotkey = hotkey;
+            self.hotkey_held = false;
+        }
         self.follow = cfg.input.kbd_follow;
         self.mouse_on = cfg.share.mouse;
         self.kbd_on = cfg.share.keyboard;
@@ -506,16 +677,53 @@ impl Kvm {
         self.kbd_on && (self.follow || !self.mouse_on)
     }
 
+    fn any_peer_kbd(&self) -> bool {
+        self.peers.values().any(|p| p.caps & crate::proto::CAP_KBD != 0)
+    }
+
+    fn peer_supports_kbd(&self, id: &str) -> bool {
+        self.peers.get(id).is_some_and(|p| p.caps & crate::proto::CAP_KBD != 0)
+    }
+
     #[cfg(test)]
     pub fn kbd_out(&self) -> bool {
         self.kbd.is_some()
     }
 
-    // ── 被控时请对方放手 ──
+    #[cfg(test)]
+    pub fn kbd_target(&self) -> Option<&str> {
+        self.kbd.as_ref().map(|k| k.target_id.as_str())
+    }
 
-    /// 发 Yield（最多每 YIELD_MS 一次）。active = 是本机鼠标在用：对方支持键盘跟随时改发 Active
-    /// （对方回到它本机，它开了跟随还会把键盘转过来）。
-    fn yield_now(&mut self, time: u32, active: bool, out: &mut Vec<Action>) {
+    /// 构造本机 + 所有已连接对端的画布节点列表（兼容旧版 2-PC 未填 `canvas` 的配置）。
+    fn canvas_nodes(&self) -> (CanvasNode<'_>, Vec<CanvasNode<'_>>) {
+        let local_pos = self.canvas.get(&self.local_id).copied().unwrap_or_default();
+        let local_node = CanvasNode { id: &self.local_id, desk: &self.mine, pos: local_pos };
+        let mut all = Vec::with_capacity(self.peers.len() + 1);
+        all.push(local_node);
+        let mut fallback_r = local_pos.canvas_rect(&self.mine).2;
+        for (id, ps) in &self.peers {
+            if ps.desk.is_empty() {
+                continue;
+            }
+            let pos = if let Some(&p) = self.canvas.get(id) {
+                p
+            } else if self.peers.len() == 1 {
+                crate::geom::layout_to_peer_pos(&self.mine, &ps.desk, &self.layout, local_pos)
+            } else {
+                let p = NodePos { x: fallback_r.round() as i32, y: 0, scale: 1.0 };
+                fallback_r = p.canvas_rect(&ps.desk).2;
+                p
+            };
+            all.push(CanvasNode { id, desk: &ps.desk, pos });
+        }
+        (local_node, all)
+    }
+
+    // ── 被控时请对方放手（仅用于远控保护；本地物理输入不再踢回对方，见 Issue #2） ──
+
+    /// 发纯 Yield（最多每 YIELD_MS 一次）。
+    fn yield_now(&mut self, time: u32, out: &mut Vec<Action>) {
         let due = match self.last_yield {
             None => true,
             Some(t) => {
@@ -525,40 +733,82 @@ impl Kvm {
         };
         if due {
             self.last_yield = Some(time);
-            self.yield_acc = 0;
-            out.push(if active && self.peer_kbd { Action::Active(true) } else { Action::Yield });
-        }
-    }
-
-    /// 被控时本机鼠标移动了 dist 像素：累计超过 YIELD_MOVE_PX 才发 Yield。
-    fn yield_move(&mut self, time: u32, dist: i64, out: &mut Vec<Action>) {
-        if self.yield_acc_at.is_some_and(|t| !(0..=YIELD_IDLE_MS).contains(&since(time, t))) {
-            self.yield_acc = 0;
-        }
-        self.yield_acc_at = Some(time);
-        self.yield_acc = self.yield_acc.saturating_add(dist);
-        if self.yield_acc > YIELD_MOVE_PX {
-            self.yield_now(time, true, out);
+            out.push(Action::Yield);
         }
     }
 
     // ── 鼠标 ──
 
     pub fn mouse(&mut self, ev: MouseEv, out: &mut Vec<Action>) -> Verdict {
-        if self.drive.is_some() {
-            return self.drive_mouse(ev, out);
+        if ev.injected {
+            return self.injected_mouse(ev, out);
         }
-        if self.driven && !ev.injected {
+        if !self.raw_enabled && self.remote_guard {
             match ev.kind {
                 MouseKind::Move => {
                     let c = ev.cur.unwrap_or(ev.pt);
                     let d = (ev.pt.x as i64 - c.x as i64).abs() + (ev.pt.y as i64 - c.y as i64).abs();
-                    self.yield_move(ev.time, d, out);
+                    self.raw_physical_move(d, ev.time);
                 }
-                _ => self.yield_now(ev.time, true, out),
+                _ => self.raw_physical_active(),
             }
         }
-        let v = match ev.kind {
+        if self.remote_blocked() {
+            if self.drive.is_some() {
+                self.go_home_remote(out);
+            }
+            if self.driven {
+                self.yield_now(ev.time, out);
+            }
+            return self.pass_mouse_home(ev, true, out);
+        }
+        if self.drive.is_some() {
+            return self.drive_mouse(ev, out);
+        }
+        // Issue #2：被控期间（self.driven）本机物理鼠标直接放行，绝不发 Yield/Active 踢回控制端；
+        // 且 try_cross 内 self.driven 阻止反向跨屏，避免互踢。
+        let v = self.pass_mouse_home(ev, true, out);
+        // 键盘跟随：本机鼠标在本机真的在用（这一下跨过去了就不算：键盘随驱动走）
+        if !self.driven && self.drive.is_none() {
+            self.local_active(&ev, out);
+        }
+        v
+    }
+
+    /// 别的程序通过 SendInput 注入的鼠标事件（ToDesk / 向日葵 / RustDesk / 宏工具等）。
+    /// - 移动超过 REMOTE_MOVE_PX（避开 0~1px 防休眠抖动）：进入远程控制保护，退出驱动/键盘转发并放行；
+    /// - 在本机时的按钮/滚轮：同样进入远程控制保护（兼容触屏远控直接点按），绝不跨屏、不发 Active；
+    /// - 驱动中且尚未进入远程保护时的按钮/滚轮：保留给外设驱动宏（如侧键映射），照常转发。
+    fn injected_mouse(&mut self, ev: MouseEv, out: &mut Vec<Action>) -> Verdict {
+        match ev.kind {
+            MouseKind::Move => {
+                let c = ev
+                    .cur
+                    .or_else(|| self.drive.as_ref().map(|d| if d.parked { d.park } else { d.exit }))
+                    .unwrap_or(ev.pt);
+                let d = (ev.pt.x as i64 - c.x as i64).abs() + (ev.pt.y as i64 - c.y as i64).abs();
+                if self.inj_move_at.is_some_and(|t| !(0..=REMOTE_IDLE_MS).contains(&since(ev.time, t))) {
+                    self.inj_move_acc = 0;
+                }
+                self.inj_move_at = Some(ev.time);
+                self.inj_move_acc = self.inj_move_acc.saturating_add(d);
+                if self.inj_move_acc > REMOTE_MOVE_PX || self.remote_blocked() {
+                    self.enter_remote(ev.time, out);
+                }
+                Verdict::Pass
+            }
+            MouseKind::Button(..) | MouseKind::Wheel { .. } => {
+                if self.drive.is_some() && !self.remote_blocked() {
+                    return self.drive_mouse(ev, out);
+                }
+                self.enter_remote(ev.time, out);
+                self.pass_mouse_home(ev, false, out)
+            }
+        }
+    }
+
+    fn pass_mouse_home(&mut self, ev: MouseEv, allow_cross: bool, out: &mut Vec<Action>) -> Verdict {
+        match ev.kind {
             MouseKind::Button(b, down) => {
                 let i = button_index(b);
                 if self.swallow_buttons[i] {
@@ -571,18 +821,13 @@ impl Kvm {
             }
             MouseKind::Wheel { .. } => Verdict::Pass,
             MouseKind::Move => {
-                if self.try_cross(ev.pt, ev.cur, ev.time, out) {
+                if allow_cross && self.try_cross(ev.pt, ev.cur, ev.time, out) {
                     Verdict::Swallow
                 } else {
                     Verdict::Pass
                 }
             }
-        };
-        // 键盘跟随：本机鼠标在本机真的在用（这一下跨过去了就不算：键盘随驱动走，见 try_cross_at）
-        if !self.driven && !ev.injected && self.drive.is_none() {
-            self.local_active(&ev, out);
         }
-        v
     }
 
     // ── 键盘跟随 ──
@@ -621,9 +866,16 @@ impl Kvm {
         self.maybe_active(ev.time, out);
     }
 
-    /// 本机鼠标刚真的在用：条件满足就告诉对方（Active，限频）。只被管理员窗口/安全桌面挡住时记下，poll 里补发。
+    /// 本机鼠标刚真的在用：条件满足就告诉支持键盘跟随的对端（Active，限频）。只被管理员窗口/安全桌面挡住时记下，poll 里补发。
     fn maybe_active(&mut self, now: u32, out: &mut Vec<Action>) {
-        if self.kbd.is_some() || self.kbd_in || !self.kbd_on || !self.peer_kbd || self.peer.is_none() || self.paused {
+        if self.remote_blocked()
+            || self.kbd.is_some()
+            || self.kbd_in
+            || !self.kbd_on
+            || !self.any_peer_kbd()
+            || self.peers.is_empty()
+            || self.paused
+        {
             self.act_pend = None;
             return;
         }
@@ -634,7 +886,7 @@ impl Kvm {
         self.act_pend = None;
         if !recent(self.act_sent, now, ACTIVE_RESEND_MS) {
             self.act_sent = Some(now);
-            out.push(Action::Active(false));
+            out.push(Action::Active);
         }
     }
 
@@ -652,25 +904,33 @@ impl Kvm {
         }
     }
 
-    /// 对方鼠标在用的请求：条件满足就开始把本机键盘转发过去。不满足的暂时条件（打字、按着键、冷却）留着请求，
-    /// PEER_REQ_MS 内再试（定时器、对方重发的 Active）。
+    /// 对方鼠标在用的请求：条件满足就开始把本机键盘转发给请求的对端（若当前正转发给另一台 C，则切 C→B）。
     fn kbd_try_start(&mut self, now: u32, out: &mut Vec<Action>) {
-        let Some(t) = self.peer_req else {
+        let Some((req_id, t)) = self.peer_req.clone() else {
             return;
         };
         // 冷却期间收到的请求，冷却结束后再留一会儿（定时器 250ms 一次，至少能再试一两回）
         let expired =
             !(0..PEER_REQ_MS).contains(&since(now, t)) && !recent(self.kbd_cool, now, KBD_COOL_MS + PEER_REQ_MS / 2);
         if expired
+            || self.remote_blocked()
             || !self.follow_on()
-            || !self.peer_kbd
-            || self.peer.is_none()
+            || !self.peer_supports_kbd(&req_id)
             || self.driven
             || self.drive.is_some()
-            || self.kbd.is_some()
         {
             self.peer_req = None;
             return;
+        }
+        if let Some(k) = self.kbd.as_ref() {
+            if k.target_id == req_id {
+                self.peer_req = None;
+                return;
+            }
+            // 当前正转发给另一台对端 C 且还有按着的键：等键抬起再切到 B
+            if k.keys.remote_any() {
+                return;
+            }
         }
         if self.paused
             || !self.desk_ok
@@ -680,6 +940,10 @@ impl Kvm {
             || recent(self.kbd_cool, now, KBD_COOL_MS)
         {
             return;
+        }
+        // 多机切换 kbd C → B：先释放 C（此时 C 上无按着的转发键）
+        if self.kbd.is_some() {
+            self.kbd_stop(true, out);
         }
         // 按着键（含鼠标键）时不切换：组合键不拆到两台上。只按着修饰键（左手先按住 Ctrl/Alt 再去碰对方鼠标）
         // 例外：修饰键一起交过去（本机补抬起、对方补按下），后面的键接着打到对方，组合键整个落在对方
@@ -695,12 +959,13 @@ impl Kvm {
                 _ if MOD_VKS.contains(&v) => &[v],
                 _ => return,
             };
-            // 钩子没见过它按下（kmlink 启动前就按着、管理员窗口里按的）：不知道是哪个键，等松开
-            if !sides.iter().any(|&s| self.phys_down[s]) {
+            if !sides.iter().any(|&s| self.local_down(s) && self.phys_down[s]) {
                 return;
             }
             for &s in sides {
-                hand[s] |= self.phys_down[s];
+                if self.local_down(s) && self.phys_down[s] {
+                    hand[s] = true;
+                }
             }
         }
         self.peer_req = None;
@@ -712,7 +977,7 @@ impl Kvm {
                 keys.remote_keys[v] = true;
             }
         }
-        self.kbd_begin(keys, 0, out);
+        self.kbd_begin(req_id.clone(), keys, 0, out);
         let epoch = self.epoch;
         for v in handed {
             let (scan, ext) = self.phys_scan[v];
@@ -720,21 +985,22 @@ impl Kvm {
             self.mask_up[v] = false;
             // 本机：先掩码键再抬起（不弹菜单/开始菜单、不切输入法）；对方：补按下
             out.push(Action::Mask { vk: v as u16, scan, ext });
-            out.push(Action::Send(Msg::Key { epoch, scan, ext, vk: v as u16, down: true }));
+            out.push(Action::SendTo {
+                target: req_id.clone(),
+                msg: Msg::Key { epoch, scan, ext, vk: v as u16, down: true },
+            });
         }
     }
 
-    /// 开始只转发键盘（新一轮）。keys / prev：从驱动转过来时原样带上按键记录，prev = 那一轮驱动的轮次
-    /// （对方把按着的键接到新一轮，不先抬起；这时不单发 Leave）。
-    fn kbd_begin(&mut self, keys: KbdFwd, prev: u32, out: &mut Vec<Action>) {
+    /// 开始只转发键盘（新一轮）。
+    fn kbd_begin(&mut self, target_id: String, keys: KbdFwd, prev: u32, out: &mut Vec<Action>) {
         self.epoch = self.epoch.wrapping_add(1);
-        self.kbd = Some(Kbd { epoch: self.epoch, keys, stop_at: None });
-        out.push(Action::Send(Msg::KbdEnter { epoch: self.epoch, prev }));
-        out.push(Action::KbdOut(true));
+        self.kbd = Some(Kbd { target_id: target_id.clone(), epoch: self.epoch, keys, stop_at: None });
+        out.push(Action::SendTo { target: target_id.clone(), msg: Msg::KbdEnter { epoch: self.epoch, prev } });
+        out.push(Action::KbdOut(Some(target_id)));
     }
 
-    /// 结束只转发键盘：转发出去还没抬起的键，本机的抬起要吞掉；开始时就按着的 Alt/Win 抬起防菜单。
-    /// send = 告诉对方（KbdLeave，对方抬起这一轮按着的键）。返回之前是否在转发。
+    /// 结束只转发键盘。返回之前是否在转发。
     fn kbd_stop(&mut self, send: bool, out: &mut Vec<Action>) -> bool {
         let Some(k) = self.kbd.take() else {
             return false;
@@ -748,53 +1014,102 @@ impl Kvm {
             }
         }
         if send {
-            out.push(Action::Send(Msg::KbdLeave { epoch: k.epoch }));
+            out.push(Action::SendTo { target: k.target_id, msg: Msg::KbdLeave { epoch: k.epoch } });
         }
-        out.push(Action::KbdOut(false));
+        out.push(Action::KbdOut(None));
         true
     }
 
-    /// 用户要键盘回到本机（本机鼠标在用、热键）：收回，并马上在本机提示“键盘在这台”（不等打字）。
+    /// 用户要键盘回到本机（热键）：收回，并马上在本机提示“键盘在这台”。
     fn kbd_home(&mut self, out: &mut Vec<Action>) {
         if self.kbd_stop(true, out) {
             out.push(Action::KbdHere);
         }
     }
 
-    /// 本机鼠标在用而收回：收回的只是本机自己的键盘，用户手上的往往是对方的键盘。对方支持跟随时
-    /// 不在这里弹“键盘”——等对方的键盘真的跟过来（对方 KbdEnter，本机 injector 弹）；对方没跟过来
-    /// （它正按着键、在打字）就不弹，免得提示说键盘在这台、按下去的快捷键却落在对方那台。
+    /// 本机鼠标在用而收回。
     fn kbd_home_mouse(&mut self, out: &mut Vec<Action>) {
-        if self.kbd_stop(true, out) && !self.peer_kbd {
+        let peer_kbd = self.kbd.as_ref().is_some_and(|k| self.peer_supports_kbd(&k.target_id));
+        if self.kbd_stop(true, out) && !peer_kbd {
             out.push(Action::KbdHere);
         }
     }
 
-    fn try_cross(&mut self, pt: Point, cur: Option<Point>, time: u32, out: &mut Vec<Action>) -> bool {
-        // 钩子里的坐标可能越出屏幕：先钳回桌面（钳在当前所在的显示器里）
-        let c = cur.unwrap_or(pt);
-        let p = self.mine.clamp_from(c, pt);
-        // 这次移动往跨屏那条边外推了多少（原始位移；光标已顶在边上时钩子坐标会越出屏幕）
-        let outward = match self.layout.side {
-            Side::Left => c.x as i64 - pt.x as i64,
-            Side::Right => pt.x as i64 - c.x as i64,
-            Side::Top => c.y as i64 - pt.y as i64,
-            Side::Bottom => pt.y as i64 - c.y as i64,
-        };
-        let r = self.try_cross_at(p, outward.max(0), time, out);
-        // 顶在跨屏那条边上却没过去：记下原因（定时器里原因变化时写一行日志，钩子里不写）
-        self.refused = if !r && self.mine.on_outer_edge(self.layout.side, p) { self.refuse_why } else { "" };
-        r
+    fn outward_px(side: Side, cur: Point, pt: Point) -> i64 {
+        match side {
+            Side::Left => cur.x as i64 - pt.x as i64,
+            Side::Right => pt.x as i64 - cur.x as i64,
+            Side::Top => cur.y as i64 - pt.y as i64,
+            Side::Bottom => pt.y as i64 - cur.y as i64,
+        }
     }
 
-    fn try_cross_at(&mut self, p: Point, outward: i64, time: u32, out: &mut Vec<Action>) -> bool {
-        self.refuse_why = "";
-        if !self.armed {
-            // 回来后先要离开过跨屏那条边；或者贴着边继续往外推够了 / 过了一会儿
-            if !self.mine.on_outer_edge(self.layout.side, p) {
-                self.armed = true;
-                return false;
+    fn try_cross(&mut self, pt: Point, cur: Option<Point>, time: u32, out: &mut Vec<Action>) -> bool {
+        let c = cur.unwrap_or(pt);
+        let p = self.mine.clamp_from(c, pt);
+        // 更新撤防状态：离开被撤防的那条边即恢复武装；从右边回来绝不挡左边
+        match self.disarm {
+            Disarm::Armed => {}
+            Disarm::Side(s) => {
+                if !self.mine.on_outer_edge(s, p) {
+                    self.disarm = Disarm::Armed;
+                }
             }
+            Disarm::Any => {
+                if ![Side::Left, Side::Right, Side::Top, Side::Bottom].iter().any(|&s| self.mine.on_outer_edge(s, p)) {
+                    self.disarm = Disarm::Armed;
+                }
+            }
+        }
+        // 收集 p 贴着的外边缘，按往外推的位移降序排列
+        let mut sides: Vec<(Side, i64)> = [Side::Left, Side::Right, Side::Top, Side::Bottom]
+            .into_iter()
+            .filter(|&s| self.mine.on_outer_edge(s, p))
+            .map(|s| (s, Self::outward_px(s, c, pt).max(0)))
+            .collect();
+        if sides.is_empty() {
+            self.refused = "";
+            return false;
+        }
+        sides.sort_by(|a, b| b.1.cmp(&a.1));
+
+        self.refuse_why = "";
+        for &(side, outward) in &sides {
+            if self.try_cross_side(p, side, outward, time, out) {
+                self.refused = "";
+                return true;
+            }
+        }
+        self.refused = self.refuse_why;
+        false
+    }
+
+    fn try_cross_side(&mut self, p: Point, side: Side, outward: i64, time: u32, out: &mut Vec<Action>) -> bool {
+        if self.remote_blocked() {
+            self.refuse_why = if self.rdp { "远程桌面会话中" } else { "正在远程控制" };
+            return false;
+        }
+        if self.peers.is_empty() {
+            if side == self.layout.side {
+                self.refuse_why = "还没连上对方";
+            }
+            return false;
+        }
+        if self.mine.is_empty() || self.peers.values().all(|ps| ps.desk.is_empty()) {
+            if side == self.layout.side {
+                self.refuse_why = "不知道对方的显示器";
+            }
+            return false;
+        }
+        let crossing = {
+            let (local_node, all_nodes) = self.canvas_nodes();
+            crate::geom::find_crossing(&local_node, side, p, &all_nodes)
+        };
+        let Some((target_id, entry)) = crossing else {
+            return false;
+        };
+        // 仅当这条边正被撤防时，检查离开 / 推满 / 等待
+        if self.disarm == Disarm::Side(side) || self.disarm == Disarm::Any {
             let t0 = *self.disarmed_at.get_or_insert(time);
             self.push = self.push.saturating_add(outward);
             let waited = !(0..REARM_MS).contains(&since(time, t0));
@@ -802,7 +1117,7 @@ impl Kvm {
                 self.refuse_why = "刚回到本机，先离开这条边再过去";
                 return false;
             }
-            self.armed = true;
+            self.disarm = Disarm::Armed;
         }
         if !self.mouse_on {
             self.refuse_why = "鼠标共享已关";
@@ -812,40 +1127,35 @@ impl Kvm {
             self.refuse_why = if self.paused { "已暂停共享" } else { "本机正被对方控制" };
             return false;
         }
-        if let Some(t) = self.yielded_at {
+        if let Some((ref yid, t)) = self.yielded_at {
             if (0..YIELD_COOLDOWN_MS).contains(&since(time, t)) {
-                self.refuse_why = "对方刚请本机放手，1.5 秒内不过去";
-                return false; // 对方刚请本机放手：先别再过去抢
+                if yid == &target_id {
+                    self.refuse_why = "对方刚请本机放手，1.5 秒内不过去";
+                    return false;
+                }
+            } else {
+                self.yielded_at = None;
             }
-            self.yielded_at = None;
         }
-        let Some(peer) = self.peer.as_ref() else {
-            self.refuse_why = "还没连上对方";
-            return false;
-        };
-        if peer.is_empty() || self.mine.is_empty() {
-            self.refuse_why = "不知道对方的显示器";
-            return false;
-        }
-        let Some(entry) = self.layout.exit_to_peer(&self.mine, peer, p) else {
-            return false;
-        };
         if self.fg_blocked {
-            // 前台是管理员窗口：钩子收不到它的按键，跨过去键盘会落在本机
             self.refuse_why = "前台是管理员窗口";
             self.warn(out);
             return false;
         }
         if MOUSE_VKS.iter().any(|&v| (self.probe)(v)) {
             self.refuse_why = "鼠标键按着（拖动中）";
-            return false; // 拖动中不跨屏
+            return false;
         }
-        // 正在只转发键盘：直接转成驱动（Enter.prev = 那一轮，对方把按着的键原样接过来，不单发 KbdLeave），
-        // 还按着的转发键仍是“对方的”，抬起照旧发过去（不还给本机）
+        // 正在只转发键盘给同一目标：无缝转成驱动；若目标不同则先对旧目标发 KbdLeave
         let (carried, prev) = match self.kbd.take() {
-            Some(k) => {
-                out.push(Action::KbdOut(false));
+            Some(k) if k.target_id == target_id => {
+                out.push(Action::KbdOut(None));
                 (Some(k.keys), k.epoch)
+            }
+            Some(k) => {
+                self.kbd = Some(k);
+                self.kbd_stop(true, out);
+                (None, 0)
             }
             None => (None, 0),
         };
@@ -859,7 +1169,6 @@ impl Kvm {
         self.seq = 0;
         self.desk_restore = None;
         let park = self.mine.park_point();
-        // 上次驱动留下的 Alt/Win 防菜单标记并入这次
         let forwarded =
             MASK_VKS.iter().any(|&v| self.mask_up[v] && held[v]) || carried.as_ref().is_some_and(|c| c.forwarded);
         self.mask_up = [false; 256];
@@ -868,8 +1177,10 @@ impl Kvm {
             keys.remote_keys = c.remote_keys;
         }
         self.drive = Some(Drive {
+            target_id: target_id.clone(),
             vc: VirtualCursor::new(entry),
             exit: p,
+            exit_side: side,
             park,
             parked: false,
             park_time: time,
@@ -878,11 +1189,13 @@ impl Kvm {
             keys,
             remote_buttons: [false; 5],
         });
-        out.push(Action::Send(Msg::Enter { epoch: self.epoch, x: entry.x, y: entry.y, prev }));
-        // 先隐藏、隐藏完再停放（见 hidden）
+        out.push(Action::SendTo {
+            target: target_id.clone(),
+            msg: Msg::Enter { epoch: self.epoch, x: entry.x, y: entry.y, prev },
+        });
         out.push(Action::HideCursor(self.epoch));
         self.trace_n = 0;
-        out.push(Action::Driving(true));
+        out.push(Action::Driving(Some(target_id)));
         true
     }
 
@@ -908,23 +1221,19 @@ impl Kvm {
         };
         match ev.kind {
             MouseKind::Move => {
-                // 吞掉的事件不会移动光标：位移 = pt - 此刻真实光标位置
                 let cur = ev.cur.unwrap_or(if d.parked { d.park } else { d.exit });
                 let since_park = since(ev.time, d.park_time);
                 if d.fresh > 0 {
                     d.fresh -= 1;
-                    // 回调外停放前就算好坐标的事件：离停放前的位置比离停放点还近
                     if since_park < STALE_MS && dist2(ev.pt, d.before) < dist2(ev.pt, d.park) {
                         return Verdict::Swallow;
                     }
                 }
                 if !d.parked {
-                    // 光标线程迟迟没隐藏完：直接停放（可能闪一下，但不能一直停在边上）
                     if since_park >= PARK_WAIT_MS {
                         d.park_now(cur, ev.time, false, out);
                     }
                 } else if dist2(cur, d.park) > REPARK_DIST * REPARK_DIST && since_park >= STALE_MS {
-                    // 光标被别的程序挪走了（SetCursorPos、对齐默认按钮、ClipCursor）：重新停放
                     d.park_now(cur, ev.time, false, out);
                 }
                 let dx = ev.pt.x.saturating_sub(cur.x);
@@ -936,27 +1245,63 @@ impl Kvm {
                 if dx == 0 && dy == 0 {
                     return Verdict::Swallow;
                 }
-                let Some(peer) = self.peer.as_ref() else {
-                    let exit = d.exit;
-                    self.go_home(exit, out);
-                    return Verdict::Swallow;
-                };
+                let target_id = d.target_id.clone();
+                let allow_cross = !d.remote_buttons.iter().any(|b| *b);
                 let before = d.vc.pos;
-                // 对方还按着鼠标键（拖动中）：不回到本机，贴边停住
-                let mine = if d.remote_buttons.iter().any(|b| *b) { &NO_DESK } else { &self.mine };
-                match d.vc.step(dx, dy, self.speed, &self.layout, mine, peer) {
-                    Step::Moved(p) => {
+                let mut vc = d.vc.clone();
+                let step = {
+                    let (_, all_nodes) = self.canvas_nodes();
+                    let Some(cur_node) = all_nodes.iter().find(|n| n.id == target_id).copied() else {
+                        self.go_home_exit(out);
+                        return Verdict::Swallow;
+                    };
+                    vc.step_multi(dx, dy, self.speed, &cur_node, &self.local_id, &all_nodes, allow_cross)
+                };
+                match step {
+                    StepMulti::Moved(p) => {
+                        if let Some(d) = self.drive.as_mut() {
+                            d.vc = vc;
+                        }
                         if p != before {
                             self.seq = self.seq.wrapping_add(1);
-                            out.push(Action::Move { epoch, seq: self.seq, x: p.x, y: p.y });
+                            out.push(Action::Move { target: target_id, epoch, seq: self.seq, x: p.x, y: p.y });
                         }
                     }
-                    Step::Return(p) => {
-                        // 跨回本机：键盘跟着回来，马上提示
-                        self.go_home(p, out);
+                    StepMulti::ReturnHome { pos, local_side } => {
+                        self.go_home_on(pos, local_side, out);
                         if self.kbd_on {
                             out.push(Action::KbdHere);
                         }
+                    }
+                    StepMulti::SwitchPeer { target_id: next_id, entry } => {
+                        // 若目标刚请我们放手且还在冷却期，贴边停住而不串联跨入
+                        if let Some((ref yid, t)) = self.yielded_at {
+                            if (0..YIELD_COOLDOWN_MS).contains(&since(ev.time, t)) {
+                                if yid == &next_id {
+                                    return Verdict::Swallow;
+                                }
+                            } else {
+                                self.yielded_at = None;
+                            }
+                        }
+                        // 直接 A→B→C 串联切换：对 B 发 Leave、epoch+1、对 C 发 Enter，本机光标保持隐藏并停放
+                        let old_epoch = self.epoch;
+                        self.epoch = self.epoch.wrapping_add(1);
+                        self.seq = 0;
+                        if let Some(d) = self.drive.as_mut() {
+                            for (s, r) in self.swallow_keys.iter_mut().zip(d.keys.remote_keys.iter()) {
+                                *s |= *r;
+                            }
+                            d.keys.remote_keys = [false; 256];
+                            d.target_id = next_id.clone();
+                            d.vc = VirtualCursor::new(entry);
+                        }
+                        out.push(Action::SendTo { target: target_id, msg: Msg::Leave { epoch: old_epoch } });
+                        out.push(Action::SendTo {
+                            target: next_id.clone(),
+                            msg: Msg::Enter { epoch: self.epoch, x: entry.x, y: entry.y, prev: 0 },
+                        });
+                        out.push(Action::Driving(Some(next_id)));
                     }
                 }
             }
@@ -966,13 +1311,15 @@ impl Kvm {
                 d.keys.forwarded = true;
                 self.swallow_buttons[i] = false;
                 let p = d.vc.pos;
-                out.push(Action::Send(Msg::Button { epoch, x: p.x, y: p.y, button: b, down }));
+                let target = d.target_id.clone();
+                out.push(Action::SendTo { target, msg: Msg::Button { epoch, x: p.x, y: p.y, button: b, down } });
             }
             MouseKind::Wheel { delta, horizontal } => {
                 if delta != 0 {
                     d.keys.forwarded = true;
                     let p = d.vc.pos;
-                    out.push(Action::Send(Msg::Wheel { epoch, x: p.x, y: p.y, delta, horizontal }));
+                    let target = d.target_id.clone();
+                    out.push(Action::SendTo { target, msg: Msg::Wheel { epoch, x: p.x, y: p.y, delta, horizontal } });
                 }
             }
         }
@@ -982,41 +1329,111 @@ impl Kvm {
     // ── 键盘 ──
 
     pub fn key(&mut self, ev: KeyEv, out: &mut Vec<Action>) -> Verdict {
-        let vk = (ev.vk & 0xFF) as usize;
-        self.phys_down[vk] = ev.down;
-        if !ev.fake {
-            self.phys_scan[vk] = (ev.scan, ev.ext);
+        if ev.fake {
+            let vk = (ev.vk & 0xFF) as usize;
+            return if self.drive.as_ref().is_some_and(|d| self.kbd_on || d.keys.remote_keys[vk])
+                || self.kbd.is_some()
+                || self.swallow_keys[vk]
+            {
+                Verdict::Swallow
+            } else {
+                Verdict::Pass
+            };
         }
-        let is_hotkey = self.hotkey != 0 && (ev.vk & 0xFF) == self.hotkey;
+        if !self.raw_enabled && self.remote_guard && !ev.injected && ev.down {
+            self.raw_physical_active();
+        }
+        let vk = (ev.vk & 0xFF) as usize;
+        let sibling = sibling_vk(vk, ev.ext);
+        let was_down = self.phys_down[vk] || sibling.is_some_and(|s| self.phys_down[s]);
+        self.phys_down[vk] = ev.down;
+        self.phys_scan[vk] = (ev.scan, ev.ext);
+        if !ev.down {
+            if let Some(s) = sibling {
+                self.phys_down[s] = false;
+            }
+        }
+        let hotkey = self.hotkey;
+        let hotkey_held = self.hotkey_held;
         let epoch = self.epoch;
+        if self.remote_blocked() {
+            if self.drive.is_some() {
+                self.go_home_remote(out);
+            }
+            if self.kbd.is_some() {
+                self.kbd_stop(true, out);
+            }
+            if self.driven {
+                self.yield_now(ev.time, out);
+            }
+            if self.hotkey_held && hotkey != 0 && (ev.vk & 0xFF) == hotkey {
+                if !ev.down {
+                    self.hotkey_held = false;
+                }
+                return Verdict::Swallow;
+            }
+            if self.mask_up[vk] && !ev.down {
+                self.mask_up[vk] = false;
+                out.push(mask(&ev));
+                return Verdict::Swallow;
+            }
+            if self.swallow_keys[vk] || (!ev.down && sibling.is_some_and(|s| self.swallow_keys[s])) {
+                self.swallow_keys[vk] = false;
+                if !ev.down {
+                    if let Some(s) = sibling {
+                        self.swallow_keys[s] = false;
+                    }
+                }
+                if ev.down {
+                    if MASK_VKS.contains(&vk) {
+                        self.mask_up[vk] = true;
+                    }
+                    return Verdict::Pass;
+                }
+                return Verdict::Swallow;
+            }
+            return Verdict::Pass;
+        }
         if let Some(d) = self.drive.as_mut() {
-            // 跨屏前就按着的键：抬起还给本机；自动重复吞掉
             if let Some(v) = d.keys.held(&ev, out) {
                 return v;
             }
+            let kbd_on = self.kbd_on;
+            let kbd_in = self.kbd_in;
+            let probe = &self.probe;
+            let phys_down = &self.phys_down;
+            let swallow_keys = &self.swallow_keys;
+            let remote_keys = &d.keys.remote_keys;
+            let is_hotkey = is_hotkey_ev(hotkey, hotkey_held, was_down, &ev, || {
+                MOD_VKS.iter().any(|&v| remote_keys[v])
+                    || (!kbd_on
+                        && MOD_VKS
+                            .iter()
+                            .any(|&v| ((probe)(v) && (!kbd_in || phys_down[v])) || (swallow_keys[v] && phys_down[v])))
+            });
             if is_hotkey {
                 if ev.down {
-                    self.hotkey_held = true;
-                    let exit = d.exit;
-                    self.go_home(exit, out);
-                    if self.kbd_on {
-                        out.push(Action::KbdHere);
+                    if !self.hotkey_held {
+                        self.go_home_exit(out);
+                        if self.kbd_on {
+                            out.push(Action::KbdHere);
+                        }
                     }
+                    self.hotkey_held = true;
                 } else {
                     self.hotkey_held = false;
                 }
                 return Verdict::Swallow;
             }
-            // 键盘关着：按键留在本机（这一轮早先转发出去、还按着的键，抬起照旧发过去）
-            if self.kbd_on || d.keys.remote_keys[vk] {
-                return d.keys.send(&mut self.swallow_keys, epoch, &ev, out);
+            if self.kbd_on || d.keys.remote_keys[vk] || (!ev.down && sibling.is_some_and(|s| d.keys.remote_keys[s])) {
+                let target = d.target_id.clone();
+                return d.keys.send(&target, &mut self.swallow_keys, epoch, &ev, out);
             }
         }
         if let Some(k) = self.kbd.as_mut() {
             let v = match k.keys.held(&ev, out) {
                 Some(v) => v,
-                None if is_hotkey => {
-                    // 只转发键盘时热键：收回键盘（之后 KBD_COOL_MS 内不再交出去）
+                None if is_hotkey_ev(hotkey, hotkey_held, was_down, &ev, || MOD_VKS.iter().any(|&v| k.keys.remote_keys[v])) => {
                     if ev.down {
                         if !self.hotkey_held {
                             self.kbd_home(out);
@@ -1028,30 +1445,37 @@ impl Kvm {
                     }
                     return Verdict::Swallow;
                 }
-                None => k.keys.send(&mut self.swallow_keys, k.epoch, &ev, out),
+                None => {
+                    let target = k.target_id.clone();
+                    let kepoch = k.epoch;
+                    k.keys.send(&target, &mut self.swallow_keys, kepoch, &ev, out)
+                }
             };
-            // 等转发的键抬起再收回：最后一个抬起了
             if !ev.down && self.kbd.as_ref().is_some_and(|k| k.stop_at.is_some() && !k.keys.remote_any()) {
                 self.kbd_home_mouse(out);
-                self.maybe_active(ev.time, out); // 是本机鼠标在用才收回的：告诉对方
+                self.maybe_active(ev.time, out);
+            }
+            // 多机场景：若另一个对端 B 在等键盘切换（peer_req），且 C 上最后一个转发键刚抬起，立即切 C→B
+            if !ev.down && self.peer_req.is_some() {
+                self.kbd_try_start(ev.time, out);
             }
             return v;
         }
 
-        // 被控时本机有人按键：没开键盘跟随就请对方放手（开了：最后在用的鼠标就在本机屏幕上，键盘本来就该打在本机）
-        if self.driven && !ev.injected && !self.follow_on() && self.kbd_on {
-            self.yield_now(ev.time, false, out);
-        }
-        if is_hotkey {
+        // Issue #2：被控时本机物理按键不再发 Yield（本地键盘与远端控制共存）；
+        // 仅明确按暂停热键时才发 Action::Yield 请控制端放手。
+        if is_hotkey_ev(hotkey, hotkey_held, was_down, &ev, || {
+            MOD_VKS.iter().any(|&v| self.local_down(v) || (self.swallow_keys[v] && self.phys_down[v]))
+        }) {
             if ev.down {
                 if !self.hotkey_held {
                     self.paused = !self.paused;
                     out.push(Action::Paused(self.paused));
-                    if self.paused && self.driven && (self.follow_on() || !self.kbd_on) {
-                        out.push(Action::Yield); // 开了跟随 / 键盘关着时被控端按键不发 Yield：暂停要请对方放手
+                    if self.paused && self.driven {
+                        out.push(Action::Yield);
                     }
                     if self.paused && self.kbd_in {
-                        out.push(Action::YieldKbd); // 对方的键盘正打到本机：请它收回
+                        out.push(Action::YieldKbd);
                     }
                 }
                 self.hotkey_held = true;
@@ -1060,21 +1484,22 @@ impl Kvm {
             }
             return Verdict::Swallow;
         }
-        // 只按修饰键不算打字（左手先按住 Ctrl 再去碰对方的鼠标时，键盘照样能交过去，见 kbd_try_start）
         if !ev.injected && !MOD_VKS.contains(&vk) {
             self.key_at = Some(ev.time);
         }
-        // 驱动结束时还按着的 Alt/Win：自动重复的按下照常放行，抬起时防菜单
         if self.mask_up[vk] && !ev.down {
             self.mask_up[vk] = false;
             out.push(mask(&ev));
             return Verdict::Swallow;
         }
-        if self.swallow_keys[vk] {
+        if self.swallow_keys[vk] || (!ev.down && sibling.is_some_and(|s| self.swallow_keys[s])) {
             self.swallow_keys[vk] = false;
+            if !ev.down {
+                if let Some(s) = sibling {
+                    self.swallow_keys[s] = false;
+                }
+            }
             if ev.down {
-                // 转发给对方的键回家后自动重复的按下：本机重新看到了按下，放行。
-                // 若是 Alt/Win，本机之后只会看到它按下又抬起：抬起时防菜单
                 if MASK_VKS.contains(&vk) {
                     self.mask_up[vk] = true;
                 }
@@ -1087,54 +1512,73 @@ impl Kvm {
 
     // ── 回到本机 ──
 
-    /// 回到本机，返回实际落点（不在驱动时 None）。
     #[track_caller]
-    fn go_home(&mut self, land: Point, out: &mut Vec<Action>) -> Option<Point> {
-        self.go_home_with(land, false, out).map(|(p, _)| p)
-    }
-
-    /// 回到本机。keep = 键盘留在对方（接着只转发键盘）：按键记录原样交回调用方，不并进本机的吞抬起/防菜单。
-    #[track_caller]
-    fn go_home_with(&mut self, land: Point, keep: bool, out: &mut Vec<Action>) -> Option<(Point, KbdFwd)> {
+    fn go_home_on(&mut self, land: Point, local_side: Side, out: &mut Vec<Action>) -> Option<Point> {
         let d = self.drive.take()?;
         self.home_note = Some((std::panic::Location::caller(), d.vc.pos));
-        if !keep {
-            for (s, r) in self.swallow_keys.iter_mut().zip(d.keys.remote_keys.iter()) {
-                *s |= *r;
-            }
-            if d.keys.forwarded {
-                for v in MASK_VKS {
-                    self.mask_up[v] = d.keys.local_held[v];
-                }
+        for (s, r) in self.swallow_keys.iter_mut().zip(d.keys.remote_keys.iter()) {
+            *s |= *r;
+        }
+        if d.keys.forwarded {
+            for v in MASK_VKS {
+                self.mask_up[v] = d.keys.local_held[v];
             }
         }
         for (s, r) in self.swallow_buttons.iter_mut().zip(d.remote_buttons.iter()) {
             *s |= *r;
         }
-        // 先离开跨屏那条边才能再跨（防止立刻弹回去）
-        self.disarm();
-        let land = self.inward(land);
-        // keep：不单发 Leave，紧接着的 KbdEnter.prev 让对方结束被控、按着的键原样接过去
-        if !keep {
-            out.push(Action::Send(Msg::Leave { epoch: self.epoch }));
-        }
+        self.disarm_side(local_side);
+        let land = self.inward(land, local_side);
+        out.push(Action::SendTo { target: d.target_id, msg: Msg::Leave { epoch: self.epoch } });
         out.push(Action::SetCursor(land));
         out.push(Action::ShowCursor);
-        out.push(Action::Driving(false));
-        Some((land, d.keys))
+        out.push(Action::Driving(None));
+        Some(land)
     }
 
-    /// 先离开跨屏那条边（或贴边推够了 / 过了 REARM_MS）才能再跨。
-    fn disarm(&mut self) {
-        self.armed = false;
+    /// 因远程控制接管而结束驱动：发 Leave、恢复光标可见，但不 SetCursor 强拉光标回边上。
+    #[track_caller]
+    fn go_home_remote(&mut self, out: &mut Vec<Action>) {
+        let Some(d) = self.drive.take() else {
+            return;
+        };
+        self.home_note = Some((std::panic::Location::caller(), d.vc.pos));
+        for (s, r) in self.swallow_keys.iter_mut().zip(d.keys.remote_keys.iter()) {
+            *s |= *r;
+        }
+        if d.keys.forwarded {
+            for v in MASK_VKS {
+                self.mask_up[v] = d.keys.local_held[v];
+            }
+        }
+        for (s, r) in self.swallow_buttons.iter_mut().zip(d.remote_buttons.iter()) {
+            *s |= *r;
+        }
+        self.desk_restore = None;
+        self.disarm_side(d.exit_side);
+        out.push(Action::SendTo { target: d.target_id, msg: Msg::Leave { epoch: self.epoch } });
+        out.push(Action::ShowCursor);
+        out.push(Action::Driving(None));
+    }
+
+    /// 撤防指定边（从右边回来不挡左边）。
+    fn disarm_side(&mut self, side: Side) {
+        self.disarm = Disarm::Side(side);
         self.disarmed_at = None;
         self.push = 0;
     }
 
-    /// 落点钳进本机桌面，再往内侧挪 1 像素（若还在屏幕上）。
-    fn inward(&self, p: Point) -> Point {
+    /// 被控结束：撤防当前光标所贴的任意边。
+    fn disarm_any(&mut self) {
+        self.disarm = Disarm::Any;
+        self.disarmed_at = None;
+        self.push = 0;
+    }
+
+    /// 落点钳进本机桌面，再往 `local_side` 内侧挪 1 像素（若还在屏幕上）。
+    fn inward(&self, p: Point, local_side: Side) -> Point {
         let p = self.mine.clamp(p);
-        let q = match self.layout.side {
+        let q = match local_side {
             Side::Right => Point::new(p.x.saturating_sub(1), p.y),
             Side::Left => Point::new(p.x.saturating_add(1), p.y),
             Side::Bottom => Point::new(p.x, p.y.saturating_sub(1)),
@@ -1143,48 +1587,56 @@ impl Kvm {
         if self.mine.contains(q) { q } else { p }
     }
 
-    fn exit_point(&self) -> Option<Point> {
-        self.drive.as_ref().map(|d| d.exit)
+    fn exit_info(&self) -> Option<(Point, Side)> {
+        self.drive.as_ref().map(|d| (d.exit, d.exit_side))
     }
 
     #[track_caller]
     fn go_home_exit(&mut self, out: &mut Vec<Action>) -> Option<Point> {
-        let e = self.exit_point()?;
-        self.go_home(e, out)
-    }
-
-    #[track_caller]
-    fn go_home_exit_with(&mut self, keep: bool, out: &mut Vec<Action>) -> Option<(Point, KbdFwd)> {
-        let e = self.exit_point()?;
-        self.go_home_with(e, keep, out)
+        let (e, side) = self.exit_info()?;
+        self.go_home_on(e, side, out)
     }
 
     // ── 来自其他线程的消息 ──
 
     pub fn msg(&mut self, m: ToInput, now: u32, out: &mut Vec<Action>) {
         match m {
-            ToInput::PeerUp { name: _, desk, caps } => {
-                self.peer_kbd = caps & crate::proto::CAP_KBD != 0;
+            ToInput::PeerUp { node_id, name: _, desk, caps } => {
                 if desk.is_empty() {
-                    self.go_home_exit(out);
-                } else if let Some(d) = self.drive.as_mut() {
+                    if self.drive.as_ref().is_some_and(|d| d.target_id == node_id) {
+                        self.go_home_exit(out);
+                    }
+                } else if let Some(d) = self.drive.as_mut()
+                    && d.target_id == node_id
+                {
                     d.vc.pos = desk.clamp(d.vc.pos);
                 }
-                self.peer = Some(desk);
+                self.peers.insert(node_id, PeerState { desk, caps });
             }
-            ToInput::PeerDown => {
-                self.go_home_exit(out);
-                // 照样发 KbdLeave（会话替换的窗口里 KbdEnter 可能已漏到新会话；对方轮次对不上会忽略）
-                self.kbd_stop(true, out);
-                self.peer = None;
-                self.peer_kbd = false;
-                self.kbd_in = false;
-                self.peer_req = None;
+            ToInput::PeerDown { node_id } => {
+                if self.drive.as_ref().is_some_and(|d| d.target_id == node_id) {
+                    self.go_home_exit(out);
+                }
+                if self.kbd.as_ref().is_some_and(|k| k.target_id == node_id) {
+                    self.kbd_stop(true, out);
+                }
+                self.peers.remove(&node_id);
+                if self.kbd_in_id.as_deref() == Some(node_id.as_str()) {
+                    self.kbd_in = false;
+                    self.kbd_in_id = None;
+                }
+                if self.driven_by.as_deref() == Some(node_id.as_str()) {
+                    self.driven = false;
+                    self.driven_by = None;
+                }
+                if self.peer_req.as_ref().is_some_and(|(id, _)| id == &node_id) {
+                    self.peer_req = None;
+                }
             }
             ToInput::LocalDesk(desk) => {
                 self.mine = desk;
                 let park = self.mine.park_point();
-                let exit = self.exit_point().map(|e| self.mine.clamp(e));
+                let exit = self.exit_info().map(|(e, _)| self.mine.clamp(e));
                 if let (Some(d), Some(exit)) = (self.drive.as_mut(), exit) {
                     let before = if d.parked { d.park } else { d.exit };
                     d.park = park;
@@ -1195,92 +1647,90 @@ impl Kvm {
             ToInput::Config(cfg) => {
                 let (was_follow, was_mouse, was_kbd) = (self.follow_on(), self.mouse_on, self.kbd_on);
                 self.apply_config(&cfg);
-                // 只在开关被关掉时收回（改排布、改名等重新加载不打断）
                 if was_mouse && !self.mouse_on {
                     self.go_home_exit(out);
                 }
                 if was_kbd && !self.kbd_on && self.kbd_in && !self.kbd_yielded {
                     self.kbd_yielded = true;
-                    out.push(Action::YieldKbd); // 对方的键盘正打到本机：请它收回（对方也会收到新开关）
+                    out.push(Action::YieldKbd);
                 }
                 if (was_follow && !self.follow_on()) || (was_kbd && !self.kbd_on) {
                     self.kbd_stop(true, out);
                     self.peer_req = None;
                 }
             }
-            ToInput::Yield(epoch) => {
-                // 只认当前这一轮（0 = 对方不确定，总是接受）；旧轮次晚到的 Yield 不能把新一轮踢回来
-                if self.drive.is_some() && (epoch == 0 || epoch == self.epoch) {
+            ToInput::Yield { node_id, epoch } => {
+                if self.drive.as_ref().is_some_and(|d| d.target_id == node_id && (epoch == 0 || epoch == self.epoch)) {
                     self.go_home_exit(out);
-                    self.yielded_at = Some(now);
-                } else if self.kbd.as_ref().is_some_and(|k| epoch == 0 || epoch == k.epoch) {
-                    // 对方不收本机键盘了（暂停、管理员窗口、锁屏、注入失败）
+                    self.yielded_at = Some((node_id, now));
+                } else if self.kbd.as_ref().is_some_and(|k| k.target_id == node_id && (epoch == 0 || epoch == k.epoch)) {
                     self.kbd_stop(true, out);
                     self.kbd_cool = Some(now);
                     out.push(Action::KbdLost);
                 }
             }
-            ToInput::PeerActive(epoch) => {
+            ToInput::PeerActive { node_id, epoch: _ } => {
+                if self.remote_blocked() {
+                    return;
+                }
+                // Issue #2：驱动中收到任意 PeerActive（含在途 Active(0) 或旧版本对方发的 Active(epoch)）
+                // 一律忽略，绝不踢回光标、绝不拆成 kbdOut。
                 if self.drive.is_some() {
-                    if epoch == 0 || epoch == self.epoch {
-                        // 驱动中对方动了它自己的鼠标：光标回本机；开了跟随就让键盘留在对方（原样带上按键记录）
-                        let keep = self.follow_on() && self.peer_kbd && !self.paused && self.desk_ok && !self.fg_blocked;
-                        let prev = self.epoch;
-                        if let Some((_, keys)) = self.go_home_exit_with(keep, out) {
-                            if keep {
-                                self.kbd_begin(keys, prev, out);
-                            }
-                        }
-                        self.yielded_at = Some(now);
+                    return;
+                }
+                if !self.driven && self.peer_supports_kbd(&node_id) {
+                    // 已经在只转发键盘给同一对端时无需重复处理；转发给另一台 C 时可切换 C→B
+                    if self.kbd.as_ref().is_some_and(|k| k.target_id == node_id) {
+                        return;
                     }
-                } else if !self.driven && self.kbd.is_none() {
-                    self.peer_req = Some(now);
+                    self.peer_req = Some((node_id, now));
                     self.kbd_try_start(now, out);
                 }
             }
-            ToInput::KbdIn(b) => {
-                self.kbd_in = b;
+            ToInput::KbdIn { active, node_id } => {
+                self.kbd_in = active;
+                self.kbd_in_id = if active { node_id } else { None };
                 self.kbd_yielded = false;
-                if b {
+                if active {
                     self.peer_req = None;
-                    // 两边同时开始互相转发（竞态）：本机这一轮结束，各回各家
                     self.kbd_stop(true, out);
-                    // 本机刚暂停（和对方的 KbdEnter 擦肩而过）：请对方收回
                     if self.paused {
                         self.kbd_yielded = true;
                         out.push(Action::YieldKbd);
                     }
                 }
             }
-            ToInput::PeerStale => {
-                if self.kbd_stop(true, out) {
+            ToInput::PeerStale { node_id } => {
+                if self.kbd.as_ref().is_some_and(|k| k.target_id == node_id) && self.kbd_stop(true, out) {
                     out.push(Action::KbdLost);
                 }
-                // 对方的键盘打到本机、却收不到对方的帧（单向卡住）：请对方收回（反方向通的话对方立刻提示）
-                if self.kbd_in && !self.kbd_yielded {
+                if self.kbd_in && self.kbd_in_id.as_deref() == Some(node_id.as_str()) && !self.kbd_yielded {
                     self.kbd_yielded = true;
                     out.push(Action::YieldKbd);
                 }
             }
-            ToInput::GoHome => {
-                self.go_home_exit(out);
-                if self.kbd_stop(true, out) {
+            ToInput::GoHome { node_id } => {
+                let match_drive = match &node_id {
+                    None => true,
+                    Some(id) => self.drive.as_ref().is_some_and(|d| &d.target_id == id),
+                };
+                if match_drive {
+                    self.go_home_exit(out);
+                }
+                if node_id.is_none() && self.kbd_stop(true, out) {
                     out.push(Action::KbdLost);
                 }
             }
-            ToInput::Driven(b) => {
-                self.driven = b;
+            ToInput::Driven { active, node_id } => {
+                self.driven = active;
+                self.driven_by = if active { node_id } else { None };
                 self.last_yield = None;
-                self.yield_acc = 0;
-                self.yield_acc_at = None;
-                if b {
-                    self.go_home_exit(out); // 双方同时跨屏：本机放手
-                    // 对方的鼠标过来了：最后在用的鼠标在本机屏幕上，本机键盘回本机
+                if active {
+                    self.go_home_exit(out);
                     self.kbd_stop(true, out);
                     self.peer_req = None;
                 } else {
-                    // 对方放手时本机光标可能正停在共用的那条边上：先离开过边才跨
-                    self.disarm();
+                    self.disarm_any();
                 }
             }
             ToInput::Pause(p) => {
@@ -1289,8 +1739,12 @@ impl Kvm {
                     self.go_home_exit(out);
                     self.kbd_stop(true, out);
                     self.peer_req = None;
+                    // Issue #2：托盘/UI 暂停时若正被控，明确发 Yield 请控制端放手
+                    if self.driven {
+                        out.push(Action::Yield);
+                    }
                     if self.kbd_in {
-                        out.push(Action::YieldKbd); // 对方的键盘正打到本机：请它收回
+                        out.push(Action::YieldKbd);
                     }
                 }
                 out.push(Action::Paused(p));
@@ -1304,6 +1758,8 @@ impl Kvm {
 
     /// 看门狗发现钩子被系统摘掉：正在驱动就先回到本机。
     pub fn hooks_lost(&mut self, out: &mut Vec<Action>) {
+        self.phys_down = [false; 256];
+        self.hotkey_held = false;
         self.go_home_exit(out);
         self.kbd_stop(true, out);
     }
@@ -1321,6 +1777,8 @@ impl Kvm {
         if !d.parked || dist2(c, d.park) <= REPARK_DIST * REPARK_DIST || hook_idle <= HOOK_IDLE_MS || !input_after_hook {
             return false;
         }
+        self.phys_down = [false; 256];
+        self.hotkey_held = false;
         self.go_home_exit(out);
         true
     }
@@ -1328,7 +1786,13 @@ impl Kvm {
     /// 定时器（250ms）：fg_blocked = 前台是管理员窗口；desk_ok = 输入桌面是 Default。
     /// 驱动中任一不满足就立刻回到本机（Leave 让对方抬起所有键）。
     pub fn poll(&mut self, fg_blocked: bool, desk_ok: bool, now: u32, out: &mut Vec<Action>) {
+        let prev_fg = self.fg_blocked;
         self.fg_blocked = fg_blocked;
+        if (!desk_ok && self.desk_ok) || (fg_blocked && !prev_fg) {
+            // 切走输入桌面或进入管理员窗口后钩子收不到抬起：清掉 phys_down 和 hotkey_held，防陈旧按下状态
+            self.phys_down = [false; 256];
+            self.hotkey_held = false;
+        }
         if !desk_ok || fg_blocked {
             // 本机锁屏/安全桌面/管理员窗口：钩子收不到按键，不能再转发
             if self.kbd_stop(true, out) && desk_ok {
@@ -1386,28 +1850,157 @@ impl Kvm {
     }
 }
 
+/// 同一物理键在修饰键或 NumLock 状态变化时对应的成对虚拟键：
+/// - Pause/Break：VK_PAUSE ↔ VK_CANCEL（Ctrl 按下与否）；
+/// - 小键盘（非扩展）：VK_NUMPAD0..9 / VK_DECIMAL ↔ VK_INSERT..VK_DELETE（Shift / NumLock 状态变化）。
+fn sibling_vk(vk: usize, ext: bool) -> Option<usize> {
+    if vk == VK_PAUSE as usize {
+        return Some(VK_CANCEL as usize);
+    }
+    if vk == VK_CANCEL as usize {
+        return Some(VK_PAUSE as usize);
+    }
+    if ext {
+        return None;
+    }
+    Some(match vk {
+        0x60 => 0x2D,
+        0x2D => 0x60,
+        0x61 => 0x23,
+        0x23 => 0x61,
+        0x62 => 0x28,
+        0x28 => 0x62,
+        0x63 => 0x22,
+        0x22 => 0x63,
+        0x64 => 0x25,
+        0x25 => 0x64,
+        0x65 => 0x0C,
+        0x0C => 0x65,
+        0x66 => 0x27,
+        0x27 => 0x66,
+        0x67 => 0x24,
+        0x24 => 0x67,
+        0x68 => 0x26,
+        0x26 => 0x68,
+        0x69 => 0x21,
+        0x21 => 0x69,
+        0x6E => 0x2E,
+        0x2E => 0x6E,
+        _ => return None,
+    })
+}
+
+/// Windows 合成的假修饰键扫描码：AltGr 的假 LCtrl（0x21D）、Shift+小键盘的假 LShift（0x22A）/ RShift（0x236）。
+fn is_fake_scan(scan_code: u32) -> bool {
+    matches!(scan_code, 0x21D | 0x22A | 0x236)
+}
+
+/// 这次按键是否算作 kmlink 的暂停/回本机热键：
+/// - 新按下时若有修饰键按着（如 Ctrl+F8 / Alt+F4 / Shift+Insert / Win+Pause），是应用的组合快捷键，不劫持；
+/// - 组合快捷键里先松了修饰键、热键还在自动重复（was_down 为真且 hotkey_held 为假）也不突然劫持；
+/// - 已经触发热键的自动重复和抬起继续按热键吞掉；没触发过热键的抬起不吞（免得组合键里的热键卡在对方或本机）。
+fn is_hotkey_ev(hotkey: u32, hotkey_held: bool, was_down: bool, ev: &KeyEv, mods_held: impl FnOnce() -> bool) -> bool {
+    if hotkey == 0 || (ev.vk & 0xFF) != hotkey {
+        return false;
+    }
+    if ev.down { hotkey_held || (!was_down && !mods_held()) } else { hotkey_held }
+}
+
 /// 本机 Alt/Win 的抬起改成“掩码键 + 抬起”。
 fn mask(ev: &KeyEv) -> Action {
     Action::Mask { vk: (ev.vk & 0xFF) as u16, scan: ev.scan, ext: ev.ext }
 }
 
-/// 钩子给的扫描码：0 时用 MapVirtualKey 的结果（低字节 = 扫描码，高字节 0xE0/0xE1 = 扩展键）。
-/// Pause 键的扫描码和 NumLock 冲突，改用 vk 注入（scan = 0）。
+/// 钩子给的扫描码：低字节为 0 时用 MapVirtualKey 的结果（低字节 = 扫描码，高字节 0xE0/0xE1 = 扩展键）。
+/// - Pause 键的扫描码（0x45）和 NumLock 冲突，改用 vk 注入（scan = 0, ext = false）。
+/// - NumLock（VK_NUMLOCK）在钩子里带 LLKHF_EXTENDED（0xE045），但按扫描码注入 0xE045 在 Windows 上映射为 0，
+///   改用 vk + 扩展键注入（scan = 0, ext = true）。
+/// - PrintScreen（VK_SNAPSHOT）按扫描码注入时（普通 0xE037 / Alt+PrtScn 的 SysRq 0x54）在 Windows 上
+///   容易触发不到系统截屏，且先松 Alt 会让按下/抬起扫描码不同，改用 vk + 扩展键注入（scan = 0, ext = true）。
+/// - 校正明确非扩展/恒扩展键的扩展标志：
+///   - LShift/RShift/LCtrl/LAlt/Multiply/ScrollLock 恒非扩展（0xE036/0xE02A 映射为 0，0xE037 变成 PrintScreen，
+///     0xE046 变成 Ctrl+Break）；
+///   - Cancel/LWin/RWin/Apps/Sleep/Divide/RCtrl/RAlt/媒体与浏览器键（0xA6..=0xB7）恒为扩展（缺 E0 时
+///     0x46 变成 ScrollLock，0x5B..0x5F 变成 OEM 键，0x35 变成主键盘 '/'，0x1D/0x38 变成左修饰键，
+///     音量/媒体键会映射成字母或功能键；scan = 0 按 vk 注入时也应带 KEYEVENTF_EXTENDEDKEY）。
 fn scan_of(vk: u32, scan_code: u32, ext_flag: bool, mapped: impl FnOnce() -> u32) -> (u16, bool) {
     if vk == VK_PAUSE {
         return (0, false);
     }
-    if scan_code != 0 {
-        return ((scan_code & 0xFF) as u16, ext_flag);
+    if vk == VK_SNAPSHOT || vk == VK_NUMLOCK {
+        return (0, true);
     }
-    let m = mapped();
-    let hi = m & 0xFF00;
-    ((m & 0xFF) as u16, ext_flag || hi == 0xE000 || hi == 0xE100)
+    let lo = (scan_code & 0xFF) as u16;
+    let (scan, mut ext) = if lo != 0 {
+        (lo, ext_flag)
+    } else {
+        let m = mapped();
+        let hi = m & 0xFF00;
+        ((m & 0xFF) as u16, ext_flag || hi == 0xE000 || hi == 0xE100)
+    };
+    match vk {
+        VK_MULTIPLY | VK_SCROLL | VK_LSHIFT | VK_RSHIFT | VK_LCONTROL | VK_LMENU => ext = false,
+        VK_CANCEL
+        | VK_LWIN
+        | VK_RWIN
+        | VK_APPS
+        | VK_SLEEP
+        | VK_DIVIDE
+        | VK_RCONTROL
+        | VK_RMENU
+        | VK_BROWSER_BACK..=VK_LAUNCH_APP2 => ext = true,
+        _ => {}
+    }
+    (scan, ext)
+}
+
+/// Raw Input 硬件设备分类（只针对 hDevice != 0 的设备；hDevice == 0 是 SendInput，由低级钩子的 injected 标记处理）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DevKind {
+    /// 物理键鼠（USB / 2.4G / 蓝牙 / PS2 / 触控板）
+    Physical,
+    /// 远控或虚拟 HID 键鼠（UU 远程 VHF、RDP、Parsec、ToDesk/向日葵驱动等，以及发过绝对坐标的鼠标）
+    Remote,
+    /// 系统虚拟设备（如 Microsoft Keyboard RID）：既不触发远控保护，也不解除远控保护
+    Neutral,
+}
+
+fn classify_raw_device(name: &str) -> DevKind {
+    if name.is_empty() {
+        return DevKind::Neutral;
+    }
+    let u = name.to_ascii_uppercase();
+    if u.contains("MICROSOFT KEYBOARD RID") {
+        return DevKind::Neutral;
+    }
+    const REMOTE_TAGS: [&str; 15] = [
+        "HID_DEVICE_SYSTEM_VHF",
+        "RDP_MOU",
+        "RDP_KBD",
+        "UUYCINPUT",
+        "GAMEVIEWER",
+        "PARSEC",
+        "TODESK",
+        "SUNLOGIN",
+        "ORAY",
+        "RUSTDESK",
+        "ANYDESK",
+        "TEAMVIEWER",
+        "RAYLINK",
+        "SUNSHINE",
+        "VIGEM",
+    ];
+    if REMOTE_TAGS.iter().any(|tag| u.contains(tag)) {
+        DevKind::Remote
+    } else {
+        DevKind::Physical
+    }
 }
 
 // ───────────────────────── Win32：钩子与消息循环 ─────────────────────────
 
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
+use std::collections::HashMap;
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
@@ -1417,13 +2010,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED,
-    LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostQuitMessage,
-    PostThreadMessageW, SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+use windows::Win32::UI::Input::{
+    GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RID_INPUT, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDI_DEVICENAME, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+    RegisterRawInputDevices,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP,
+    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostQuitMessage, PostThreadMessageW, RI_KEY_BREAK,
+    RegisterClassW, SM_REMOTESESSION, SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+};
+use windows::core::w;
 
 /// 看门狗探针（注入 1 像素移动 + 一个空键 vk 0xE8 的抬起，两个钩子认出来就吞掉）：
 /// dwExtraInfo 标记、鼠标/键盘钩子是否各自看到了。两个都看到了才算钩子都还在。
@@ -1433,6 +2034,10 @@ static KEY_PROBE_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 /// 本机最后一次物理输入（钩子看到的、不是注入的）的 GetTickCount；0 = 还没有。
 static LAST_PHYSICAL: AtomicU32 = AtomicU32::new(0);
+/// 本机最后一次远程控制输入（SendInput / 虚拟 HID / 绝对坐标鼠标）的 GetTickCount；0 = 还没有。
+static LAST_REMOTE: AtomicU32 = AtomicU32::new(0);
+/// 本机当前是否处于 Windows 远程桌面（RDP）会话。
+static RDP_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 本机最后一次物理键鼠输入的时间（GetTickCount 时基）。任意线程可读。
 #[cfg_attr(test, allow(dead_code))]
@@ -1443,8 +2048,28 @@ pub fn last_physical_input() -> Option<u32> {
     }
 }
 
+/// 本机正处于远程桌面会话，或刚刚收到远程控制输入（被控端拒绝对方跨屏/键盘接管用）。
+#[cfg_attr(test, allow(dead_code))]
+pub fn remote_busy() -> bool {
+    if RDP_SESSION.load(Ordering::Relaxed) {
+        return true;
+    }
+    match LAST_REMOTE.load(Ordering::Relaxed) {
+        0 => false,
+        t => tick().wrapping_sub(t) < REMOTE_BUSY_MS,
+    }
+}
+
 fn note_physical() {
     LAST_PHYSICAL.store(tick().max(1), Ordering::Relaxed);
+}
+
+fn note_remote() {
+    LAST_REMOTE.store(tick().max(1), Ordering::Relaxed);
+}
+
+fn is_rdp_session() -> bool {
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
 
 thread_local! {
@@ -1458,6 +2083,12 @@ thread_local! {
     static OUT: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
     /// 推迟到消息循环执行的动作。
     static DEFER: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+    /// 当前是否处于 remote_guard（给 WM_INPUT 物理鼠标热路径快速跳过 dispatch 用）。
+    static REMOTE_GUARD: Cell<bool> = const { Cell::new(false) };
+    /// Raw Input 设备句柄 → 分类缓存（仅本线程使用；插拔时清理）。
+    static RAW_DEVS: RefCell<HashMap<isize, DevKind>> = RefCell::new(HashMap::new());
+    /// 最近一次查过的 Raw Input 设备（1 项 MRU，热路径不查 HashMap）。
+    static RAW_MRU: Cell<(isize, DevKind)> = const { Cell::new((0, DevKind::Neutral)) };
 }
 
 /// 自己发给自己：执行 DEFER 里的动作。
@@ -1484,7 +2115,11 @@ fn dispatch(f: impl FnOnce(&mut Kvm, &mut Vec<Action>) -> Verdict) -> Verdict {
 fn dispatch_into(out: &mut Vec<Action>, f: impl FnOnce(&mut Kvm, &mut Vec<Action>) -> Verdict) -> Verdict {
     let v = ST.with(|st| match st.try_borrow_mut() {
         Ok(mut g) => match g.as_mut() {
-            Some(k) => f(k, out),
+            Some(k) => {
+                let v = f(k, out);
+                REMOTE_GUARD.with(|c| c.set(k.remote_guard));
+                v
+            }
             None => Verdict::Pass,
         },
         Err(_) => Verdict::Pass,
@@ -1507,18 +2142,24 @@ fn execute(actions: &mut Vec<Action>) {
         };
         for a in actions.drain(..) {
             match a {
-                Action::Send(m) => hub.send(m),
-                Action::Move { epoch, seq, x, y } => hub.to_net(Out::Move { epoch, seq, x, y }),
+                Action::SendTo { target, msg } => hub.send_to(target, msg),
+                Action::Move { target, epoch, seq, x, y } => hub.to_net(Out::Move { target, epoch, seq, x, y }),
                 Action::SetCursor(p) => unsafe {
                     let _ = SetCursorPos(p.x, p.y);
                 },
                 Action::HideCursor(token) => crate::cursor::request_hide(TID.with(|t| t.get()), token),
                 Action::ShowCursor => crate::cursor::request_show(),
-                Action::Yield => hub.send(Msg::Yield { epoch: crate::inject::driven_epoch() }),
-                Action::YieldKbd => hub.send(Msg::Yield { epoch: crate::inject::kbd_epoch() }),
-                Action::Active(driven) => {
-                    hub.send(Msg::Active { epoch: if driven { crate::inject::driven_epoch() } else { 0 } })
+                Action::Yield => {
+                    if let Some(target) = crate::inject::driven_node_id() {
+                        hub.send_to(target, Msg::Yield { epoch: crate::inject::driven_epoch() });
+                    }
                 }
+                Action::YieldKbd => {
+                    if let Some(target) = crate::inject::kbd_node_id() {
+                        hub.send_to(target, Msg::Yield { epoch: crate::inject::kbd_epoch() });
+                    }
+                }
+                Action::Active => hub.broadcast(Msg::Active { epoch: 0 }),
                 a @ (Action::Driving(_)
                 | Action::Paused(_)
                 | Action::Error { .. }
@@ -1544,17 +2185,25 @@ fn run_deferred(hub: &Hub) {
     let list: Vec<Action> = DEFER.with(|d| d.borrow_mut().drain(..).collect());
     for a in list {
         match a {
-            Action::Driving(b) => {
-                hub.set_status(|s| s.driving = b);
-                if b {
+            Action::Driving(target) => {
+                let on = target.is_some();
+                hub.set_status(|s| {
+                    s.driving = on;
+                    s.driving_id = target;
+                });
+                if on {
                     // 鼠标跨到对方了：本机的“键盘”提示马上收起（对方那台会弹它自己的）
                     hub.to_desktop(crate::hub::ToDesktop::KbdTipGone);
                 }
             }
             Action::Paused(b) => hub.set_status(|s| s.paused = b),
-            Action::KbdOut(b) => {
-                crate::log!("{}", if b { "键盘跟随：本机键盘打到对方" } else { "键盘跟随：本机键盘回到本机" });
-                hub.set_status(|s| s.kbd_out = b)
+            Action::KbdOut(target) => {
+                let on = target.is_some();
+                crate::log!("{}", if on { "键盘跟随：本机键盘打到对方" } else { "键盘跟随：本机键盘回到本机" });
+                hub.set_status(|s| {
+                    s.kbd_out = on;
+                    s.kbd_out_id = target;
+                });
             }
             Action::KbdLost => hub.to_desktop(crate::hub::ToDesktop::KbdNote(false)),
             Action::KbdHere => hub.to_desktop(crate::hub::ToDesktop::KbdNote(true)),
@@ -1637,7 +2286,7 @@ fn key_event(kb: &KBDLLHOOKSTRUCT) -> KeyEv {
         down: flags.0 & LLKHF_UP.0 == 0,
         time: kb.time,
         injected: flags.0 & LLKHF_INJECTED.0 != 0,
-        fake: kb.scanCode == 0x21D,
+        fake: is_fake_scan(kb.scanCode),
     }
 }
 
@@ -1650,11 +2299,15 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             return LRESULT(1);
         }
         if ms.dwExtraInfo != INJECT_MARK {
-            if ms.flags & LLMHF_INJECTED == 0 {
+            if ms.flags & LLMHF_INJECTED == 0 && !REMOTE_GUARD.with(|c| c.get()) {
                 note_physical();
             }
             if let Some(ev) = mouse_event(wp.0 as u32, ms) {
-                if dispatch(|k, out| k.mouse(ev, out)) == Verdict::Swallow {
+                let v = dispatch(|k, out| k.mouse(ev, out));
+                if ev.injected && REMOTE_GUARD.with(|c| c.get()) {
+                    note_remote();
+                }
+                if v == Verdict::Swallow {
                     return LRESULT(1);
                 }
             }
@@ -1674,8 +2327,11 @@ unsafe extern "system" fn key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         if kb.dwExtraInfo != INJECT_MARK {
             let ev = key_event(kb);
             let v = dispatch(|k, out| k.key(ev, out));
+            if ev.injected && REMOTE_GUARD.with(|c| c.get()) {
+                note_remote();
+            }
             // 转发给对方的按键不算本机在用（否则本机打字时对方的鼠标 500ms 内过不来）
-            if !ev.injected && v == Verdict::Pass {
+            if !ev.injected && v == Verdict::Pass && !REMOTE_GUARD.with(|c| c.get()) {
                 note_physical();
             }
             if v == Verdict::Swallow {
@@ -1684,6 +2340,223 @@ unsafe extern "system" fn key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         }
     }
     unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+fn query_raw_device_kind(hdev: HANDLE) -> DevKind {
+    unsafe {
+        let mut chars = 0u32;
+        if GetRawInputDeviceInfoW(Some(hdev), RIDI_DEVICENAME, None, &mut chars) == u32::MAX || chars == 0 || chars > 4096 {
+            return DevKind::Neutral;
+        }
+        let mut buf = vec![0u16; chars as usize];
+        if GetRawInputDeviceInfoW(Some(hdev), RIDI_DEVICENAME, Some(buf.as_mut_ptr().cast()), &mut chars) == u32::MAX {
+            return DevKind::Neutral;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let name = String::from_utf16_lossy(&buf[..n]);
+        classify_raw_device(&name)
+    }
+}
+
+fn raw_device_kind(hdev: HANDLE) -> DevKind {
+    let key = hdev.0 as isize;
+    let (mru_k, mru_v) = RAW_MRU.with(|c| c.get());
+    if mru_k == key {
+        return mru_v;
+    }
+    let kind = RAW_DEVS.with(|m| {
+        let mut map = m.borrow_mut();
+        *map.entry(key).or_insert_with(|| query_raw_device_kind(hdev))
+    });
+    RAW_MRU.with(|c| c.set((key, kind)));
+    kind
+}
+
+fn mark_raw_device_remote(hdev: HANDLE) {
+    let key = hdev.0 as isize;
+    RAW_DEVS.with(|m| {
+        m.borrow_mut().insert(key, DevKind::Remote);
+    });
+    RAW_MRU.with(|c| c.set((key, DevKind::Remote)));
+}
+
+fn handle_raw_input(lp: LPARAM) {
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let mut raw = RAWINPUT::default();
+    let n = unsafe {
+        GetRawInputData(
+            HRAWINPUT(lp.0 as *mut _),
+            RID_INPUT,
+            Some((&mut raw as *mut RAWINPUT).cast()),
+            &mut size,
+            std::mem::size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if n == u32::MAX || (n as usize) < std::mem::size_of::<RAWINPUTHEADER>() {
+        return;
+    }
+    let hdev = raw.header.hDevice;
+    // hDevice == 0 是 SendInput 软件注入（含 kmlink 自身注入）：留给低级钩子按 dwExtraInfo/injected 处理，这里一律跳过
+    if hdev.0.is_null() {
+        return;
+    }
+    let mut kind = raw_device_kind(hdev);
+    let now = tick();
+    if raw.header.dwType == RIM_TYPEMOUSE.0 {
+        let m = unsafe { raw.data.mouse };
+        let abs = (m.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0) != 0;
+        let btn = unsafe { m.Anonymous.Anonymous.usButtonFlags };
+        if abs && kind != DevKind::Remote {
+            // 物理鼠标永远只发相对位移；一旦某设备发过绝对坐标（未知远控驱动/触控屏/数位板），记住该句柄为远控类，
+            // 避免它随后发出的普通相对点击误解除保护
+            mark_raw_device_remote(hdev);
+            kind = DevKind::Remote;
+        }
+        match kind {
+            DevKind::Remote => {
+                if abs || btn != 0 || m.lLastX != 0 || m.lLastY != 0 {
+                    note_remote();
+                    dispatch(|k, out| {
+                        k.raw_remote(now, out);
+                        Verdict::Pass
+                    });
+                }
+            }
+            DevKind::Physical => {
+                if !REMOTE_GUARD.with(|c| c.get()) {
+                    return;
+                }
+                if btn != 0 {
+                    dispatch(|k, _| {
+                        k.raw_physical_active();
+                        Verdict::Pass
+                    });
+                } else if m.lLastX != 0 || m.lLastY != 0 {
+                    let dist = (m.lLastX as i64).abs() + (m.lLastY as i64).abs();
+                    dispatch(|k, _| {
+                        k.raw_physical_move(dist, now);
+                        Verdict::Pass
+                    });
+                }
+            }
+            DevKind::Neutral => {}
+        }
+    } else if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
+        let kb = unsafe { raw.data.keyboard };
+        if kb.VKey == 0xFF {
+            return;
+        }
+        match kind {
+            DevKind::Remote => {
+                note_remote();
+                dispatch(|k, out| {
+                    k.raw_remote(now, out);
+                    Verdict::Pass
+                });
+            }
+            DevKind::Physical => {
+                if REMOTE_GUARD.with(|c| c.get()) && (kb.Flags & RI_KEY_BREAK as u16) == 0 {
+                    dispatch(|k, _| {
+                        k.raw_physical_active();
+                        Verdict::Pass
+                    });
+                }
+            }
+            DevKind::Neutral => {}
+        }
+    }
+}
+
+unsafe extern "system" fn raw_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_INPUT => {
+            handle_raw_input(lp);
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_INPUT_DEVICE_CHANGE => {
+            let key = lp.0;
+            RAW_DEVS.with(|m| {
+                m.borrow_mut().remove(&key);
+            });
+            RAW_MRU.with(|c| {
+                if c.get().0 == key {
+                    c.set((0, DevKind::Neutral));
+                }
+            });
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+struct RawInputGuard {
+    hwnd: HWND,
+}
+
+impl RawInputGuard {
+    fn install() -> Option<Self> {
+        unsafe {
+            let hinst = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
+            let class = w!("kmlink-raw-input");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(raw_wnd_proc),
+                hInstance: hinst.unwrap_or_default(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = match CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                hinst,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    crate::log!("创建 Raw Input 窗口失败：{e}");
+                    return None;
+                }
+            };
+            let devs = [
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x02, // Mouse
+                    dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
+                    hwndTarget: hwnd,
+                },
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x06, // Keyboard
+                    dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
+                    hwndTarget: hwnd,
+                },
+            ];
+            if let Err(e) = RegisterRawInputDevices(&devs, std::mem::size_of::<RAWINPUTDEVICE>() as u32) {
+                crate::log!("注册 Raw Input 失败：{e}");
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
+            Some(Self { hwnd })
+        }
+    }
+}
+
+impl Drop for RawInputGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+        RAW_DEVS.with(|m| m.borrow_mut().clear());
+        RAW_MRU.with(|c| c.set((0, DevKind::Neutral)));
+    }
 }
 
 fn probe_key(vk: usize) -> bool {
@@ -1756,6 +2629,14 @@ pub fn run(hub: Arc<Hub>, rx: Receiver<ToInput>) {
     DEFER.with(|d| d.borrow_mut().reserve(16));
 
     crate::cursor::start_worker();
+    let raw_input = RawInputGuard::install();
+    let initial_rdp = is_rdp_session();
+    RDP_SESSION.store(initial_rdp, Ordering::Relaxed);
+    dispatch(|k, out| {
+        k.set_raw_enabled(raw_input.is_some());
+        k.poll_rdp(initial_rdp, tick(), out);
+        Verdict::Pass
+    });
     let mut hooks = Hooks::default();
     hooks.install();
     let timer = unsafe { SetTimer(None, 0, TICK_MS, None) };
@@ -1770,6 +2651,7 @@ pub fn run(hub: Arc<Hub>, rx: Receiver<ToInput>) {
     let mut false_alarms: u32 = 0;
     let mut last_refused: &'static str = "";
     let mut desk_was_ok = true;
+    let mut remote_was = initial_rdp;
     let mut quitting = false;
     loop {
         let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -1795,10 +2677,25 @@ pub fn run(hub: Arc<Hub>, rx: Receiver<ToInput>) {
                     desk_was_ok = desk_ok;
                     crate::log!("输入桌面{}", if desk_ok { "回到 Default" } else { "切走了（安全桌面/锁屏）" });
                 }
+                let rdp = is_rdp_session();
+                RDP_SESSION.store(rdp, Ordering::Relaxed);
                 let blocked = desk_ok && crate::elev::foreground_blocked();
                 let now = tick();
                 dispatch(|k, out| {
+                    k.poll_rdp(rdp, now, out);
                     k.poll(blocked, desk_ok, now, out);
+                    let remote_now = k.remote_blocked();
+                    if remote_now != remote_was {
+                        remote_was = remote_now;
+                        crate::log!(
+                            "{}",
+                            if remote_now {
+                                if rdp { "检测到远程桌面会话，已暂停跨屏与键盘转发" } else { "检测到远程控制输入，已暂停跨屏与键盘转发" }
+                            } else {
+                                "已切回本机物理键鼠，恢复跨屏与键盘转发"
+                            }
+                        );
+                    }
                     if k.refused != last_refused {
                         if !k.refused.is_empty() {
                             crate::log!("顶在边上没跨过去：{}", k.refused);
@@ -1868,6 +2765,7 @@ pub fn run(hub: Arc<Hub>, rx: Receiver<ToInput>) {
     }
 
     hooks.uninstall();
+    drop(raw_input);
     if timer != 0 {
         unsafe {
             let _ = KillTimer(None, timer);
@@ -1989,6 +2887,63 @@ mod tests {
     const E0: u32 = 100;
     const PARK: Point = Point::new(960, 540);
     const EDGE: Point = Point::new(1919, 500);
+    const LOCAL_ID: &str = "node-a";
+    const PEER_B: &str = "peer-b";
+    const PEER_C: &str = "peer-c";
+
+    fn send_b(msg: Msg) -> Action {
+        Action::SendTo { target: PEER_B.into(), msg }
+    }
+
+    fn send_to(target: &str, msg: Msg) -> Action {
+        Action::SendTo { target: target.into(), msg }
+    }
+
+    fn move_b(epoch: u32, seq: u32, x: i32, y: i32) -> Action {
+        Action::Move { target: PEER_B.into(), epoch, seq, x, y }
+    }
+
+    fn peer_up(id: &str, desk: Desk, caps: u32) -> ToInput {
+        ToInput::PeerUp { node_id: id.into(), name: id.into(), desk, caps }
+    }
+
+    fn peer_up_b(desk: Desk, caps: u32) -> ToInput {
+        peer_up(PEER_B, desk, caps)
+    }
+
+    fn peer_down_b() -> ToInput {
+        ToInput::PeerDown { node_id: PEER_B.into() }
+    }
+
+    fn yield_b(epoch: u32) -> ToInput {
+        ToInput::Yield { node_id: PEER_B.into(), epoch }
+    }
+
+    fn active_b(epoch: u32) -> ToInput {
+        ToInput::PeerActive { node_id: PEER_B.into(), epoch }
+    }
+
+    fn driven_b(active: bool) -> ToInput {
+        ToInput::Driven { active, node_id: if active { Some(PEER_B.into()) } else { None } }
+    }
+
+    fn kbd_in_b(active: bool) -> ToInput {
+        ToInput::KbdIn { active, node_id: if active { Some(PEER_B.into()) } else { None } }
+    }
+
+    fn stale_b() -> ToInput {
+        ToInput::PeerStale { node_id: PEER_B.into() }
+    }
+
+    fn go_home() -> ToInput {
+        ToInput::GoHome { node_id: None }
+    }
+
+    fn base_cfg() -> Config {
+        let mut cfg = Config::default();
+        cfg.node_id = LOCAL_ID.into();
+        cfg
+    }
 
     struct T {
         k: Kvm,
@@ -2006,14 +2961,14 @@ mod tests {
         let held = Rc::new(RefCell::new([false; 256]));
         let probes = Rc::new(Cell::new(0));
         let (h2, p2) = (held.clone(), probes.clone());
-        let cfg = Config::default(); // 对方在右侧，热键 Scroll Lock
+        let cfg = base_cfg(); // 对方在右侧，热键 Scroll Lock
         let probe = move |vk: usize| {
             p2.set(p2.get() + 1);
             h2.borrow()[vk]
         };
         let mut k = Kvm::new(desk(), &cfg, E0, Box::new(probe));
         let mut out = vec![];
-        k.msg(ToInput::PeerUp { name: "b".into(), desk: desk(), caps: 0 }, 0, &mut out);
+        k.msg(peer_up_b(desk(), 0), 0, &mut out);
         assert!(out.is_empty());
         T { k, held, probes, t: 1000 }
     }
@@ -2073,7 +3028,11 @@ mod tests {
             let e = self.k.epoch;
             assert_eq!(
                 out,
-                vec![Action::Send(Msg::Enter { epoch: e, x: 0, y: 500, prev: 0 }), Action::HideCursor(e), Action::Driving(true)]
+                vec![
+                    send_b(Msg::Enter { epoch: e, x: 0, y: 500, prev: 0 }),
+                    Action::HideCursor(e),
+                    Action::Driving(Some(PEER_B.into())),
+                ]
             );
             assert!(self.k.driving());
             assert!(!self.k.parked());
@@ -2088,7 +3047,7 @@ mod tests {
     }
 
     fn home_actions(epoch: u32, land: Point) -> Vec<Action> {
-        vec![Action::Send(Msg::Leave { epoch }), Action::SetCursor(land), Action::ShowCursor, Action::Driving(false)]
+        vec![send_b(Msg::Leave { epoch }), Action::SetCursor(land), Action::ShowCursor, Action::Driving(None)]
     }
 
     /// 用户自己跨回本机（推回边、热键）：回家 + 马上提示“键盘”。
@@ -2111,7 +3070,7 @@ mod tests {
         let mut t = setup();
         let (v, out) = t.mv(1925, 500);
         assert_eq!(v, Verdict::Swallow);
-        assert_eq!(out[0], Action::Send(Msg::Enter { epoch: E0 + 1, x: 0, y: 500, prev: 0 }));
+        assert_eq!(out[0], send_b(Msg::Enter { epoch: E0 + 1, x: 0, y: 500, prev: 0 }));
     }
 
     #[test]
@@ -2121,7 +3080,7 @@ mod tests {
         let e = t.k.epoch;
         // 还没隐藏完：光标仍在出口点，位移按真实光标位置算，照常转发
         let (v, out) = t.mouse_cur(MouseKind::Move, Point::new(1925, 500), EDGE, false);
-        assert_eq!((v, out), (Verdict::Swallow, vec![Action::Move { epoch: e, seq: 1, x: 6, y: 500 }]));
+        assert_eq!((v, out), (Verdict::Swallow, vec![move_b(e, 1, 6, 500)]));
         // 别的轮次的通知不管
         assert!(t.hidden(e.wrapping_sub(1), EDGE).is_empty());
         // 隐藏完：停放，只停一次
@@ -2132,10 +3091,10 @@ mod tests {
         assert_eq!(t.mouse(MouseKind::Move, Point::new(1921, 500), false), (Verdict::Swallow, vec![]));
         // 快速甩动：位移很大但离停放点更近，照常转发（旧逻辑会吞掉）
         let (_, out) = t.mouse(MouseKind::Move, Point::new(PARK.x + 400, PARK.y), false);
-        assert_eq!(out, vec![Action::Move { epoch: e, seq: 2, x: 406, y: 500 }]);
+        assert_eq!(out, vec![move_b(e, 2, 406, 500)]);
         // 停放点附近的小移动照常
         let (_, out) = t.mouse(MouseKind::Move, Point::new(PARK.x + 4, PARK.y), false);
-        assert_eq!(out, vec![Action::Move { epoch: e, seq: 3, x: 410, y: 500 }]);
+        assert_eq!(out, vec![move_b(e, 3, 410, 500)]);
         // 回家后再收到通知：不停放
         t.key(0x91, true);
         assert!(t.hidden(e, EDGE).is_empty());
@@ -2148,12 +3107,12 @@ mod tests {
         let e = t.k.epoch;
         t.t += 50;
         let (_, out) = t.mouse_cur(MouseKind::Move, Point::new(1922, 500), EDGE, false);
-        assert_eq!(out, vec![Action::SetCursor(PARK), Action::Move { epoch: e, seq: 1, x: 3, y: 500 }]);
+        assert_eq!(out, vec![Action::SetCursor(PARK), move_b(e, 1, 3, 500)]);
         assert!(t.k.parked());
         // 钩子里同步停放，不做旧坐标过滤
         t.t += 1;
         let (_, out) = t.mouse(MouseKind::Move, Point::new(PARK.x + 2, PARK.y), false);
-        assert_eq!(out, vec![Action::Move { epoch: e, seq: 2, x: 5, y: 500 }]);
+        assert_eq!(out, vec![move_b(e, 2, 5, 500)]);
         // 迟到的通知：已经停放了，不再停
         assert!(t.hidden(e, PARK).is_empty());
     }
@@ -2163,15 +3122,15 @@ mod tests {
         let mut t = setup();
         t.cross();
         let e = t.k.epoch;
-        assert_eq!(t.rel(10, 0), (Verdict::Swallow, vec![Action::Move { epoch: e, seq: 1, x: 10, y: 500 }]));
-        assert_eq!(t.rel(5, 3), (Verdict::Swallow, vec![Action::Move { epoch: e, seq: 2, x: 15, y: 503 }]));
+        assert_eq!(t.rel(10, 0), (Verdict::Swallow, vec![move_b(e, 1, 10, 500)]));
+        assert_eq!(t.rel(5, 3), (Verdict::Swallow, vec![move_b(e, 2, 15, 503)]));
         // 停放点本身（零位移）不发
         assert_eq!(t.rel(0, 0), (Verdict::Swallow, vec![]));
         // 下一次跨屏：seq 重新开始
         t.rel(-100, 0);
         assert!(!t.k.driving());
         t.cross();
-        assert_eq!(t.rel(1, 0), (Verdict::Swallow, vec![Action::Move { epoch: e + 1, seq: 1, x: 1, y: 500 }]));
+        assert_eq!(t.rel(1, 0), (Verdict::Swallow, vec![move_b(e + 1, 1, 1, 500)]));
     }
 
     #[test]
@@ -2202,7 +3161,7 @@ mod tests {
         let e = t.k.epoch;
         assert_eq!(
             t.key(0xA0, true),
-            (Verdict::Swallow, vec![Action::Send(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0xA0, down: true })])
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0xA0, down: true })])
         );
     }
 
@@ -2213,7 +3172,7 @@ mod tests {
         let e = t.k.epoch;
         let (v, out) = t.key(0x41, true);
         assert_eq!(v, Verdict::Swallow);
-        assert_eq!(out, vec![Action::Send(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0x41, down: true })]);
+        assert_eq!(out, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0x41, down: true })]);
         t.key(0x42, true);
         t.key(0x42, false); // B 已经抬起
         t.rel(-100, 0); // 回到本机
@@ -2251,9 +3210,9 @@ mod tests {
         t.rel(50, 0);
         let (v, out) = t.mouse(MouseKind::Button(Button::Left, true), PARK, false);
         assert_eq!(v, Verdict::Swallow);
-        assert_eq!(out, vec![Action::Send(Msg::Button { epoch: e, x: 50, y: 500, button: Button::Left, down: true })]);
+        assert_eq!(out, vec![send_b(Msg::Button { epoch: e, x: 50, y: 500, button: Button::Left, down: true })]);
         let (_, out) = t.mouse(MouseKind::Wheel { delta: -120, horizontal: false }, PARK, false);
-        assert_eq!(out, vec![Action::Send(Msg::Wheel { epoch: e, x: 50, y: 500, delta: -120, horizontal: false })]);
+        assert_eq!(out, vec![send_b(Msg::Wheel { epoch: e, x: 50, y: 500, delta: -120, horizontal: false })]);
         t.key(0x91, true); // 热键回家
         assert!(!t.k.driving());
         assert_eq!(t.mouse(MouseKind::Button(Button::Left, false), PARK, false), (Verdict::Swallow, vec![]));
@@ -2295,7 +3254,7 @@ mod tests {
         t.cross();
         let e = t.k.epoch;
         t.rel(100, 100);
-        assert_eq!(t.msg(ToInput::PeerDown), home_actions(e, Point::new(1918, 500)));
+        assert_eq!(t.msg(peer_down_b()), home_actions(e, Point::new(1918, 500)));
         assert!(!t.k.driving());
         // 没有对方：不再跨屏
         assert_eq!(t.mv(1919, 500), (Verdict::Pass, vec![]));
@@ -2303,17 +3262,17 @@ mod tests {
 
     #[test]
     fn yield_go_home_pause_and_quit_return_home() {
-        for m in [ToInput::Yield(0), ToInput::GoHome, ToInput::Pause(true), ToInput::Quit, ToInput::Driven(true)] {
+        for m in [yield_b(0), go_home(), ToInput::Pause(true), ToInput::Quit, driven_b(true)] {
             let mut t = setup();
             t.cross();
             let out = t.msg(m);
-            assert_eq!(out[0], Action::Send(Msg::Leave { epoch: t.k.epoch }));
+            assert_eq!(out[0], send_b(Msg::Leave { epoch: t.k.epoch }));
             assert!(!t.k.driving());
         }
         // 不在驱动时 Yield / GoHome 什么都不做
         let mut t = setup();
-        assert!(t.msg(ToInput::Yield(0)).is_empty());
-        assert!(t.msg(ToInput::GoHome).is_empty());
+        assert!(t.msg(yield_b(0)).is_empty());
+        assert!(t.msg(go_home()).is_empty());
     }
 
     #[test]
@@ -2322,17 +3281,17 @@ mod tests {
         t.cross();
         let e = t.k.epoch;
         // 上一轮晚到的 Yield：不理
-        assert!(t.msg(ToInput::Yield(e - 1)).is_empty());
-        assert!(t.msg(ToInput::Yield(e + 1)).is_empty());
+        assert!(t.msg(yield_b(e - 1)).is_empty());
+        assert!(t.msg(yield_b(e + 1)).is_empty());
         assert!(t.k.driving());
-        assert_eq!(t.msg(ToInput::Yield(e)), home_actions(e, Point::new(1918, 500)));
+        assert_eq!(t.msg(yield_b(e)), home_actions(e, Point::new(1918, 500)));
     }
 
     #[test]
     fn no_crossing_soon_after_yield() {
         let mut t = setup();
         t.cross();
-        t.msg(ToInput::Yield(0));
+        t.msg(yield_b(0));
         assert!(!t.k.driving());
         // 1.5 秒内：离开边再回来也不跨
         assert_eq!(t.mv(1000, 500), (Verdict::Pass, vec![]));
@@ -2387,46 +3346,52 @@ mod tests {
         assert_eq!(t.mv(1919, 500), (Verdict::Pass, vec![]));
         t.msg(ToInput::Pause(false));
 
-        t.msg(ToInput::PeerDown);
+        t.msg(peer_down_b());
         assert_eq!(t.mv(1919, 500), (Verdict::Pass, vec![]));
 
-        t.msg(ToInput::PeerUp { name: "b".into(), desk: Desk::default(), caps: 0 });
+        t.msg(peer_up_b(Desk::default(), 0));
         assert_eq!(t.mv(1919, 500), (Verdict::Pass, vec![]));
 
-        t.msg(ToInput::PeerUp { name: "b".into(), desk: desk(), caps: 0 });
+        t.msg(peer_up_b(desk(), 0));
         t.cross();
     }
 
     #[test]
-    fn driven_yields_on_real_activity_only() {
-        let mut t = setup();
-        t.msg(ToInput::Driven(true));
-        // 被控时不跨屏；小抖动（累计 ≤ 8 像素）不发 Yield
-        let (v, out) = t.mouse_cur(MouseKind::Move, Point::new(1919, 500), Point::new(1916, 500), false);
-        assert_eq!((v, out), (Verdict::Pass, vec![]));
-        t.t += 8;
-        assert_eq!(t.mouse_cur(MouseKind::Move, Point::new(1918, 503), Point::new(1919, 500), false).1, vec![]);
-        // 累计超过 8 像素：发 Yield
-        t.t += 8;
-        assert_eq!(t.mouse_cur(MouseKind::Move, Point::new(1915, 503), Point::new(1918, 503), false).1, vec![Action::Yield]);
-        // 300ms 内不重复
-        t.t += 8;
-        assert_eq!(t.mouse(MouseKind::Button(Button::Left, true), Point::new(10, 10), false).1, vec![]);
-        // 按钮、滚轮、按键：立刻
-        t.t += 400;
-        assert_eq!(t.mouse(MouseKind::Wheel { delta: 120, horizontal: false }, PARK, false).1, vec![Action::Yield]);
-        t.t += 400;
-        assert_eq!(t.key(0x41, true), (Verdict::Pass, vec![Action::Yield]));
-        // 别的程序注入的输入不算
-        t.t += 400;
-        assert_eq!(t.mouse(MouseKind::Button(Button::Left, true), PARK, true), (Verdict::Pass, vec![]));
-        assert_eq!(t.mouse_cur(MouseKind::Move, Point::new(10, 10), Point::new(500, 500), true).1, vec![]);
-        // 慢慢挪：停顿超过 500ms 累计清零
-        for _ in 0..4 {
-            t.t += 600;
-            assert_eq!(t.mouse_cur(MouseKind::Move, Point::new(105, 100), Point::new(100, 100), false).1, vec![]);
+    fn driven_physical_input_does_not_yield_and_remote_still_yields() {
+        // Issue #2：被控时本机物理鼠标大位移、点击、滚轮、键盘按键全部放行，绝不发 Yield / Active；
+        // 且无论 kbd_follow 或 share.keyboard 开/关都保持共存，不踢回控制端。
+        for (kbd_on, follow) in [(true, false), (true, true), (false, false)] {
+            let mut t = setup_follow();
+            t.msg(ToInput::Config(share_cfg(true, kbd_on, follow)));
+            t.msg(driven_b(true));
+            // 物理鼠标大位移 / 推边：放行，不跨屏，不 Yield，不 Active
+            let (v, out) = t.mouse_cur(MouseKind::Move, Point::new(1919, 500), Point::new(1500, 500), false);
+            assert_eq!((v, out), (Verdict::Pass, vec![]));
+            t.t += 400;
+            assert_eq!(t.mouse(MouseKind::Button(Button::Left, true), PARK, false), (Verdict::Pass, vec![]));
+            t.t += 400;
+            assert_eq!(t.mouse(MouseKind::Wheel { delta: 120, horizontal: false }, PARK, false), (Verdict::Pass, vec![]));
+            t.t += 400;
+            assert_eq!(t.key(0x41, true), (Verdict::Pass, vec![]));
+            assert_eq!(t.key(0x41, false), (Verdict::Pass, vec![]));
         }
-        t.msg(ToInput::Driven(false));
+
+        // 别的远控软件注入（SendInput）：极小抖动（≤ 4px）不算；真实远控位移/点击仍发纯 Yield（保护远控软件）
+        let mut t = setup();
+        t.msg(driven_b(true));
+        t.t += 400;
+        assert_eq!(t.mouse_cur(MouseKind::Move, Point::new(501, 500), Point::new(500, 500), true), (Verdict::Pass, vec![]));
+        assert_eq!(
+            t.mouse_cur(MouseKind::Move, Point::new(10, 10), Point::new(500, 500), true),
+            (Verdict::Pass, vec![Action::Yield])
+        );
+        t.t += 400;
+        assert_eq!(t.mouse(MouseKind::Button(Button::Left, true), PARK, true), (Verdict::Pass, vec![Action::Yield]));
+        // 物理点击解除 remote_guard 后，本机继续移动依然不 Yield
+        t.t += 400;
+        t.k.raw_physical_active();
+        assert_eq!(t.mouse_cur(MouseKind::Move, Point::new(400, 400), Point::new(100, 100), false), (Verdict::Pass, vec![]));
+        t.msg(driven_b(false));
         t.cross();
     }
 
@@ -2440,7 +3405,7 @@ mod tests {
         assert_eq!(t.key(VK_PACKET, true), (Verdict::Swallow, vec![]));
         assert!(out.is_empty());
         // 在本机时假 LCtrl 放行
-        t.msg(ToInput::Yield(0));
+        t.msg(yield_b(0));
         assert_eq!(t.k.key(ev, &mut out), Verdict::Pass);
     }
 
@@ -2521,8 +3486,8 @@ mod tests {
     #[test]
     fn driven_end_disarms_crossing() {
         let mut t = setup();
-        t.msg(ToInput::Driven(true));
-        t.msg(ToInput::Driven(false));
+        t.msg(driven_b(true));
+        t.msg(driven_b(false));
         // 对方放手时光标停在共用的边上：小动一下不能把本机扔过去
         t.t += 8;
         assert_eq!(t.mouse_cur(MouseKind::Move, Point::new(1919, 500), Point::new(1919, 499), false), (Verdict::Pass, vec![]));
@@ -2608,10 +3573,10 @@ mod tests {
         t.rel(50, 0); // (50, 500)
         t.mouse(MouseKind::Button(Button::Left, true), PARK, false);
         // 拖向本机那条边：贴边停住，不回来
-        assert_eq!(t.rel(-100, 0), (Verdict::Swallow, vec![Action::Move { epoch: e, seq: 2, x: 0, y: 500 }]));
+        assert_eq!(t.rel(-100, 0), (Verdict::Swallow, vec![move_b(e, 2, 0, 500)]));
         assert!(t.k.driving());
         // 沿边仍可移动
-        assert_eq!(t.rel(-5, 10), (Verdict::Swallow, vec![Action::Move { epoch: e, seq: 3, x: 0, y: 510 }]));
+        assert_eq!(t.rel(-5, 10), (Verdict::Swallow, vec![move_b(e, 3, 0, 510)]));
         assert!(t.k.driving());
         // 松开后再推就回来
         t.mouse(MouseKind::Button(Button::Left, false), PARK, false);
@@ -2628,21 +3593,21 @@ mod tests {
         // 别的程序把光标挪到 (100, 100)：位移按真实位置算，并在钩子里重新停放
         let (v, out) = t.mouse_cur(MouseKind::Move, Point::new(103, 100), Point::new(100, 100), false);
         assert_eq!(v, Verdict::Swallow);
-        assert_eq!(out, vec![Action::SetCursor(PARK), Action::Move { epoch: e, seq: 1, x: 3, y: 500 }]);
+        assert_eq!(out, vec![Action::SetCursor(PARK), move_b(e, 1, 3, 500)]);
         // 钩子里同步停放后，下一个事件就是按停放点算的
         t.t += 2;
         assert_eq!(
             t.mouse(MouseKind::Move, Point::new(PARK.x + 2, PARK.y), false),
-            (Verdict::Swallow, vec![Action::Move { epoch: e, seq: 2, x: 5, y: 500 }])
+            (Verdict::Swallow, vec![move_b(e, 2, 5, 500)])
         );
         // 光标停不回去（ClipCursor）：50ms 内不反复停放，位移仍正确
         t.t += 2;
         let (_, out) = t.mouse_cur(MouseKind::Move, Point::new(101, 100), Point::new(100, 100), false);
-        assert_eq!(out, vec![Action::Move { epoch: e, seq: 3, x: 6, y: 500 }]);
+        assert_eq!(out, vec![move_b(e, 3, 6, 500)]);
         // 过了一阵仍在 (100, 100)：再停放一次
         t.t += 60;
         let (_, out) = t.mouse_cur(MouseKind::Move, Point::new(101, 101), Point::new(100, 100), false);
-        assert_eq!(out, vec![Action::SetCursor(PARK), Action::Move { epoch: e, seq: 4, x: 7, y: 501 }]);
+        assert_eq!(out, vec![Action::SetCursor(PARK), move_b(e, 4, 7, 501)]);
     }
 
     #[test]
@@ -2690,20 +3655,28 @@ mod tests {
     /// 开了键盘跟随、对方也支持（caps 带 CAP_KBD）。时间离起点远一点，避开各种“刚刚”。
     fn setup_follow() -> T {
         let mut t = setup();
-        let mut cfg = Config::default();
+        let mut cfg = base_cfg();
         cfg.input.kbd_follow = true;
         t.msg(ToInput::Config(Box::new(cfg)));
-        t.msg(ToInput::PeerUp { name: "b".into(), desk: desk(), caps: crate::proto::CAP_KBD });
+        t.msg(peer_up_b(desk(), crate::proto::CAP_KBD));
         t.t += 5000;
         t
     }
 
+    fn kbd_enter_to(target: &str, epoch: u32) -> Vec<Action> {
+        vec![send_to(target, Msg::KbdEnter { epoch, prev: 0 }), Action::KbdOut(Some(target.into()))]
+    }
+
     fn kbd_enter(epoch: u32) -> Vec<Action> {
-        vec![Action::Send(Msg::KbdEnter { epoch, prev: 0 }), Action::KbdOut(true)]
+        kbd_enter_to(PEER_B, epoch)
+    }
+
+    fn kbd_leave_to(target: &str, epoch: u32) -> Vec<Action> {
+        vec![send_to(target, Msg::KbdLeave { epoch }), Action::KbdOut(None)]
     }
 
     fn kbd_leave(epoch: u32) -> Vec<Action> {
-        vec![Action::Send(Msg::KbdLeave { epoch }), Action::KbdOut(false)]
+        kbd_leave_to(PEER_B, epoch)
     }
 
     impl T {
@@ -2716,7 +3689,7 @@ mod tests {
         /// 对方鼠标在用，本机开始只转发键盘（断言开始了），返回这一轮的 epoch。
         fn start_kbd(&mut self) -> u32 {
             let e = self.k.epoch + 1;
-            assert_eq!(self.msg(ToInput::PeerActive(0)), kbd_enter(e));
+            assert_eq!(self.msg(active_b(0)), kbd_enter(e));
             assert!(self.k.kbd_out());
             e
         }
@@ -2729,7 +3702,7 @@ mod tests {
         // 键盘打到对方，光标照常在本机（不隐藏、不停放）
         assert_eq!(
             t.key(0x41, true),
-            (Verdict::Swallow, vec![Action::Send(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0x41, down: true })])
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0x41, down: true })])
         );
         t.key(0x41, false);
         // 本机鼠标小动（累计 ≤ 24 像素）：照常放行，不收回
@@ -2740,7 +3713,7 @@ mod tests {
         let (v, out) = t.local_move(10);
         assert_eq!(v, Verdict::Pass);
         let mut want = kbd_leave(e);
-        want.push(Action::Active(false));
+        want.push(Action::Active);
         assert_eq!(out, want);
         assert!(!t.k.kbd_out());
         // 打字时不再弹
@@ -2755,14 +3728,14 @@ mod tests {
         let (v, out) = t.mouse(MouseKind::Button(Button::Left, true), Point::new(800, 500), false);
         assert_eq!(v, Verdict::Pass);
         let mut want = kbd_leave(e);
-        want.push(Action::Active(false));
+        want.push(Action::Active);
         assert_eq!(out, want);
         // 300ms 内不重发；之后再发
         assert_eq!(t.local_move(100).1, vec![]);
         t.t += 300;
-        assert_eq!(t.local_move(100).1, vec![Action::Active(false)]);
+        assert_eq!(t.local_move(100).1, vec![Action::Active]);
         // 对方的键盘已经打到本机：不必再发
-        t.msg(ToInput::KbdIn(true));
+        t.msg(kbd_in_b(true));
         t.t += 400;
         assert_eq!(t.local_move(100).1, vec![]);
     }
@@ -2779,10 +3752,10 @@ mod tests {
         assert_eq!(t.local_move(100).1, vec![]);
         // 本机关了跟随也照样发 Active（对方的键盘跟不跟由对方的开关定）
         let mut t = setup_follow();
-        t.msg(ToInput::Config(Box::new(Config::default())));
-        assert_eq!(t.local_move(100).1, vec![Action::Active(false)]);
+        t.msg(ToInput::Config(Box::new(base_cfg())));
+        assert_eq!(t.local_move(100).1, vec![Action::Active]);
         // 但对方的 Active 本机不理
-        assert_eq!(t.msg(ToInput::PeerActive(0)), vec![]);
+        assert_eq!(t.msg(active_b(0)), vec![]);
         assert!(!t.k.kbd_out());
     }
 
@@ -2792,7 +3765,7 @@ mod tests {
         let mut t = setup_follow();
         t.key(0x41, true);
         t.key(0x41, false);
-        assert_eq!(t.msg(ToInput::PeerActive(0)), vec![]);
+        assert_eq!(t.msg(active_b(0)), vec![]);
         assert_eq!(t.poll(false, false), vec![]);
         t.t += 300;
         let e = t.k.epoch + 1;
@@ -2801,7 +3774,7 @@ mod tests {
         // 按着键：不交；键松开后补做
         let mut t = setup_follow();
         t.held.borrow_mut()[0x10] = true;
-        assert_eq!(t.msg(ToInput::PeerActive(0)), vec![]);
+        assert_eq!(t.msg(active_b(0)), vec![]);
         t.t += 250;
         assert_eq!(t.poll(false, true), vec![]);
         t.held.borrow_mut()[0x10] = false;
@@ -2812,7 +3785,7 @@ mod tests {
         // 请求过期（1 秒）就作废
         let mut t = setup_follow();
         t.held.borrow_mut()[0x01] = true; // 鼠标左键按着（拖动中）
-        assert_eq!(t.msg(ToInput::PeerActive(0)), vec![]);
+        assert_eq!(t.msg(active_b(0)), vec![]);
         t.held.borrow_mut()[0x01] = false;
         t.t += 1100;
         assert_eq!(t.poll(false, true), vec![]);
@@ -2820,7 +3793,7 @@ mod tests {
         // 本机鼠标刚在用：不交（两边同时动时别抢）
         let mut t = setup_follow();
         t.local_move(100);
-        assert_eq!(t.msg(ToInput::PeerActive(0)), vec![]);
+        assert_eq!(t.msg(active_b(0)), vec![]);
         // 之后本机鼠标又动：之前的请求作废
         t.t += 300;
         t.local_move(100);
@@ -2839,16 +3812,16 @@ mod tests {
                 t.poll(false, false);
             },
             |t: &mut T| {
-                t.msg(ToInput::Config(Box::new(Config::default())));
+                t.msg(ToInput::Config(Box::new(base_cfg())));
             },
             |t: &mut T| {
-                t.msg(ToInput::PeerUp { name: "b".into(), desk: desk(), caps: 0 });
+                t.msg(peer_up_b(desk(), 0));
             },
         ] {
             let mut t = setup_follow();
             f(&mut t);
-            let out = t.msg(ToInput::PeerActive(0));
-            assert!(!out.iter().any(|a| matches!(a, Action::Send(Msg::KbdEnter { .. }))), "{out:?}");
+            let out = t.msg(active_b(0));
+            assert!(!out.iter().any(|a| matches!(a, Action::SendTo { msg: Msg::KbdEnter { .. }, .. })), "{out:?}");
             assert!(!t.k.kbd_out());
         }
     }
@@ -2877,15 +3850,15 @@ mod tests {
         let mut want = kbd_enter(e);
         want.extend([
             Action::Mask { vk: 0xA2, scan: 0x1D, ext: false },
-            Action::Send(Msg::Key { epoch: e, scan: 0x1D, ext: false, vk: 0xA2, down: true }),
+            send_b(Msg::Key { epoch: e, scan: 0x1D, ext: false, vk: 0xA2, down: true }),
             Action::Mask { vk: 0xA5, scan: 0x38, ext: true },
-            Action::Send(Msg::Key { epoch: e, scan: 0x38, ext: true, vk: 0xA5, down: true }),
+            send_b(Msg::Key { epoch: e, scan: 0x38, ext: true, vk: 0xA5, down: true }),
         ]);
-        assert_eq!(t.msg(ToInput::PeerActive(0)), want);
+        assert_eq!(t.msg(active_b(0)), want);
         // A 和之后修饰键的抬起都打到对方（本机吞掉）
         assert_eq!(
             t.key(0x41, true),
-            (Verdict::Swallow, vec![Action::Send(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0x41, down: true })])
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0x41, down: true })])
         );
         t.key(0x41, false);
         assert_eq!(t.key(0xA2, false).0, Verdict::Swallow);
@@ -2898,11 +3871,11 @@ mod tests {
         t.held.borrow_mut()[0x10] = true;
         t.held.borrow_mut()[0xA0] = true;
         let e = t.k.epoch + 1;
-        let out = t.msg(ToInput::PeerActive(0));
+        let out = t.msg(active_b(0));
         assert_eq!(out[..2], kbd_enter(e)[..]);
         t.held.borrow_mut()[0x10] = false;
         t.held.borrow_mut()[0xA0] = false;
-        t.msg(ToInput::Driven(true));
+        t.msg(driven_b(true));
         assert!(!t.k.kbd_out());
         assert_eq!(t.key(0xA0, false), (Verdict::Swallow, vec![]));
 
@@ -2915,12 +3888,12 @@ mod tests {
         for v in [0x11, 0xA2, 0x43] {
             t.held.borrow_mut()[v] = true;
         }
-        assert_eq!(t.msg(ToInput::PeerActive(0)), vec![]);
+        assert_eq!(t.msg(active_b(0)), vec![]);
         // 钩子没见过按下的修饰键（kmlink 启动前就按着）：不交
         let mut t = setup_follow();
         t.held.borrow_mut()[0x11] = true;
         t.held.borrow_mut()[0xA2] = true;
-        assert_eq!(t.msg(ToInput::PeerActive(0)), vec![]);
+        assert_eq!(t.msg(active_b(0)), vec![]);
     }
 
     #[test]
@@ -2932,12 +3905,12 @@ mod tests {
         assert_eq!(t.local_move(100).1, vec![]);
         assert!(t.k.kbd_out());
         // 组合键照常打到对方
-        assert_eq!(t.key(0x43, true).1, vec![Action::Send(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0x43, down: true })]);
+        assert_eq!(t.key(0x43, true).1, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0x43, down: true })]);
         t.key(0x43, false);
         // Ctrl 抬起：抬起发给对方，然后收回，并告诉对方本机鼠标在用
-        let mut want = vec![Action::Send(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0xA2, down: false })];
+        let mut want = vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0xA2, down: false })];
         want.extend(kbd_leave(e));
-        want.push(Action::Active(false));
+        want.push(Action::Active);
         assert_eq!(t.key(0xA2, false), (Verdict::Swallow, want));
         assert!(!t.k.kbd_out());
 
@@ -2950,7 +3923,7 @@ mod tests {
         assert_eq!(t.poll(false, true), vec![]);
         t.t += 200;
         let mut want = kbd_leave(e);
-        want.push(Action::Active(false));
+        want.push(Action::Active);
         assert_eq!(t.poll(false, true), want);
         // 之后本机看到的 Shift 抬起要吞掉（本机没见过它按下）
         assert_eq!(t.key(0xA0, false), (Verdict::Swallow, vec![]));
@@ -2965,47 +3938,29 @@ mod tests {
         assert!(!t.k.paused);
         // 1.5 秒内对方再动也不交；之后可以
         t.t += 500;
-        assert_eq!(t.msg(ToInput::PeerActive(0)), vec![]);
+        assert_eq!(t.msg(active_b(0)), vec![]);
         t.t += 1100;
         let e = t.k.epoch + 1;
-        assert_eq!(t.msg(ToInput::PeerActive(0)), kbd_enter(e));
+        assert_eq!(t.msg(active_b(0)), kbd_enter(e));
     }
 
     #[test]
-    fn driving_turns_into_kbd_forward_on_peer_active() {
-        let mut t = setup_follow();
-        t.held.borrow_mut()[0xA0] = true; // 跨屏时就按着 LShift
-        t.cross();
-        t.held.borrow_mut()[0xA0] = false;
-        let e = t.k.epoch;
-        t.key(0x41, true); // A 转发给对方，还按着
-        // 旧轮次的 Active 不理
-        assert_eq!(t.msg(ToInput::PeerActive(e - 1)), vec![]);
-        assert!(t.k.driving());
-        // 对方动了它自己的鼠标：光标回本机，键盘留在对方（新一轮；不单发 Leave，KbdEnter.prev 让对方把键接过去）
-        let mut want = home_actions(e, Point::new(1918, 500));
-        want.remove(0);
-        want.extend([Action::Send(Msg::KbdEnter { epoch: e + 1, prev: e }), Action::KbdOut(true)]);
-        assert_eq!(t.msg(ToInput::PeerActive(e)), want);
-        assert!(!t.k.driving() && t.k.kbd_out());
-        // 跨屏前就按着的 Shift：抬起照旧还给本机（不会卡在本机）
-        assert_eq!(t.key(0xA0, false), (Verdict::Pass, vec![]));
-        // 还按着的 A：自动重复发到对方新一轮（对方把它接到了新一轮，一直按着）
-        assert_eq!(
-            t.key(0x41, true),
-            (Verdict::Swallow, vec![Action::Send(Msg::Key { epoch: e + 1, scan: 0x10, ext: false, vk: 0x41, down: true })])
-        );
-        assert_eq!(t.key(0x41, false).0, Verdict::Swallow);
-    }
-
-    #[test]
-    fn driving_without_follow_treats_active_as_yield() {
-        let mut t = setup_follow();
-        t.msg(ToInput::Config(Box::new(Config::default())));
-        t.cross();
-        let e = t.k.epoch;
-        assert_eq!(t.msg(ToInput::PeerActive(e)), home_actions(e, Point::new(1918, 500)));
-        assert!(!t.k.kbd_out());
+    fn driving_ignores_peer_active_in_all_modes() {
+        // Issue #2：驱动中收到 PeerActive（无论 epoch=0 还是当前 epoch，无论 kbd_follow 开还是关）
+        // 一律忽略，绝不踢回光标、绝不拆成 kbdOut。
+        for follow in [true, false] {
+            let mut t = setup_follow();
+            t.msg(ToInput::Config(share_cfg(true, true, follow)));
+            t.cross();
+            let e = t.k.epoch;
+            assert_eq!(t.msg(active_b(0)), vec![]);
+            assert_eq!(t.msg(active_b(e)), vec![]);
+            assert_eq!(t.msg(active_b(e.wrapping_sub(1))), vec![]);
+            assert!(t.k.driving());
+            assert!(!t.k.kbd_out());
+            // 继续移动照常发给对方
+            assert_eq!(t.rel(5, 0), (Verdict::Swallow, vec![move_b(e, 1, 5, 500)]));
+        }
     }
 
     #[test]
@@ -3020,17 +3975,17 @@ mod tests {
         t.t += 8;
         let (v, out) = t.mouse_cur(MouseKind::Move, EDGE, Point::new(1900, 500), false);
         assert_eq!(v, Verdict::Swallow);
-        let mut want = vec![Action::KbdOut(false)];
+        let mut want = vec![Action::KbdOut(None)];
         want.extend([
-            Action::Send(Msg::Enter { epoch: e + 1, x: 0, y: 500, prev: e }),
+            send_b(Msg::Enter { epoch: e + 1, x: 0, y: 500, prev: e }),
             Action::HideCursor(e + 1),
-            Action::Driving(true),
+            Action::Driving(Some(PEER_B.into())),
         ]);
         assert_eq!(out, want);
         // Ctrl 仍算“对方的”：抬起发给对方（不还给本机）
         assert_eq!(
             t.key(0xA2, false),
-            (Verdict::Swallow, vec![Action::Send(Msg::Key { epoch: e + 1, scan: 0x10, ext: false, vk: 0xA2, down: false })])
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e + 1, scan: 0x10, ext: false, vk: 0xA2, down: false })])
         );
     }
 
@@ -3039,13 +3994,13 @@ mod tests {
         type F = fn(&mut T) -> Vec<Action>;
         let cases: [(F, bool, bool); 8] = [
             // (事件, 发 KbdLeave, 弹“已收回”)
-            (|t| t.msg(ToInput::PeerDown), true, false),
+            (|t| t.msg(peer_down_b()), true, false),
             (|t| t.msg(ToInput::Pause(true)), true, false),
-            (|t| t.msg(ToInput::GoHome), true, true),
-            (|t| t.msg(ToInput::PeerStale), true, true),
-            (|t| t.msg(ToInput::Driven(true)), true, false),
+            (|t| t.msg(go_home()), true, true),
+            (|t| t.msg(stale_b()), true, true),
+            (|t| t.msg(driven_b(true)), true, false),
             (|t| t.msg(ToInput::Quit), true, false),
-            (|t| t.msg(ToInput::Config(Box::new(Config::default()))), true, false),
+            (|t| t.msg(ToInput::Config(Box::new(base_cfg()))), true, false),
             (|t| t.poll(false, false), true, false),
         ];
         for (f, leave, lost) in cases {
@@ -3053,8 +4008,8 @@ mod tests {
             let e = t.start_kbd();
             let out = f(&mut t);
             assert!(!t.k.kbd_out(), "{out:?}");
-            assert_eq!(out.contains(&Action::Send(Msg::KbdLeave { epoch: e })), leave, "{out:?}");
-            assert!(out.contains(&Action::KbdOut(false)), "{out:?}");
+            assert_eq!(out.contains(&send_b(Msg::KbdLeave { epoch: e })), leave, "{out:?}");
+            assert!(out.contains(&Action::KbdOut(None)), "{out:?}");
             assert_eq!(out.contains(&Action::KbdLost), lost, "{out:?}");
         }
         // 前台是管理员窗口：收回并提示
@@ -3066,7 +4021,7 @@ mod tests {
         // 改排布等重新加载（跟随仍开着）：不打断
         let mut t = setup_follow();
         t.start_kbd();
-        let mut cfg = Config::default();
+        let mut cfg = base_cfg();
         cfg.input.kbd_follow = true;
         assert_eq!(t.msg(ToInput::Config(Box::new(cfg))), vec![]);
         assert!(t.k.kbd_out());
@@ -3077,12 +4032,12 @@ mod tests {
         let mut t = setup_follow();
         let e = t.start_kbd();
         // 旧轮次的不理
-        assert_eq!(t.msg(ToInput::Yield(e - 1)), vec![]);
+        assert_eq!(t.msg(yield_b(e - 1)), vec![]);
         let mut want = kbd_leave(e);
         want.push(Action::KbdLost);
-        assert_eq!(t.msg(ToInput::Yield(e)), want);
+        assert_eq!(t.msg(yield_b(e)), want);
         t.t += 500;
-        assert_eq!(t.msg(ToInput::PeerActive(0)), vec![]);
+        assert_eq!(t.msg(active_b(0)), vec![]);
     }
 
     #[test]
@@ -3090,32 +4045,20 @@ mod tests {
         // 两边同时开始互相转发：本机收到对方的 KbdEnter（KbdIn）就结束自己的
         let mut t = setup_follow();
         let e = t.start_kbd();
-        assert_eq!(t.msg(ToInput::KbdIn(true)), kbd_leave(e));
+        assert_eq!(t.msg(kbd_in_b(true)), kbd_leave(e));
         // 对方的键盘打到本机时：本机暂停（热键）→ 请对方收回
         let (v, out) = t.key(0x91, true);
         assert_eq!(v, Verdict::Swallow);
         assert_eq!(out, vec![Action::Paused(true), Action::YieldKbd]);
         // 前台是管理员窗口：请对方收回，只请一回
         let mut t = setup_follow();
-        t.msg(ToInput::KbdIn(true));
+        t.msg(kbd_in_b(true));
         assert_eq!(t.poll(true, true), vec![Action::YieldKbd, Action::KbdLost]);
         assert_eq!(t.poll(true, true), vec![]);
         // 锁屏：请对方收回，但本机看不到提示，不弹
         let mut t = setup_follow();
-        t.msg(ToInput::KbdIn(true));
+        t.msg(kbd_in_b(true));
         assert_eq!(t.poll(false, false), vec![Action::YieldKbd]);
-    }
-
-    #[test]
-    fn driven_with_follow_keys_stay_and_mouse_sends_active() {
-        let mut t = setup_follow();
-        t.msg(ToInput::Driven(true));
-        // 被控时本机按键：开了跟随不踢对方（键盘本来就该打在本机）
-        assert_eq!(t.key(0x41, true), (Verdict::Pass, vec![]));
-        // 本机鼠标动：对方支持就发 Active（对方回去，并把它的键盘转过来）
-        t.t += 8;
-        let out = t.mouse(MouseKind::Button(Button::Left, true), PARK, false).1;
-        assert_eq!(out, vec![Action::Active(true)]);
     }
 
     #[test]
@@ -3125,7 +4068,7 @@ mod tests {
         let mut t = setup_follow();
         let e = t.start_kbd();
         let mut want = kbd_leave(e);
-        want.push(Action::Active(false));
+        want.push(Action::Active);
         assert_eq!(t.local_move(100).1, want);
         assert_eq!(t.key(0x42, true), (Verdict::Pass, vec![]));
         // 还有转发出去没抬起的键：等它抬起再收回，同样不弹
@@ -3140,7 +4083,7 @@ mod tests {
         // 对方不支持跟随（它的键盘不会跟过来）：收回时这边弹
         let mut t = setup_follow();
         let e = t.start_kbd();
-        t.k.peer_kbd = false;
+        t.k.peers.get_mut(PEER_B).unwrap().caps = 0;
         assert_eq!(t.local_move(100).1, [kbd_leave(e), vec![Action::KbdHere]].concat());
         // 热键收回：也弹
         let mut t = setup_follow();
@@ -3152,7 +4095,7 @@ mod tests {
         // 对方鼠标过来（提示由本机 injector 弹）、只转发键盘时跨过去（键盘本来就在对方）：input 这边不弹
         let mut t = setup_follow();
         t.start_kbd();
-        assert!(!t.msg(ToInput::Driven(true)).contains(&Action::KbdHere));
+        assert!(!t.msg(driven_b(true)).contains(&Action::KbdHere));
         let mut t = setup_follow();
         t.start_kbd();
         t.cross();
@@ -3163,7 +4106,7 @@ mod tests {
     fn injected_keys_not_taken_as_local_when_crossing() {
         // 本机正收着对方的键盘（对方按着 Ctrl，注入在本机）：跨屏时这个 Ctrl 不算本机按着的
         let mut t = setup_follow();
-        t.msg(ToInput::KbdIn(true));
+        t.msg(kbd_in_b(true));
         t.held.borrow_mut()[0xA2] = true; // GetAsyncKeyState 报 Ctrl 按着（其实是注入的）
         t.held.borrow_mut()[0xA0] = true; // Shift 是本机真按着的
         t.key(0xA0, true);
@@ -3172,19 +4115,28 @@ mod tests {
         // 本机自己按 Ctrl：照常转发（不会被当成“跨屏前就按着”吞掉）
         assert_eq!(
             t.key(0xA2, true),
-            (Verdict::Swallow, vec![Action::Send(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0xA2, down: true })])
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0xA2, down: true })])
         );
         // 真按着的 Shift：抬起还给本机
         assert_eq!(t.key(0xA0, false), (Verdict::Pass, vec![]));
     }
 
     #[test]
-    fn hotkey_pause_while_driven_with_follow_yields() {
+    fn pause_while_driven_yields_via_hotkey_and_tray() {
+        // 1) 热键暂停：无论 kbd_follow 开/关，被控时都明确发 Action::Yield
+        for follow in [true, false] {
+            let mut t = setup_follow();
+            t.msg(ToInput::Config(share_cfg(true, true, follow)));
+            t.msg(driven_b(true));
+            let (v, out) = t.key(0x91, true);
+            assert_eq!(v, Verdict::Swallow);
+            assert_eq!(out, vec![Action::Paused(true), Action::Yield]);
+        }
+        // 2) 托盘/UI ToInput::Pause(true)：被控时同样明确发 Action::Yield
         let mut t = setup_follow();
-        t.msg(ToInput::Driven(true));
-        let (v, out) = t.key(0x91, true);
-        assert_eq!(v, Verdict::Swallow);
-        assert_eq!(out, vec![Action::Paused(true), Action::Yield]);
+        t.msg(driven_b(true));
+        let out = t.msg(ToInput::Pause(true));
+        assert_eq!(out, vec![Action::Yield, Action::Paused(true)]);
     }
 
     #[test]
@@ -3197,17 +4149,17 @@ mod tests {
         // 管理员窗口没了：补发
         t.t += 250;
         let out = t.poll(false, true);
-        assert!(out.contains(&Action::Active(false)), "{out:?}");
+        assert!(out.contains(&Action::Active), "{out:?}");
         // 只补一次
         t.t += 250;
-        assert!(!t.poll(false, true).contains(&Action::Active(false)));
+        assert!(!t.poll(false, true).contains(&Action::Active));
         // 超过 1 秒才恢复：不补
         let mut t = setup_follow();
         t.poll(true, true);
         t.t += 8;
         t.mouse(MouseKind::Button(Button::Left, true), Point::new(800, 500), false);
         t.t += 1200;
-        assert!(!t.poll(false, true).contains(&Action::Active(false)));
+        assert!(!t.poll(false, true).contains(&Action::Active));
     }
 
     #[test]
@@ -3216,9 +4168,9 @@ mod tests {
         let e = t.start_kbd();
         let mut want = kbd_leave(e);
         want.push(Action::KbdLost);
-        assert_eq!(t.msg(ToInput::Yield(e)), want);
+        assert_eq!(t.msg(yield_b(e)), want);
         t.t += 100;
-        assert_eq!(t.msg(ToInput::PeerActive(0)), vec![]);
+        assert_eq!(t.msg(active_b(0)), vec![]);
         // 1 秒后请求本该过期，但冷却还没结束：留着；冷却一结束就开始
         t.t += 1200;
         assert_eq!(t.poll(false, true), vec![]);
@@ -3231,15 +4183,15 @@ mod tests {
     fn kbd_in_while_paused_or_stale_asks_peer_to_take_back() {
         let mut t = setup_follow();
         t.msg(ToInput::Pause(true));
-        assert_eq!(t.msg(ToInput::KbdIn(true)), vec![Action::YieldKbd]);
+        assert_eq!(t.msg(kbd_in_b(true)), vec![Action::YieldKbd]);
         let mut t = setup_follow();
-        t.msg(ToInput::KbdIn(true));
-        assert_eq!(t.msg(ToInput::PeerStale), vec![Action::YieldKbd]);
-        assert_eq!(t.msg(ToInput::PeerStale), vec![]);
+        t.msg(kbd_in_b(true));
+        assert_eq!(t.msg(stale_b()), vec![Action::YieldKbd]);
+        assert_eq!(t.msg(stale_b()), vec![]);
     }
 
     fn share_cfg(mouse: bool, keyboard: bool, follow: bool) -> Box<Config> {
-        let mut cfg = Config::default();
+        let mut cfg = base_cfg();
         cfg.share.mouse = mouse;
         cfg.share.keyboard = keyboard;
         cfg.input.kbd_follow = follow;
@@ -3252,7 +4204,7 @@ mod tests {
         t.cross();
         let e = t.k.epoch;
         let out = t.msg(ToInput::Config(share_cfg(false, true, false)));
-        assert!(out.contains(&Action::Send(Msg::Leave { epoch: e })));
+        assert!(out.contains(&send_b(Msg::Leave { epoch: e })));
         assert!(!t.k.driving());
         t.t += 5000;
         assert_eq!(t.mv(1000, 500).0, Verdict::Pass);
@@ -3279,7 +4231,7 @@ mod tests {
         // 热键照样回到本机，但不弹“键盘”（键盘本来就在本机）
         let (v, out) = t.key(0x91, true);
         assert_eq!(v, Verdict::Swallow);
-        assert!(out.contains(&Action::Send(Msg::Leave { epoch: e })));
+        assert!(out.contains(&send_b(Msg::Leave { epoch: e })));
         assert!(!out.contains(&Action::KbdHere));
     }
 
@@ -3288,23 +4240,11 @@ mod tests {
         let mut t = setup();
         t.cross();
         let e = t.k.epoch;
-        assert_eq!(t.key(0x41, true).1, vec![Action::Send(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0x41, down: true })]);
+        assert_eq!(t.key(0x41, true).1, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0x41, down: true })]);
         t.msg(ToInput::Config(share_cfg(true, false, false)));
         // 已经转发出去的键：抬起照旧发过去；新的键留在本机
-        assert_eq!(t.key(0x41, false).1, vec![Action::Send(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0x41, down: false })]);
+        assert_eq!(t.key(0x41, false).1, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: 0x41, down: false })]);
         assert_eq!(t.key(0x42, true), (Verdict::Pass, vec![]));
-    }
-
-    #[test]
-    fn keyboard_off_driven_side_typing_does_not_yield() {
-        let mut t = setup();
-        t.msg(ToInput::Config(share_cfg(true, false, false)));
-        t.msg(ToInput::Driven(true));
-        // 对方的鼠标在本机，本机自己的键盘打字：不请对方放手
-        assert_eq!(t.key(0x41, true), (Verdict::Pass, vec![]));
-        // 键盘开着（不跟随）：照旧请对方放手
-        t.msg(ToInput::Config(share_cfg(true, true, false)));
-        assert_eq!(t.key(0x42, true), (Verdict::Pass, vec![Action::Yield]));
     }
 
     #[test]
@@ -3312,22 +4252,722 @@ mod tests {
         let mut t = setup();
         // 鼠标关、键盘开、没勾跟随：键盘只能靠跟随过去
         t.msg(ToInput::Config(share_cfg(false, true, false)));
-        t.msg(ToInput::PeerUp { name: "b".into(), desk: desk(), caps: crate::proto::CAP_KBD });
+        t.msg(peer_up_b(desk(), crate::proto::CAP_KBD));
         t.t += 5000;
         let e = t.start_kbd();
         // 键盘被关掉：收回
         assert_eq!(t.msg(ToInput::Config(share_cfg(false, false, false))), kbd_leave(e));
         t.t += 5000;
-        assert_eq!(t.msg(ToInput::PeerActive(0)), vec![]);
+        assert_eq!(t.msg(active_b(0)), vec![]);
         assert!(!t.k.kbd_out());
         // 键盘关着时本机鼠标在用也不发 Active
-        assert!(!t.local_move(100).1.contains(&Action::Active(false)));
+        assert!(!t.local_move(100).1.contains(&Action::Active));
     }
 
     #[test]
     fn keyboard_off_asks_peer_to_take_back_its_keyboard() {
         let mut t = setup_follow();
-        t.msg(ToInput::KbdIn(true));
+        t.msg(kbd_in_b(true));
         assert_eq!(t.msg(ToInput::Config(share_cfg(true, false, true))), vec![Action::YieldKbd]);
+    }
+
+    #[test]
+    fn scan_of_special_screenshot_and_shift_keys() {
+        // PrintScreen（普通 E0 37、Alt+PrtScn 的 SysRq 0x54、scan=0）：统一用 vk + 扩展键
+        assert_eq!(scan_of(VK_SNAPSHOT, 0x37, true, || unreachable!()), (0, true));
+        assert_eq!(scan_of(VK_SNAPSHOT, 0x54, false, || unreachable!()), (0, true));
+        assert_eq!(scan_of(VK_SNAPSHOT, 0, false, || unreachable!()), (0, true));
+        // 左右 Shift / 左 Ctrl / 左 Alt / 小键盘乘号 / ScrollLock 误带 LLKHF_EXTENDED（含 scan=0）：去掉扩展标志
+        for (vk, scan) in
+            [(VK_RSHIFT, 0x36), (VK_LSHIFT, 0x2A), (VK_LCONTROL, 0x1D), (VK_LMENU, 0x38), (VK_MULTIPLY, 0x37), (VK_SCROLL, 0x46)]
+        {
+            assert_eq!(scan_of(vk, scan, true, || unreachable!()), (scan as u16, false));
+            assert_eq!(scan_of(vk, 0, true, || 0), (0, false));
+        }
+        // 恒扩展键（Ctrl+Break / Win / Apps / Sleep / 小键盘除号 / 右 Ctrl / 右 Alt / 浏览器与音量媒体键）：
+        // 无论 scan 是否为 0 或映射缺 E0，都补齐扩展标志
+        for (vk, scan) in [
+            (VK_CANCEL, 0x46),
+            (VK_RCONTROL, 0x1D),
+            (VK_RMENU, 0x38),
+            (VK_LWIN, 0x5B),
+            (VK_RWIN, 0x5C),
+            (VK_APPS, 0x5D),
+            (VK_SLEEP, 0x5F),
+            (VK_DIVIDE, 0x35),
+            (VK_BROWSER_BACK, 0x6A),
+            (0xAC, 0x32), // VK_BROWSER_HOME
+            (0xAD, 0x20), // VK_VOLUME_MUTE
+            (0xAE, 0x2E), // VK_VOLUME_DOWN
+            (0xAF, 0x30), // VK_VOLUME_UP
+            (0xB3, 0x22), // VK_MEDIA_PLAY_PAUSE
+            (VK_LAUNCH_APP2, 0x21),
+        ] {
+            assert_eq!(scan_of(vk, scan, true, || unreachable!()), (scan as u16, true));
+            assert_eq!(scan_of(vk, scan, false, || unreachable!()), (scan as u16, true));
+            assert_eq!(scan_of(vk, 0, false, || 0), (0, true));
+            assert_eq!(scan_of(vk, 0, false, || scan), (scan as u16, true));
+            assert_eq!(scan_of(vk, 0, false, || 0xE000 | scan), (scan as u16, true));
+        }
+        // 共享低字节扫描码的普通键与双态键（主键盘 '/'、'D'、'B'、回车、Insert）：原样保留扩展标志，不误改
+        assert_eq!(scan_of(0xBF, 0x35, false, || unreachable!()), (0x35, false));
+        assert_eq!(scan_of(0x44, 0x20, false, || unreachable!()), (0x20, false));
+        assert_eq!(scan_of(0x42, 0x30, false, || unreachable!()), (0x30, false));
+        assert_eq!(scan_of(0x0D, 0x1C, false, || unreachable!()), (0x1C, false));
+        assert_eq!(scan_of(0x0D, 0x1C, true, || unreachable!()), (0x1C, true));
+        assert_eq!(scan_of(0x2D, 0x52, false, || unreachable!()), (0x52, false));
+        assert_eq!(scan_of(0x2D, 0x52, true, || unreachable!()), (0x52, true));
+        // scan_code 仅高字节非 0（低字节为 0）：回退到 mapped()，不丢扫描码
+        assert_eq!(scan_of(0x41, 0x100, false, || 0x1E), (0x1E, false));
+        // NumLock（0xE045 按扫描码注入在 Windows 上映射为 0）：统一用 vk + 扩展键
+        assert_eq!(scan_of(VK_NUMLOCK, 0x45, true, || unreachable!()), (0, true));
+        assert_eq!(scan_of(VK_NUMLOCK, 0x45, false, || unreachable!()), (0, true));
+        assert_eq!(scan_of(VK_NUMLOCK, 0, false, || unreachable!()), (0, true));
+        // Pause（扫描码 0x45 与 NumLock 冲突）：统一用 vk 且非扩展
+        assert_eq!(scan_of(VK_PAUSE, 0x45, false, || unreachable!()), (0, false));
+        assert_eq!(scan_of(VK_PAUSE, 0x45, true, || unreachable!()), (0, false));
+    }
+
+    #[test]
+    fn modified_hotkey_chord_not_hijacked() {
+        // 用 F8（0x77）作暂停/回本机热键：单按生效，带修饰键（Ctrl+F8 / Alt+F8 等）属于应用快捷键，不劫持
+        let f8 = 0x77u32;
+        let setup_f8 = || {
+            let mut t = setup_follow();
+            let mut cfg = base_cfg();
+            cfg.input.hotkey_vk = f8;
+            cfg.input.kbd_follow = true;
+            t.msg(ToInput::Config(Box::new(cfg)));
+            t
+        };
+
+        // 1) 驱动中：Ctrl+F8 正常发给对方，先松 Ctrl 再松 F8 时 F8 的抬起也照常发给对方（不卡键）
+        let mut t = setup_f8();
+        t.cross();
+        let e = t.k.epoch;
+        t.key(0xA2, true); // LCtrl
+        assert_eq!(
+            t.key(f8, true),
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: f8 as u16, down: true })])
+        );
+        assert!(t.k.driving());
+        t.key(0xA2, false); // 先松 Ctrl
+        assert_eq!(
+            t.key(f8, false),
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: f8 as u16, down: false })])
+        );
+        assert!(t.k.driving());
+        // 单按 F8 仍回到本机，且即使在松开 F8 前按了 Ctrl，F8 的抬起依然被吞掉
+        assert_eq!(t.key(f8, true), (Verdict::Swallow, back_actions(e, Point::new(1918, 500))));
+        assert!(!t.k.driving());
+        t.held.borrow_mut()[0xA2] = true;
+        assert_eq!(t.key(f8, true), (Verdict::Swallow, vec![])); // 自动重复不切暂停
+        assert_eq!(t.key(f8, false), (Verdict::Swallow, vec![]));
+        assert!(!t.k.paused);
+
+        // 2) 只转发键盘（键盘跟随）：Alt+F8 正常发给对方，不收回键盘；单按 F8 照常收回
+        let mut t = setup_f8();
+        let e = t.start_kbd();
+        t.key(0xA4, true); // LAlt
+        assert_eq!(
+            t.key(f8, true),
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: f8 as u16, down: true })])
+        );
+        assert!(t.k.kbd_out());
+        t.key(0xA4, false);
+        assert_eq!(
+            t.key(f8, false),
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: f8 as u16, down: false })])
+        );
+        assert_eq!(t.key(f8, true), (Verdict::Swallow, [kbd_leave(e), vec![Action::KbdHere]].concat()));
+        assert_eq!(t.key(f8, false), (Verdict::Swallow, vec![]));
+
+        // 3) 在本机：Ctrl+F8 放行给本机应用，不暂停；对方注入的修饰键（kbd_in）不拦本机单按 F8 暂停
+        let mut t = setup_f8();
+        t.held.borrow_mut()[0xA2] = true;
+        t.key(0xA2, true);
+        assert_eq!(t.key(f8, true), (Verdict::Pass, vec![]));
+        assert!(!t.k.paused);
+        t.held.borrow_mut()[0xA2] = false;
+        t.key(0xA2, false);
+        assert_eq!(t.key(f8, false), (Verdict::Pass, vec![]));
+        // 对方键盘正打进本机并按着 Ctrl（不是本机物理按的）：本机单按 F8 照常暂停并请对方收回
+        t.msg(kbd_in_b(true));
+        t.held.borrow_mut()[0xA2] = true;
+        assert_eq!(t.key(f8, true), (Verdict::Swallow, vec![Action::Paused(true), Action::YieldKbd]));
+        assert_eq!(t.key(f8, false), (Verdict::Swallow, vec![]));
+
+        // 4) 驱动中但键盘共享关着：本机按 Ctrl+F8 放行给本机，不误回本机
+        let mut t = setup_f8();
+        let mut cfg = base_cfg();
+        cfg.input.hotkey_vk = f8;
+        cfg.share.keyboard = false;
+        t.msg(ToInput::Config(Box::new(cfg)));
+        t.cross();
+        t.held.borrow_mut()[0xA2] = true;
+        assert_eq!(t.key(f8, true), (Verdict::Pass, vec![]));
+        assert!(t.k.driving());
+        t.held.borrow_mut()[0xA2] = false;
+        assert_eq!(t.key(f8, false), (Verdict::Pass, vec![]));
+    }
+
+    #[test]
+    fn stale_phys_down_and_fake_altgr_do_not_hand_off_phantom_modifier() {
+        // 情形 1：LCtrl 按下后进入管理员窗口松开（钩子漏掉抬起），切回后只按 RCtrl：绝不能把没按着的 LCtrl 交给对方
+        let mut t = setup_follow();
+        let ev =
+            |vk: u32, scan: u16, ext: bool, time: u32| KeyEv { vk, scan, ext, down: true, time, injected: false, fake: false };
+        let mut out = vec![];
+        t.t += 8;
+        t.k.key(ev(0xA2, 0x1D, false, t.t), &mut out);
+        t.poll(true, true); // 前台变成管理员窗口：清掉 phys_down
+        t.poll(false, true);
+        t.t += 8;
+        t.k.key(ev(0xA3, 0x1D, true, t.t), &mut out); // 只按了 RCtrl
+        {
+            let mut h = t.held.borrow_mut();
+            h[0x11] = true;
+            h[0xA3] = true;
+        }
+        let e = t.k.epoch + 1;
+        let mut want = kbd_enter(e);
+        want.extend([
+            Action::Mask { vk: 0xA3, scan: 0x1D, ext: true },
+            send_b(Msg::Key { epoch: e, scan: 0x1D, ext: true, vk: 0xA3, down: true }),
+        ]);
+        assert_eq!(t.msg(active_b(0)), want);
+
+        // 情形 2：即使没经过 poll，phys_down[LCtrl] 陈旧为 true 而实际只按着 RCtrl，也只交 RCtrl
+        let mut t = setup_follow();
+        t.k.phys_down[0xA2] = true;
+        t.k.phys_scan[0xA2] = (0x1D, false);
+        t.t += 8;
+        t.k.key(ev(0xA3, 0x1D, true, t.t), &mut out);
+        {
+            let mut h = t.held.borrow_mut();
+            h[0x11] = true;
+            h[0xA3] = true;
+        }
+        let e = t.k.epoch + 1;
+        let got = t.msg(active_b(0));
+        assert!(got.contains(&send_b(Msg::Key { epoch: e, scan: 0x1D, ext: true, vk: 0xA3, down: true })), "{got:?}");
+        assert!(!got.iter().any(|a| matches!(a, Action::SendTo { msg: Msg::Key { vk: 0xA2, .. }, .. })), "{got:?}");
+
+        // 情形 3：AltGr 的假 LCtrl（fake = true）不污染 phys_down
+        let mut t = setup_follow();
+        let fake_ctrl = KeyEv { vk: 0xA2, scan: 0x1D, ext: false, down: true, time: t.t, injected: false, fake: true };
+        assert_eq!(t.k.key(fake_ctrl, &mut out), Verdict::Pass);
+        assert!(!t.k.phys_down[0xA2]);
+    }
+
+    #[test]
+    fn hotkey_chord_autorepeat_and_state_reset_edge_cases() {
+        let f8 = 0x77u32;
+        let setup_f8 = || {
+            let mut t = setup_follow();
+            let mut cfg = base_cfg();
+            cfg.input.hotkey_vk = f8;
+            cfg.input.kbd_follow = true;
+            t.msg(ToInput::Config(Box::new(cfg)));
+            t
+        };
+
+        // 1) Ctrl+F8 先松 Ctrl、F8 还在自动重复：驱动 / 键盘跟随 / 本机三种模式下都不突然劫持，也不卡键
+        // 1a) 驱动中
+        let mut t = setup_f8();
+        t.cross();
+        let e = t.k.epoch;
+        t.key(0xA2, true);
+        assert_eq!(
+            t.key(f8, true),
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: f8 as u16, down: true })])
+        );
+        t.key(0xA2, false);
+        assert_eq!(
+            t.key(f8, true), // 自动重复：继续发给对方，不回本机
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: f8 as u16, down: true })])
+        );
+        assert!(t.k.driving());
+        assert_eq!(
+            t.key(f8, false),
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: f8 as u16, down: false })])
+        );
+        // 1b) 只转发键盘
+        let mut t = setup_f8();
+        let e = t.start_kbd();
+        t.key(0xA4, true);
+        t.key(f8, true);
+        t.key(0xA4, false);
+        assert_eq!(
+            t.key(f8, true),
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: f8 as u16, down: true })])
+        );
+        assert!(t.k.kbd_out());
+        assert_eq!(
+            t.key(f8, false),
+            (Verdict::Swallow, vec![send_b(Msg::Key { epoch: e, scan: 0x10, ext: false, vk: f8 as u16, down: false })])
+        );
+        // 1c) 本机
+        let mut t = setup_f8();
+        t.held.borrow_mut()[0xA2] = true;
+        t.key(0xA2, true);
+        assert_eq!(t.key(f8, true), (Verdict::Pass, vec![]));
+        t.held.borrow_mut()[0xA2] = false;
+        t.key(0xA2, false);
+        assert_eq!(t.key(f8, true), (Verdict::Pass, vec![])); // 自动重复不切暂停
+        assert_eq!(t.key(f8, false), (Verdict::Pass, vec![])); // 抬起放行不卡键
+        assert!(!t.k.paused);
+
+        // 2) 进入管理员窗口（fg_blocked 上升沿）清掉 hotkey_held：切回普通窗口后 Ctrl+F8 不被吞，单按 F8 照常切换
+        let mut t = setup_f8();
+        assert_eq!(t.key(f8, true), (Verdict::Swallow, vec![Action::Paused(true)]));
+        t.poll(true, true); // 在管理员窗口里松开了 F8（钩子收不到抬起）
+        t.poll(false, true);
+        t.held.borrow_mut()[0xA2] = true;
+        t.key(0xA2, true);
+        assert_eq!(t.key(f8, true), (Verdict::Pass, vec![]));
+        assert_eq!(t.key(f8, false), (Verdict::Pass, vec![]));
+        t.held.borrow_mut()[0xA2] = false;
+        t.key(0xA2, false);
+        assert!(t.k.paused);
+        assert_eq!(t.key(f8, true), (Verdict::Swallow, vec![Action::Paused(false)]));
+        assert_eq!(t.key(f8, false), (Verdict::Swallow, vec![]));
+
+        // 3) 修改 hotkey_vk 配置、以及 hooks_lost 时清掉 hotkey_held（和 phys_down）
+        let mut t = setup_f8();
+        assert_eq!(t.key(f8, true), (Verdict::Swallow, vec![Action::Paused(true)]));
+        let mut cfg = base_cfg();
+        cfg.input.hotkey_vk = 0x78; // F9
+        cfg.input.kbd_follow = true;
+        t.msg(ToInput::Config(Box::new(cfg)));
+        t.held.borrow_mut()[0xA2] = true;
+        t.key(0xA2, true);
+        assert_eq!(t.key(0x78, true), (Verdict::Pass, vec![])); // Ctrl+F9 不被残留的 hotkey_held 吞掉
+        t.held.borrow_mut()[0xA2] = false;
+        t.key(0xA2, false);
+        t.key(0x78, false);
+        assert_eq!(t.key(0x78, true), (Verdict::Swallow, vec![Action::Paused(false)]));
+        let mut out = vec![];
+        t.k.hooks_lost(&mut out); // 钩子丢失清掉 hotkey_held 和 phys_down
+        assert!(!t.k.hotkey_held);
+        assert!(!t.k.phys_down[0x78]);
+        assert_eq!(t.key(0x78, true), (Verdict::Swallow, vec![Action::Paused(true)]));
+
+        // 4) 本机按热键解除暂停时仍按着热键就跨屏：驱动中的自动重复不立刻把光标踢回本机
+        let mut t = setup_f8();
+        assert_eq!(t.key(f8, true), (Verdict::Swallow, vec![Action::Paused(true)]));
+        assert_eq!(t.key(f8, false), (Verdict::Swallow, vec![]));
+        assert_eq!(t.key(f8, true), (Verdict::Swallow, vec![Action::Paused(false)])); // F8 仍按着
+        t.cross();
+        assert_eq!(t.key(f8, true), (Verdict::Swallow, vec![])); // 自动重复吞掉，不回家
+        assert!(t.k.driving());
+        assert_eq!(t.key(f8, false), (Verdict::Swallow, vec![]));
+        assert!(t.k.driving());
+
+        // 5) 驱动中按着转发的 Ctrl 推边回到本机（swallow_keys[LCtrl] = true，GetAsyncKeyState 为 false）：按 F8 不切暂停
+        let mut t = setup_f8();
+        t.cross();
+        t.key(0xA2, true); // 转发给对方，未抬起
+        t.rel(-100, 0); // 推回本机
+        assert!(!t.k.driving());
+        assert_eq!(t.key(f8, true), (Verdict::Pass, vec![]));
+        assert!(!t.k.paused);
+        assert_eq!(t.key(f8, false), (Verdict::Pass, vec![]));
+        assert_eq!(t.key(0xA2, false), (Verdict::Swallow, vec![]));
+
+        // 6) 驱动中看门狗判定钩子丢失（hooks_check 返回 true）时也清掉 phys_down 和 hotkey_held
+        let mut t = setup_f8();
+        t.cross();
+        t.key(0xA2, true);
+        t.k.hotkey_held = true;
+        assert_eq!(t.hooks_check(Point::new(100, 100), 300, true).0, true);
+        assert!(!t.k.hotkey_held);
+        assert!(!t.k.phys_down[0xA2]);
+
+        // 7) 驱动中按着转发的 Ctrl 回到本机后关闭键盘共享再跨过去（swallow_keys[LCtrl] = true，GetAsyncKeyState 为 false）：
+        //    此时按 F8 仍属于 Ctrl+F8，不误触发回本机热键
+        let mut t = setup_f8();
+        t.cross();
+        t.key(0xA2, true); // 转发给对方，未抬起
+        t.rel(-100, 0); // 推回本机：swallow_keys[LCtrl] = true，phys_down[LCtrl] = true
+        assert!(!t.k.driving());
+        let mut cfg = base_cfg();
+        cfg.input.hotkey_vk = f8;
+        cfg.share.keyboard = false;
+        t.msg(ToInput::Config(Box::new(cfg)));
+        t.mv(100, 500); // 离开边重新 armed
+        t.cross();
+        assert!(t.k.driving());
+        assert_eq!(t.key(f8, true), (Verdict::Pass, vec![]));
+        assert!(t.k.driving());
+        assert_eq!(t.key(f8, false), (Verdict::Pass, vec![]));
+        assert!(t.k.driving());
+        assert_eq!(t.key(0xA2, false), (Verdict::Swallow, vec![]));
+    }
+
+    #[test]
+    fn fake_shift_and_sibling_vk_up_clean_state() {
+        // 1) is_fake_scan 覆盖 AltGr 假 LCtrl(0x21D) 和 Shift+小键盘假 LShift(0x22A)/RShift(0x236)
+        assert!(is_fake_scan(0x21D));
+        assert!(is_fake_scan(0x22A));
+        assert!(is_fake_scan(0x236));
+        assert!(!is_fake_scan(0x2A));
+        assert!(!is_fake_scan(0x36));
+        assert!(!is_fake_scan(0x1D));
+
+        // 2) 驱动中跨屏前按着 LShift（local_held[LShift]=true），小键盘触发的假 0x22A 吞掉、不破坏 local_held，也不转发
+        let mut t = setup();
+        t.held.borrow_mut()[0xA0] = true;
+        t.cross();
+        let mut out = vec![];
+        let fake_up = KeyEv { vk: 0xA0, scan: 0x2A, ext: false, down: false, time: 5000, injected: false, fake: true };
+        assert_eq!(t.k.key(fake_up, &mut out), Verdict::Swallow);
+        assert!(out.is_empty());
+        // 真正的 LShift 抬起仍放行给本机
+        let real_up = KeyEv { vk: 0xA0, scan: 0x2A, ext: false, down: false, time: 5010, injected: false, fake: false };
+        assert_eq!(t.k.key(real_up, &mut out), Verdict::Pass);
+        assert!(out.is_empty());
+
+        // 3) 键盘跟随中 Shift+小键盘4（按下 VK_LEFT 0x25、松 Shift 后抬起 VK_NUMPAD4 0x64）：
+        //    假 0x22A 吞掉，抬起后 remote_keys 和 phys_down 两个 vk 都清干净，鼠标收回不等超时
+        let mut t = setup_follow();
+        let e = t.start_kbd();
+        let mk = |vk: u32, scan: u16, ext: bool, down: bool, fake: bool, time: u32| KeyEv {
+            vk,
+            scan,
+            ext,
+            down,
+            time,
+            injected: false,
+            fake,
+        };
+        let mut out = vec![];
+        assert_eq!(t.k.key(mk(0xA0, 0x2A, false, true, false, 100), &mut out), Verdict::Swallow);
+        out.clear();
+        assert_eq!(t.k.key(mk(0xA0, 0x2A, false, false, true, 105), &mut out), Verdict::Swallow);
+        assert!(out.is_empty()); // 假 Shift 不发给对方
+        assert!(t.k.phys_down[0xA0]); // 不破坏 phys_down
+        assert_eq!(t.k.key(mk(0x25, 0x4B, false, true, false, 110), &mut out), Verdict::Swallow);
+        assert_eq!(t.k.key(mk(0xA0, 0x2A, false, true, true, 115), &mut out), Verdict::Swallow);
+        assert_eq!(t.k.key(mk(0xA0, 0x2A, false, false, false, 120), &mut out), Verdict::Swallow);
+        assert_eq!(t.k.key(mk(0x64, 0x4B, false, false, false, 125), &mut out), Verdict::Swallow);
+        assert!(!t.k.phys_down[0x25] && !t.k.phys_down[0x64]);
+        assert!(!t.k.kbd.as_ref().unwrap().keys.remote_any());
+        // 驱动中 Ctrl+Break（VK_CANCEL）按下、先松 Ctrl、再松 Pause（VK_PAUSE）：remote_keys 与 phys_down 都清干净
+        let mut t = setup();
+        let mut cfg = base_cfg();
+        cfg.input.hotkey_vk = VK_PAUSE;
+        t.msg(ToInput::Config(Box::new(cfg)));
+        t.cross();
+        let e2 = t.k.epoch;
+        let mut out = vec![];
+        assert_eq!(t.k.key(mk(0xA2, 0x1D, false, true, false, 200), &mut out), Verdict::Swallow);
+        assert_eq!(t.k.key(mk(VK_CANCEL, 0x46, true, true, false, 210), &mut out), Verdict::Swallow);
+        assert_eq!(t.k.key(mk(0xA2, 0x1D, false, false, false, 220), &mut out), Verdict::Swallow);
+        out.clear();
+        // 先松 Ctrl 后 Pause 自动重复：因为 phys_down[VK_CANCEL] 为真，不误触发 Pause 回本机热键
+        assert_eq!(t.k.key(mk(VK_PAUSE, 0, false, true, false, 230), &mut out), Verdict::Swallow);
+        assert!(t.k.driving());
+        assert_eq!(out, vec![send_b(Msg::Key { epoch: e2, scan: 0, ext: false, vk: VK_PAUSE as u16, down: true })]);
+        out.clear();
+        assert_eq!(t.k.key(mk(VK_PAUSE, 0, false, false, false, 240), &mut out), Verdict::Swallow);
+        assert!(!t.k.phys_down[VK_CANCEL as usize] && !t.k.phys_down[VK_PAUSE as usize]);
+        assert!(!t.k.drive.as_ref().unwrap().keys.remote_any());
+
+        // 4) 驱动中按着 LShift/RShift + 小键盘4 后推边回本机：系统在真正松开 Shift 前会补发假 Shift 按下（0x22A/0x236），
+        //    必须因 swallow_keys[vk] 为真而吞掉（且不清 swallow_keys），再吞掉真正的 Shift 抬起，避免 Shift 卡死在本机
+        for (vk, scan) in [(VK_LSHIFT, 0x2Au16), (VK_RSHIFT, 0x36u16)] {
+            let mut t = setup();
+            t.cross();
+            let mut out = vec![];
+            assert_eq!(t.k.key(mk(vk, scan, false, true, false, 300), &mut out), Verdict::Swallow);
+            assert_eq!(t.k.key(mk(vk, scan, false, false, true, 305), &mut out), Verdict::Swallow);
+            assert_eq!(t.k.key(mk(0x25, 0x4B, false, true, false, 310), &mut out), Verdict::Swallow);
+            t.rel(-100, 0); // 推边回本机：swallow_keys[vk] = true
+            assert!(!t.k.driving());
+            assert!(t.k.swallow_keys[vk as usize]);
+            out.clear();
+            // 回家后系统补发假 Shift 按下：吞掉且保留 swallow_keys
+            assert_eq!(t.k.key(mk(vk, scan, false, true, true, 320), &mut out), Verdict::Swallow);
+            assert!(out.is_empty());
+            assert!(t.k.swallow_keys[vk as usize]);
+            // 真正的 Shift 抬起：吞掉并清掉 swallow_keys
+            assert_eq!(t.k.key(mk(vk, scan, false, false, false, 325), &mut out), Verdict::Swallow);
+            assert!(out.is_empty());
+            assert!(!t.k.swallow_keys[vk as usize]);
+            assert_eq!(t.k.key(mk(0x64, 0x4B, false, false, false, 330), &mut out), Verdict::Swallow);
+            assert!(!t.k.swallow_keys[0x25] && !t.k.swallow_keys[0x64]);
+        }
+
+        // 5) 驱动中按着 LShift + 小键盘4 时关掉键盘共享（kbd_on = false，remote_keys[LShift] 仍为真）：
+        //    假 LShift 按下也必须吞掉，不卡在本机，随后真正的 LShift 抬起照常发给对方
+        let mut t = setup();
+        t.cross();
+        let e3 = t.k.epoch;
+        let mut out = vec![];
+        assert_eq!(t.k.key(mk(VK_LSHIFT, 0x2A, false, true, false, 400), &mut out), Verdict::Swallow);
+        assert_eq!(t.k.key(mk(VK_LSHIFT, 0x2A, false, false, true, 405), &mut out), Verdict::Swallow);
+        assert_eq!(t.k.key(mk(0x25, 0x4B, false, true, false, 410), &mut out), Verdict::Swallow);
+        let mut cfg = base_cfg();
+        cfg.share.keyboard = false;
+        t.msg(ToInput::Config(Box::new(cfg)));
+        out.clear();
+        assert_eq!(t.k.key(mk(VK_LSHIFT, 0x2A, false, true, true, 420), &mut out), Verdict::Swallow);
+        assert!(out.is_empty());
+        assert_eq!(t.k.key(mk(VK_LSHIFT, 0x2A, false, false, false, 425), &mut out), Verdict::Swallow);
+        assert_eq!(out, vec![send_b(Msg::Key { epoch: e3, scan: 0x2A, ext: false, vk: VK_LSHIFT as u16, down: false })]);
+        let _ = e;
+    }
+
+    #[test]
+    fn remote_device_classification() {
+        // UU 远程 VHF（键/相对鼠/绝对鼠）、RDP、主流远控虚拟驱动 → Remote
+        for name in [
+            r"\\?\HID#HID_DEVICE_SYSTEM_VHF&Col01#2&10db5edb&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\HID#HID_DEVICE_SYSTEM_VHF&Col02#2&10db5edb&0&0001#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\HID#HID_DEVICE_SYSTEM_VHF&Col03#2&10db5edb&0&0002#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\ROOT#RDP_MOU#0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\ROOT#RDP_KBD#0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\HID#PARSEC_VUSB#1&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\HID#ToDesk_Mouse#1&0&0000",
+            r"\\?\HID#OraySunloginHid#1&0&0000",
+            r"\\?\HID#UUYCINPUT#1&0&0000",
+        ] {
+            assert_eq!(classify_raw_device(name), DevKind::Remote, "{name}");
+        }
+        // 系统虚拟键盘与空路径 → Neutral（既不触发也不解除远控保护）
+        assert_eq!(classify_raw_device(r"\\?\Microsoft Keyboard RID"), DevKind::Neutral);
+        assert_eq!(classify_raw_device(""), DevKind::Neutral);
+        // 物理 USB / 蓝牙外设 → Physical
+        for name in [
+            r"\\?\HID#VID_3554&PID_FB2A&MI_02#a&15544ba3&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\HID#VID_373B&PID_11EB&MI_00&Col01#a&2bc09c8a&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\HID#QUARBORUNIVERSALKEYBOARDOUTPUT&Col03#1&c7b8052&0&0002#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+        ] {
+            assert_eq!(classify_raw_device(name), DevKind::Physical, "{name}");
+        }
+    }
+
+    #[test]
+    fn injected_mouse_never_crosses_and_recovers_from_driving_and_kbd() {
+        // 1) 在本机：SendInput 远控推到共享边绝不跨屏，也不发 Active
+        let mut t = setup_follow();
+        let (v, out) = t.mouse_cur(MouseKind::Move, EDGE, Point::new(1500, 500), true);
+        assert_eq!((v, out), (Verdict::Pass, vec![]));
+        assert!(!t.k.driving());
+        assert!(t.k.remote_blocked());
+        // 远控期间对方鼠标在用不抢本机键盘
+        assert_eq!(t.msg(active_b(0)), vec![]);
+        assert!(!t.k.kbd_out());
+
+        // 2) 正在驱动对方时：防休眠 0~1px 抖动不打断驱动，也不发 Move；外设侧键宏照常转发
+        let mut t = setup_follow();
+        t.cross();
+        let e = t.k.epoch;
+        t.t += 100;
+        assert_eq!(t.mouse_cur(MouseKind::Move, PARK, PARK, true), (Verdict::Pass, vec![]));
+        assert_eq!(t.mouse_cur(MouseKind::Move, Point::new(PARK.x + 1, PARK.y), PARK, true), (Verdict::Pass, vec![]));
+        assert!(t.k.driving());
+        let (v, out) = t.mouse(MouseKind::Button(Button::X1, true), PARK, true);
+        assert_eq!(v, Verdict::Swallow);
+        assert_eq!(out, vec![send_b(Msg::Button { epoch: e, x: 0, y: 500, button: Button::X1, down: true })]);
+        // 真正远控移动（> 4px）：立刻退出驱动、恢复光标可见，但不 SetCursor 强拉回边缘
+        t.t += 600;
+        let (v, out) = t.mouse_cur(MouseKind::Move, Point::new(400, 300), PARK, true);
+        assert_eq!(v, Verdict::Pass);
+        assert_eq!(out, vec![send_b(Msg::Leave { epoch: e }), Action::ShowCursor, Action::Driving(None)]);
+        assert!(!t.k.driving());
+        assert!(t.k.remote_blocked());
+
+        // 3) 只转发键盘（kbd_follow）中：远控直接点按（手机触屏）立刻收回本机键盘，不发 Active
+        let mut t = setup_follow();
+        let e = t.start_kbd();
+        t.t += 10;
+        let (v, out) = t.mouse(MouseKind::Button(Button::Left, true), Point::new(500, 500), true);
+        assert_eq!(v, Verdict::Pass);
+        assert_eq!(out, kbd_leave(e));
+        assert!(!t.k.kbd_out());
+        assert!(t.k.remote_blocked());
+        // 随后的远控按键直接落在本机
+        let mut out = vec![];
+        let kev = KeyEv { vk: 0x41, scan: 0x1E, ext: false, down: true, time: t.t + 10, injected: true, fake: false };
+        assert_eq!(t.k.key(kev, &mut out), Verdict::Pass);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn raw_remote_vhf_guards_all_modes_and_physical_input_resumes() {
+        // 启用 Raw Input 模式（同线上）：只有物理设备的 Raw Input 能解除 remote_guard，虚拟 HID 非注入事件不能误解除
+        let mut t = setup_follow();
+        t.k.set_raw_enabled(true);
+        t.cross();
+        let e = t.k.epoch;
+        // 1) 驱动中收到 VHF Raw Input：立刻退出驱动（不强拉光标），后续 VHF 非注入鼠标推边不跨屏、不发 Active
+        let mut out = vec![];
+        t.k.raw_remote(t.t, &mut out);
+        assert_eq!(out, vec![send_b(Msg::Leave { epoch: e }), Action::ShowCursor, Action::Driving(None)]);
+        assert!(!t.k.driving());
+        assert!(t.k.remote_blocked());
+        t.t += 10;
+        assert_eq!(t.mouse_cur(MouseKind::Move, EDGE, Point::new(1500, 500), false), (Verdict::Pass, vec![]));
+        assert_eq!(t.k.refused, "正在远程控制");
+        assert!(!t.k.driving());
+        // 远控期间不劫持暂停热键（F8 / ScrollLock 照常打到本机）
+        let hk = t.k.hotkey;
+        assert_eq!(t.key(hk, true), (Verdict::Pass, vec![]));
+        assert!(!t.k.paused);
+        // 远控期间对方鼠标在用不抢本机键盘
+        assert_eq!(t.msg(active_b(0)), vec![]);
+        assert!(!t.k.kbd_out());
+
+        // 2) 物理鼠标轻微桌面震动（≤ 12px 或间隔 > 500ms）不解除保护
+        t.t += 10;
+        t.k.raw_physical_move(5, t.t);
+        t.t += 600;
+        t.k.raw_physical_move(8, t.t);
+        assert!(t.k.remote_blocked());
+        // 物理鼠标真实移动（500ms 内累计 > 12px）立刻解除保护，恢复跨屏
+        t.t += 10;
+        t.k.raw_physical_move(8, t.t);
+        assert!(!t.k.remote_blocked());
+        t.cross();
+
+        // 3) 被控 + 收到对方键盘时，VHF 远控进入：发纯 Yield（不发 Active）+ YieldKbd
+        let mut t = setup_follow();
+        t.k.set_raw_enabled(true);
+        t.msg(driven_b(true));
+        t.msg(kbd_in_b(true));
+        let mut out = vec![];
+        t.k.raw_remote(t.t, &mut out);
+        assert_eq!(out, vec![Action::Yield, Action::YieldKbd]);
+        // 物理键盘按下立刻解除保护
+        t.k.raw_physical_active();
+        assert!(!t.k.remote_blocked());
+    }
+
+    #[test]
+    fn rdp_session_blocks_sharing_and_recovers_after_disconnect() {
+        let mut t = setup_follow();
+        t.k.set_raw_enabled(true);
+        t.cross();
+        let e = t.k.epoch;
+        let mut out = vec![];
+        t.k.poll_rdp(true, t.t, &mut out);
+        assert_eq!(out, vec![send_b(Msg::Leave { epoch: e }), Action::ShowCursor, Action::Driving(None)]);
+        assert!(t.k.remote_blocked());
+        // RDP 期间即使收到物理标记也不解除
+        t.k.raw_physical_active();
+        assert!(t.k.remote_blocked());
+        assert_eq!(t.mv(EDGE.x, EDGE.y), (Verdict::Pass, vec![]));
+        assert_eq!(t.k.refused, "远程桌面会话中");
+        assert_eq!(t.msg(active_b(0)), vec![]);
+        // 断开 RDP（切回本地控制台）：立刻恢复
+        out.clear();
+        t.k.poll_rdp(false, t.t + 250, &mut out);
+        assert!(!t.k.remote_blocked());
+        t.cross();
+    }
+
+    // ───── 多机（Issue #3） ─────
+
+    #[test]
+    fn multi_pc_three_node_chain_crossing_and_return_home() {
+        // 水平三机：A(0,0) - B(1920,0) - C(3840,0)
+        let mut t = setup();
+        let mut cfg = base_cfg();
+        cfg.canvas.nodes.insert(LOCAL_ID.into(), NodePos { x: 0, y: 0, scale: 1.0 });
+        cfg.canvas.nodes.insert(PEER_B.into(), NodePos { x: 1920, y: 0, scale: 1.0 });
+        cfg.canvas.nodes.insert(PEER_C.into(), NodePos { x: 3840, y: 0, scale: 1.0 });
+        t.msg(ToInput::Config(Box::new(cfg)));
+        t.msg(peer_up(PEER_C, desk(), crate::proto::CAP_MULTI));
+
+        // 1) A -> B
+        t.cross();
+        let e_b = t.k.epoch;
+        assert_eq!(t.k.driving_target(), Some(PEER_B));
+
+        // 2) 在 B 推到 B 的右边 → 直接串联切换到 C（不 ShowCursor、不 SetCursor，继续停放）
+        t.rel(1910, 0); // B 上到 x=1910
+        let (v, out) = t.rel(20, 0);
+        assert_eq!(v, Verdict::Swallow);
+        let e_c = e_b + 1;
+        assert_eq!(
+            out,
+            vec![
+                send_to(PEER_B, Msg::Leave { epoch: e_b }),
+                send_to(PEER_C, Msg::Enter { epoch: e_c, x: 0, y: 500, prev: 0 }),
+                Action::Driving(Some(PEER_C.into())),
+            ]
+        );
+        assert_eq!(t.k.driving_target(), Some(PEER_C));
+        assert!(t.k.parked());
+
+        // 3) 在 C 移动，然后往左推穿 C 左边 → 直接切回 B
+        let (_, out) = t.rel(10, 0);
+        assert_eq!(out, vec![Action::Move { target: PEER_C.into(), epoch: e_c, seq: 1, x: 10, y: 500 }]);
+        let (_, out) = t.rel(-20, 0);
+        let e_b2 = e_c + 1;
+        assert_eq!(
+            out,
+            vec![
+                send_to(PEER_C, Msg::Leave { epoch: e_c }),
+                send_to(PEER_B, Msg::Enter { epoch: e_b2, x: 1919, y: 500, prev: 0 }),
+                Action::Driving(Some(PEER_B.into())),
+            ]
+        );
+        assert_eq!(t.k.driving_target(), Some(PEER_B));
+
+        // 4) 从 B 推回左边缘 → 回到 A
+        t.rel(-1915, 0); // 到 B x=4
+        let (_, out) = t.rel(-10, 0);
+        assert_eq!(out, back_actions(e_b2, Point::new(1918, 500)));
+        assert!(!t.k.driving());
+    }
+
+    #[test]
+    fn multi_pc_disarm_side_allows_other_edge() {
+        // C(-1920,0) - A(0,0) - B(1920,0)
+        let mut t = setup();
+        let mut cfg = base_cfg();
+        cfg.canvas.nodes.insert(LOCAL_ID.into(), NodePos { x: 0, y: 0, scale: 1.0 });
+        cfg.canvas.nodes.insert(PEER_B.into(), NodePos { x: 1920, y: 0, scale: 1.0 });
+        cfg.canvas.nodes.insert(PEER_C.into(), NodePos { x: -1920, y: 0, scale: 1.0 });
+        t.msg(ToInput::Config(Box::new(cfg)));
+        t.msg(peer_up(PEER_C, desk(), crate::proto::CAP_MULTI));
+
+        // 先跨到 B 再推边回到 A 右边：只撤防 Right 边
+        t.cross();
+        t.rel(-10, 0);
+        assert!(!t.k.driving());
+        assert_eq!(t.k.disarm, Disarm::Side(Side::Right));
+        // 立刻贴着 A 左边跨向 C（直接跳到左边缘）：不被 Right 撤防阻挡
+        t.t += 8;
+        let (v, out) = t.mouse_cur(MouseKind::Move, Point::new(-5, 500), Point::new(0, 500), false);
+        assert_eq!(v, Verdict::Swallow);
+        assert_eq!(t.k.driving_target(), Some(PEER_C));
+        assert!(out.contains(&Action::Driving(Some(PEER_C.into()))));
+    }
+
+    #[test]
+    fn multi_pc_kbd_switch_and_idle_peer_down_isolation() {
+        // B 和 C 都支持 CAP_KBD
+        let mut t = setup_follow();
+        t.msg(peer_up(PEER_C, desk(), crate::proto::CAP_KBD | crate::proto::CAP_MULTI));
+        // 1) C 活跃 → 键盘打到 C
+        let e1 = t.k.epoch + 1;
+        assert_eq!(t.msg(ToInput::PeerActive { node_id: PEER_C.into(), epoch: 0 }), kbd_enter_to(PEER_C, e1));
+        assert_eq!(t.k.kbd_target(), Some(PEER_C));
+        // 2) B 活跃 → 释放 C、切到 B
+        let e2 = e1 + 1;
+        let mut want = kbd_leave_to(PEER_C, e1);
+        want.extend(kbd_enter_to(PEER_B, e2));
+        assert_eq!(t.msg(active_b(0)), want);
+        assert_eq!(t.k.kbd_target(), Some(PEER_B));
+
+        // 3) 驱动 B 期间 C 断线：不打断对 B 的驱动
+        t.cross();
+        assert_eq!(t.k.driving_target(), Some(PEER_B));
+        assert_eq!(t.msg(ToInput::PeerDown { node_id: PEER_C.into() }), vec![]);
+        assert_eq!(t.k.driving_target(), Some(PEER_B));
     }
 }

@@ -1,0 +1,802 @@
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { AppSnapshot, MonitorInfo, NodePos, UiCmd } from "../types/kmlink";
+import {
+  SCALE_MAX,
+  SCALE_MIN,
+  allContactSeams,
+  buildAudioTargetInfo,
+  clampOffset,
+  cleanName,
+  describeNodeAdjacency,
+  deskBounds,
+  fitCanvasView,
+  formatScale,
+  getConnectedCount,
+  getLocalId,
+  getLocalPos,
+  nodeBounds,
+  normalizePeers,
+  padNodeNum,
+  resText,
+  rescaleCanvasNode,
+  sanitizeScale,
+  snapNodeToNeighbors,
+  snapPeer,
+  stepScale,
+  type CanvasNode,
+  type StageView,
+} from "../lib/geom";
+import {
+  AudioIcon,
+  ClipIcon,
+  CrossArrowsIcon,
+  KbdIcon,
+  MinusIcon,
+  MouseIcon,
+  PencilIcon,
+  PlusIcon,
+  UsbIcon,
+} from "../lib/icons";
+
+interface SpacePageProps {
+  snap: AppSnapshot;
+  resetSeq?: number;
+  onCmd: (cmd: UiCmd) => Promise<{ ok: boolean; error?: string }>;
+}
+
+interface SpaceNode {
+  id: string;
+  isLocal: boolean;
+  num: number;
+  name: string;
+  monitors: MonitorInfo[];
+  monitorsKnown: boolean;
+  connected: boolean;
+  viaUsb: boolean;
+  driving: boolean;
+  drivenBy: boolean;
+  pos: NodePos;
+}
+
+interface DragState {
+  nodeId: string;
+  pointerId: number;
+  startX: number;
+  startY: number;
+  p0X: number;
+  p0Y: number;
+  curX: number;
+  curY: number;
+  scale: number;
+  w: number;
+  h: number;
+  view: StageView;
+  active: boolean;
+}
+
+const NODE_INSET = 3;
+
+export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd }) => {
+  const arenaRef = useRef<HTMLDivElement>(null);
+  const [arenaSize, setArenaSize] = useState({ w: 564, h: 226 });
+  const [drag, setDrag] = useState<DragState | null>(null);
+  const dragRef = useRef<DragState | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [optimisticNodes, setOptimisticNodes] = useState<Record<string, NodePos> | null>(null);
+  const layoutCmdSeq = useRef(0);
+
+  const [editTargetId, setEditTargetId] = useState<string | null>(null);
+  const [editText, setEditText] = useState("");
+  const [editErr, setEditErr] = useState(false);
+  const editDoneRef = useRef(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  // 对方改名后需等对方写盘并回发 Hello，短暂乐观显示新名字避免闪烁回旧名
+  const [pendingNames, setPendingNames] = useState<Record<string, { name: string; prev: string }>>({});
+
+  const localId = getLocalId(snap);
+  const rawLocalPos = getLocalPos(snap);
+  const rawPeers = normalizePeers(snap);
+  const supportsMulti = Boolean(snap.supports_multi);
+  const connCount = getConnectedCount(snap);
+  const anyConnected = connCount > 0 || snap.connected;
+  const anyUsb = rawPeers.length > 0 ? rawPeers.some((p) => p.connected && p.via_usb) : snap.via_usb;
+
+  useEffect(() => {
+    setEditTargetId(null);
+    setEditErr(false);
+    dragRef.current = null;
+    setDrag(null);
+  }, [resetSeq]);
+
+  // 清理已收到新名字或断开的乐观改名条目
+  useEffect(() => {
+    setPendingNames((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next = { ...prev };
+      for (const id of keys) {
+        const peer = rawPeers.find((p) => p.id === id);
+        if (!peer || !peer.connected || peer.name !== prev[id].prev) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [snap]);
+
+  useEffect(() => {
+    if (Object.keys(pendingNames).length === 0) return;
+    const t = window.setTimeout(() => setPendingNames({}), 3500);
+    return () => window.clearTimeout(t);
+  }, [pendingNames]);
+
+  useLayoutEffect(() => {
+    const el = arenaRef.current;
+    if (!el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 40 && r.height > 40) {
+        setArenaSize({ w: r.width, h: r.height });
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (editTargetId && inputRef.current) {
+      inputRef.current.focus();
+      inputRef.current.select();
+    }
+  }, [editTargetId]);
+
+  useEffect(() => {
+    if (!editTargetId || editTargetId === localId) return;
+    const peer = rawPeers.find((p) => p.id === editTargetId);
+    if (!peer || !peer.connected) {
+      setEditTargetId(null);
+      setEditErr(false);
+    }
+  }, [editTargetId, localId, snap]);
+
+  // 统一构造本机 + 所有对等方的画布节点列表
+  const nodes: SpaceNode[] = [
+    {
+      id: localId,
+      isLocal: true,
+      num: snap.local_num,
+      name: snap.local_name,
+      monitors: snap.local_monitors,
+      monitorsKnown: true,
+      connected: true,
+      viaUsb: false,
+      driving: false,
+      drivenBy: false,
+      pos: optimisticNodes?.[localId] ?? rawLocalPos,
+    },
+    ...rawPeers.map((p) => ({
+      id: p.id,
+      isLocal: false,
+      num: p.num,
+      name: pendingNames[p.id]?.name ?? p.name,
+      monitors: p.monitors.length > 0 ? p.monitors : [{ l: 0, t: 0, r: 1920, b: 1080, dpi: null, primary: true }],
+      monitorsKnown: p.monitors_known,
+      connected: p.connected,
+      viaUsb: p.via_usb,
+      driving: p.driving,
+      drivenBy: p.driven_by,
+      pos: optimisticNodes?.[p.id] ?? p.pos,
+    })),
+  ];
+
+  const defaultSelectedId = rawPeers.find((p) => p.connected)?.id ?? rawPeers[0]?.id ?? localId;
+  const effectiveSelectedId = selectedId && nodes.some((n) => n.id === selectedId) ? selectedId : defaultSelectedId;
+  const selectedNode = nodes.find((n) => n.id === effectiveSelectedId) ?? nodes[0];
+  const isMultiCanvas = rawPeers.length >= 2;
+
+  const restCanvasNodes: CanvasNode[] = nodes.map((n) => ({
+    id: n.id,
+    x: n.pos.x,
+    y: n.pos.y,
+    scale: n.pos.scale,
+    monitors: n.monitors,
+    connected: n.connected,
+    num: n.num,
+    name: n.name,
+  }));
+
+  const view = drag ? drag.view : fitCanvasView(restCanvasNodes, arenaSize.w, arenaSize.h, 24, 18);
+
+  const draggedNode = drag ? nodes.find((n) => n.id === drag.nodeId) ?? null : null;
+  const dragOthers = draggedNode ? restCanvasNodes.filter((n) => n.id !== draggedNode.id) : [];
+  const liveSnap =
+    drag && drag.active && draggedNode
+      ? snapNodeToNeighbors({ monitors: draggedNode.monitors, scale: drag.scale }, dragOthers, drag.curX, drag.curY)
+      : null;
+
+  // 用于渲染接缝与邻接提示的节点快照（拖动时采用磁吸目标位置）
+  const seamNodes: CanvasNode[] = restCanvasNodes.map((n) =>
+    liveSnap && drag && n.id === drag.nodeId ? { ...n, x: liveSnap.x, y: liveSnap.y, connected: true } : n
+  );
+  const seams = allContactSeams(seamNodes);
+
+  const toScreenRect = (
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    inset: { l: number; t: number; r: number; b: number }
+  ) => {
+    const rawL = view.ox + x * view.k;
+    const rawT = view.oy + y * view.k;
+    const rawW = w * view.k;
+    const rawH = h * view.k;
+    const left = rawL + inset.l;
+    const top = rawT + inset.t;
+    const width = Math.max(44, rawW - inset.l - inset.r);
+    const height = Math.max(36, rawH - inset.t - inset.b);
+    return { left, top, width, height };
+  };
+
+  const commitNodesUpdate = (nextMap: Record<string, NodePos>, singleId?: string) => {
+    const seq = ++layoutCmdSeq.current;
+    setOptimisticNodes(nextMap);
+
+    let cmd: UiCmd;
+    if (!supportsMulti && rawPeers.length <= 1) {
+      const peer = rawPeers[0];
+      const peerPos = peer ? nextMap[peer.id] ?? peer.pos : { x: 0, y: 0, scale: snap.layout.scale };
+      const localNode = nodes[0];
+      const meB = deskBounds(localNode.monitors);
+      const pbB = deskBounds(peer ? peer.monitors : snap.peer_monitors);
+      const sc = sanitizeScale(peerPos.scale);
+      const snapped = snapPeer(meB, pbB.w * sc, pbB.h * sc, peerPos.x, peerPos.y);
+      cmd = { cmd: "set_layout", side: snapped.side, offset: snapped.offset, scale: sc };
+    } else if (singleId && nextMap[singleId]) {
+      const p = nextMap[singleId];
+      cmd = { cmd: "set_canvas_node", id: singleId, x: Math.round(p.x), y: Math.round(p.y), scale: sanitizeScale(p.scale) };
+    } else {
+      cmd = { cmd: "set_canvas", nodes: nextMap };
+    }
+
+    void onCmd(cmd).finally(() => {
+      if (layoutCmdSeq.current === seq) {
+        setOptimisticNodes(null);
+      }
+    });
+  };
+
+  const dragCtxRef = useRef({ nodes, restCanvasNodes, commitNodesUpdate });
+  dragCtxRef.current = { nodes, restCanvasNodes, commitNodesUpdate };
+
+  const onPeerPointerDown = (node: SpaceNode, e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("button, input")) return;
+    setSelectedId(node.id);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // 合成事件下依赖 window 监听兜底
+    }
+    const b = nodeBounds({ x: node.pos.x, y: node.pos.y, scale: node.pos.scale, monitors: node.monitors });
+    const nextDrag: DragState = {
+      nodeId: node.id,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      p0X: node.pos.x,
+      p0Y: node.pos.y,
+      curX: node.pos.x,
+      curY: node.pos.y,
+      scale: sanitizeScale(node.pos.scale),
+      w: b.w,
+      h: b.h,
+      view,
+      active: false,
+    };
+    dragRef.current = nextDrag;
+    setDrag(nextDrag);
+  };
+
+  const dragPointerId = drag?.pointerId ?? null;
+  useEffect(() => {
+    if (dragPointerId === null) return;
+    const clampAxis = (p: number, len: number, arenaLen: number, o: number, k: number) => {
+      const px = o + p * k;
+      const w = len * k;
+      const lo = -w * 0.4;
+      const hi = arenaLen - w * 0.6;
+      const nx = lo >= hi ? (arenaLen - w) / 2 : Math.min(hi, Math.max(lo, px));
+      return p + (nx - px) / k;
+    };
+
+    const onMove = (e: PointerEvent) => {
+      const cur = dragRef.current;
+      if (!cur || e.pointerId !== cur.pointerId) return;
+      const dx = e.clientX - cur.startX;
+      const dy = e.clientY - cur.startY;
+      if (!cur.active && Math.max(Math.abs(dx), Math.abs(dy)) < 3) return;
+      const rawX = cur.p0X + dx / cur.view.k;
+      const rawY = cur.p0Y + dy / cur.view.k;
+      const curX = clampAxis(rawX, cur.w, arenaSize.w, cur.view.ox, cur.view.k);
+      const curY = clampAxis(rawY, cur.h, arenaSize.h, cur.view.oy, cur.view.k);
+      const updated: DragState = { ...cur, curX, curY, active: true };
+      dragRef.current = updated;
+      setDrag(updated);
+    };
+
+    const onUp = (e: PointerEvent) => {
+      const cur = dragRef.current;
+      if (!cur || e.pointerId !== cur.pointerId) return;
+      dragRef.current = null;
+      setDrag(null);
+      if (!cur.active) return;
+      const { nodes: latestNodes, restCanvasNodes: latestCanvas, commitNodesUpdate: commit } = dragCtxRef.current;
+      const latestDragged = latestNodes.find((n) => n.id === cur.nodeId);
+      if (!latestDragged) return;
+      const latestOthers = latestCanvas.filter((n) => n.id !== cur.nodeId);
+      const target = snapNodeToNeighbors(
+        { monitors: latestDragged.monitors, scale: cur.scale },
+        latestOthers,
+        cur.curX,
+        cur.curY
+      );
+      const nextMap: Record<string, NodePos> = {};
+      for (const n of latestNodes) {
+        nextMap[n.id] = { x: Math.round(n.pos.x), y: Math.round(n.pos.y), scale: sanitizeScale(n.pos.scale) };
+      }
+      nextMap[cur.nodeId] = { x: target.x, y: target.y, scale: cur.scale };
+      commit(nextMap, cur.nodeId);
+    };
+
+    const onCancel = (e: PointerEvent) => {
+      const cur = dragRef.current;
+      if (!cur || e.pointerId !== cur.pointerId) return;
+      dragRef.current = null;
+      setDrag(null);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+    };
+  }, [dragPointerId, arenaSize.w, arenaSize.h]);
+
+  const canScaleSelected = Boolean(selectedNode && (supportsMulti || !selectedNode.isLocal));
+  const selectedScale = sanitizeScale(selectedNode?.pos.scale ?? 1.0);
+
+  const applyScaleForSelected = (nextScale: number) => {
+    if (!selectedNode || !canScaleSelected) return;
+    if (!supportsMulti && rawPeers.length <= 1) {
+      const meB = deskBounds(snap.local_monitors);
+      const pbB = deskBounds(snap.peer_monitors);
+      const nextOffset = clampOffset(meB, snap.layout.side, pbB.w * nextScale, pbB.h * nextScale, snap.layout.offset);
+      const seq = ++layoutCmdSeq.current;
+      void onCmd({ cmd: "set_layout", side: snap.layout.side, offset: nextOffset, scale: nextScale }).finally(() => {
+        if (layoutCmdSeq.current === seq) setOptimisticNodes(null);
+      });
+      return;
+    }
+    const nextMap = rescaleCanvasNode(restCanvasNodes, selectedNode.id, nextScale, localId);
+    const changedIds = restCanvasNodes
+      .filter((n) => {
+        const next = nextMap[n.id];
+        return (
+          next &&
+          (Math.round(next.x) !== Math.round(n.x) ||
+            Math.round(next.y) !== Math.round(n.y) ||
+            Math.abs(sanitizeScale(next.scale) - sanitizeScale(n.scale)) > 1e-6)
+        );
+      })
+      .map((n) => n.id);
+    const singleId = changedIds.length === 1 ? changedIds[0] : undefined;
+    commitNodesUpdate(nextMap, singleId);
+  };
+
+  const handleScaleStep = (delta: number) => {
+    applyScaleForSelected(stepScale(selectedScale, delta));
+  };
+
+  const handleScaleReset = () => {
+    if (!canScaleSelected || Math.abs(selectedScale - 1.0) < 1e-6) return;
+    applyScaleForSelected(1.0);
+  };
+
+  const beginEdit = (node: SpaceNode) => {
+    if (!node.isLocal && !node.connected) return;
+    setSelectedId(node.id);
+    editDoneRef.current = false;
+    setEditTargetId(node.id);
+    setEditText(node.name);
+    setEditErr(false);
+  };
+
+  const finishEdit = async (commit: boolean) => {
+    if (editDoneRef.current) return;
+    const id = editTargetId;
+    if (!id) return;
+    const node = nodes.find((n) => n.id === id);
+    if (!commit || !node) {
+      editDoneRef.current = true;
+      setEditTargetId(null);
+      setEditErr(false);
+      return;
+    }
+    const clean = cleanName(editText);
+    if (!clean) {
+      setEditErr(true);
+      return;
+    }
+    const unchanged = clean === node.name;
+    editDoneRef.current = true;
+    setEditTargetId(null);
+    setEditErr(false);
+    if (unchanged) return;
+
+    if (node.isLocal) {
+      await onCmd({ cmd: "set_local_name", name: clean });
+    } else {
+      const rawPeer = rawPeers.find((p) => p.id === id);
+      const prevName = rawPeer?.name ?? node.name;
+      setPendingNames((prev) => ({ ...prev, [id]: { name: clean, prev: prevName } }));
+      const r = supportsMulti
+        ? await onCmd({ cmd: "rename_peer_by_id", id, name: clean })
+        : await onCmd({ cmd: "rename_peer", name: clean });
+      if (!r.ok) {
+        setPendingNames((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }
+    }
+  };
+
+  const audioInfo = buildAudioTargetInfo(snap);
+
+  const quickCells = [
+    {
+      key: "mouse",
+      badgeCls: "sky",
+      title: "鼠标",
+      sub: !snap.share_mouse ? "已关闭" : !anyConnected ? "待连接" : "跨屏移动",
+      on: anyConnected && snap.share_mouse,
+      icon: <MouseIcon size={15} />,
+      toggle: () => void onCmd({ cmd: "set_share", mouse: !snap.share_mouse }),
+    },
+    {
+      key: "kbd",
+      badgeCls: "coral",
+      title: "键盘",
+      sub: !snap.share_keyboard ? "已关闭" : !anyConnected ? "待连接" : snap.kbd_follow ? "跟随光标" : "跨屏同步",
+      on: anyConnected && snap.share_keyboard,
+      icon: <KbdIcon size={15} />,
+      toggle: () => void onCmd({ cmd: "set_share", keyboard: !snap.share_keyboard }),
+    },
+    {
+      key: "audio",
+      badgeCls: "pink",
+      title: "声音",
+      sub: audioInfo.tileSub,
+      on: anyConnected && snap.audio_enabled,
+      icon: <AudioIcon size={15} />,
+      toggle: () => void onCmd({ cmd: "set_audio_toggle", enabled: !snap.audio_enabled }),
+    },
+    {
+      key: "clip",
+      badgeCls: "lavender",
+      title: "剪贴板",
+      sub: !snap.clip_enabled ? "已关闭" : !anyConnected ? "待连接" : snap.clip_files ? "含文件" : "文字图片",
+      on: anyConnected && snap.clip_enabled,
+      icon: <ClipIcon size={15} />,
+      toggle: () => void onCmd({ cmd: "set_clipboard", enabled: !snap.clip_enabled }),
+    },
+  ];
+
+  const ghostBox =
+    drag && drag.active && liveSnap
+      ? toScreenRect(liveSnap.x, liveSnap.y, drag.w, drag.h, {
+          l: NODE_INSET,
+          t: NODE_INSET,
+          r: NODE_INSET,
+          b: NODE_INSET,
+        })
+      : null;
+
+  const footStatusText = describeNodeAdjacency(selectedNode.id, seamNodes, localId, seams);
+
+  // 本机后渲染或按选中/拖拽层级，保证交互和文字清晰
+  const renderOrder = [...nodes].sort((a, b) => {
+    const z = (n: SpaceNode) => (drag?.active && drag.nodeId === n.id ? 3 : n.id === selectedNode.id ? 2 : n.isLocal ? 1 : 0);
+    return z(a) - z(b);
+  });
+
+  return (
+    <div className="page-body">
+      <section className="stage-box">
+        <div className="stage-top">
+          <span className="stage-top-l">{isMultiCanvas ? "多屏空间排布" : "双屏空间排布"}</span>
+          <span className="stage-top-r">
+            {editTargetId ? "回车保存 · Esc 取消" : isMultiCanvas ? "拖动摆放 · 点击选中" : "拖动摆放 · 点击改名"}
+          </span>
+        </div>
+
+        <div className="stage-arena" ref={arenaRef}>
+          {/* 拖拽磁吸虚框 */}
+          {ghostBox && (
+            <div
+              className="ghost-snap"
+              style={{
+                left: ghostBox.left,
+                top: ghostBox.top,
+                width: ghostBox.width,
+                height: ghostBox.height,
+              }}
+            />
+          )}
+
+          {/* 所有相邻屏幕对的青柠磁吸接缝与居中双向微标 */}
+          {seams.map((seam) =>
+            seam.segments.map(([s0, s1], idx) => {
+              const dragTouch = Boolean(drag?.active && (seam.aId === drag.nodeId || seam.bId === drag.nodeId));
+              const isLive = seam.live || dragTouch;
+              const cls = `seam-line ${seam.vertical ? "vert" : "horiz"} ${isLive ? (dragTouch || isMultiCanvas ? "glow" : "") : "off"}`;
+              if (seam.vertical) {
+                const x = view.ox + seam.line * view.k - 1.75;
+                const y = view.oy + s0 * view.k + 4;
+                const h = Math.max(14, (s1 - s0) * view.k - 8);
+                return (
+                  <div key={`${seam.aId}-${seam.bId}-v-${idx}`} className={cls} style={{ left: x, top: y, height: h }}>
+                    {isLive && h >= 34 && (
+                      <span className="seam-pip">
+                        <CrossArrowsIcon size={10} />
+                      </span>
+                    )}
+                  </div>
+                );
+              } else {
+                const x = view.ox + s0 * view.k + 4;
+                const y = view.oy + seam.line * view.k - 1.75;
+                const w = Math.max(14, (s1 - s0) * view.k - 8);
+                return (
+                  <div key={`${seam.aId}-${seam.bId}-h-${idx}`} className={cls} style={{ left: x, top: y, width: w }}>
+                    {isLive && w >= 34 && (
+                      <span className="seam-pip">
+                        <CrossArrowsIcon size={10} />
+                      </span>
+                    )}
+                  </div>
+                );
+              }
+            })
+          )}
+
+          {/* 渲染所有 N 台电脑（本机 + 所有对等方） */}
+          {renderOrder.map((node) => {
+            const isDraggingThis = Boolean(drag && drag.active && drag.nodeId === node.id);
+            const activeX = isDraggingThis && drag ? drag.curX : node.pos.x;
+            const activeY = isDraggingThis && drag ? drag.curY : node.pos.y;
+            const sc = sanitizeScale(node.pos.scale);
+            const nb = deskBounds(node.monitors);
+            const primaryIdx = Math.max(
+              0,
+              node.monitors.findIndex((m) => m.primary)
+            );
+            const numStr = padNodeNum(node.num);
+            const isSelected = node.id === selectedNode.id && (isMultiCanvas || selectedId === node.id);
+            const canEdit = node.isLocal || node.connected;
+
+            return node.monitors.map((mon, idx) => {
+              const worldL = activeX + (mon.l - nb.l) * sc;
+              const worldT = activeY + (mon.t - nb.t) * sc;
+              const worldW = (mon.r - mon.l) * sc;
+              const worldH = (mon.b - mon.t) * sc;
+              const inset = {
+                l: mon.l === nb.l ? NODE_INSET : 0.5,
+                t: mon.t === nb.t ? NODE_INSET : 0.5,
+                r: mon.r === nb.r ? NODE_INSET : 0.5,
+                b: mon.b === nb.b ? NODE_INSET : 0.5,
+              };
+              const box = toScreenRect(worldL, worldT, worldW, worldH, inset);
+              const showMeta = idx === primaryIdx;
+              const compact = box.width < 126 || box.height < 70;
+              const micro = box.width < 88 || box.height < 52;
+
+              const cls = [
+                "mon",
+                node.isLocal ? "local" : "peer",
+                isSelected ? "selected" : "",
+                !node.isLocal && node.viaUsb ? "usb" : "",
+                !node.isLocal && !node.connected ? "offline" : "",
+                isDraggingThis ? "dragging" : "",
+                node.driving ? "driving" : "",
+                node.drivenBy ? "driven" : "",
+                compact ? "compact" : "",
+                micro ? "micro" : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+
+              return (
+                <div
+                  key={`${node.id}-${idx}`}
+                  className={cls}
+                  style={{ left: box.left, top: box.top, width: box.width, height: box.height }}
+                  onClick={node.isLocal ? () => setSelectedId(node.id) : undefined}
+                  onPointerDown={!node.isLocal ? (e) => onPeerPointerDown(node, e) : undefined}
+                >
+                  {showMeta ? (
+                    <>
+                      <div className="mon-top">
+                        <span className="mon-num">{numStr}</span>
+                        {node.isLocal ? (
+                          <span className="mon-badge">本机</span>
+                        ) : isDraggingThis ? (
+                          <span className="mon-badge on">拖动中</span>
+                        ) : !node.connected ? (
+                          <span className="mon-badge off">离线</span>
+                        ) : snap.paused ? (
+                          <span className="mon-badge pause">{compact ? "暂停" : "已暂停"}</span>
+                        ) : node.driving ? (
+                          <span className="mon-badge on">
+                            <span className="dot ink-dot" />
+                            <span>控制中</span>
+                          </span>
+                        ) : node.drivenBy ? (
+                          <span className="mon-badge on">
+                            <span className="dot ink-dot" />
+                            <span>操控中</span>
+                          </span>
+                        ) : node.viaUsb ? (
+                          <span className="mon-badge usb">
+                            <UsbIcon size={11} />
+                            <span>{compact ? "USB" : "USB 直连"}</span>
+                          </span>
+                        ) : (
+                          <span className="mon-badge on">
+                            <span className="dot ink-dot" />
+                            <span>{compact ? "在线" : "已连接"}</span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="mon-bot">
+                        {editTargetId === node.id ? (
+                          <input
+                            ref={inputRef}
+                            className={`mon-name-input ${editErr ? "err" : ""}`}
+                            value={editText}
+                            maxLength={16}
+                            onChange={(e) => {
+                              setEditText(e.target.value);
+                              setEditErr(false);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void finishEdit(true);
+                              }
+                              if (e.key === "Escape") {
+                                e.preventDefault();
+                                void finishEdit(false);
+                              }
+                            }}
+                            onBlur={() => void finishEdit(true)}
+                          />
+                        ) : canEdit ? (
+                          <button
+                            type="button"
+                            className="mon-name-btn editable"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              beginEdit(node);
+                            }}
+                            title={node.isLocal ? "点击修改本机设备名" : `点击修改 ${node.name} 设备名`}
+                          >
+                            <span className="mon-name">{node.name}</span>
+                            {!micro && (
+                              <span className="mon-pencil">
+                                <PencilIcon size={11} />
+                              </span>
+                            )}
+                          </button>
+                        ) : (
+                          <span className="mon-name-btn" title={node.name}>
+                            <span className="mon-name">{node.name}</span>
+                          </span>
+                        )}
+                        {!micro && (
+                          <div className="mon-res">
+                            {resText(mon, !node.isLocal && !node.connected && node.monitorsKnown)}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    !micro && (
+                      <div className="mon-bot" style={{ marginTop: "auto" }}>
+                        <div className="mon-res">
+                          {resText(mon, !node.isLocal && !node.connected && node.monitorsKnown)}
+                        </div>
+                      </div>
+                    )
+                  )}
+                </div>
+              );
+            });
+          })}
+        </div>
+
+        <div className="stage-foot">
+          <div className="stage-pos" title={`${selectedNode.name} ${footStatusText}`}>
+            {isMultiCanvas && <span className="stage-pos-num">{padNodeNum(selectedNode.num)}</span>}
+            <strong>{selectedNode.name}</strong>
+            <span className="stage-pos-text">{footStatusText}</span>
+          </div>
+
+          <div className="stepper-wrap">
+            <span className="stepper-lbl">尺寸比例</span>
+            <div className="stepper">
+              <button
+                type="button"
+                className="step-btn"
+                aria-label="减小比例"
+                disabled={!canScaleSelected || selectedScale <= SCALE_MIN + 1e-6}
+                onClick={() => handleScaleStep(-1)}
+              >
+                <MinusIcon size={11} />
+              </button>
+              <span
+                className={`step-val ${!canScaleSelected ? "disabled" : ""}`}
+                title={canScaleSelected ? "双击重置为 1.00" : "本机为基准比例"}
+                onDoubleClick={handleScaleReset}
+              >
+                {formatScale(selectedScale)}
+              </span>
+              <button
+                type="button"
+                className="step-btn"
+                aria-label="增大比例"
+                disabled={!canScaleSelected || selectedScale >= SCALE_MAX - 1e-6}
+                onClick={() => handleScaleStep(1)}
+              >
+                <PlusIcon size={11} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section className="quick-bar">
+        {quickCells.map((cell) => {
+          const dotCls = !cell.on ? "off" : snap.paused ? "pause" : anyUsb ? "usb" : "on";
+          return (
+            <button
+              key={cell.key}
+              type="button"
+              className={`q-cell ${cell.on ? "" : "off"}`}
+              onClick={cell.toggle}
+            >
+              <div className="q-top">
+                <span className={`pastel-badge ${cell.on ? cell.badgeCls : "off"}`}>{cell.icon}</span>
+                <span className={`dot ${dotCls}`} />
+              </div>
+              <div>
+                <div className="q-title">{cell.title}</div>
+                <div className="q-sub">{cell.sub}</div>
+              </div>
+            </button>
+          );
+        })}
+      </section>
+    </div>
+  );
+};

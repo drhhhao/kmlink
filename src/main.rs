@@ -1,9 +1,10 @@
-//! kmlink：两台 Windows 电脑共用一套键鼠 + 剪贴板同步。单进程、无 Electron。
+//! kmlink：多台电脑共用一套键鼠 + 剪贴板/文件同步 + 声音互通。单 exe 分发，UI 与后台进程隔离。
 //!
 //! 用法：
-//!   kmlink.exe              运行（托盘）
+//!   kmlink.exe              运行（后台托盘与键鼠钩子）
 //!   kmlink.exe --console    运行并把日志打到控制台
-//!   kmlink.exe settings     打开设置窗口（排布、对方 IP、配对密钥）
+//!   kmlink.exe settings     打开设置窗口（排布、对端 IP、配对密钥）
+//!   kmlink.exe ui ...       （内部）独立子进程运行内嵌 Tauri WebView2 界面
 //!   kmlink.exe keygen       打印一个新密钥
 //!   kmlink.exe guard <pid>  （内部）主程序退出后恢复系统光标
 
@@ -22,9 +23,11 @@ mod desktop;
 mod elev;
 mod files;
 mod geom;
+mod glass;
 mod hub;
 mod inject;
 mod input;
+mod ipc;
 mod jitter;
 mod island;
 mod log;
@@ -49,11 +52,17 @@ fn main() {
                 cursor::guard_main(pid);
             }
         }
+        Some("ui") => {
+            sys::dpi_aware();
+            kmlink_ui_lib::run_from_args(&args[2..]);
+        }
         Some("settings") => {
             sys::dpi_aware();
             log::init("settings");
-            ui::load_fonts();
-            settings::run();
+            if !ipc::launch_settings_standalone() {
+                ui::load_fonts();
+                settings::run();
+            }
         }
         Some("audio-probe") => {
             console();
@@ -123,7 +132,15 @@ fn daemon(with_console: bool) {
     if let Some(old) = &updated_from {
         log!("更新：{old} → {}", update::VERSION);
     }
-    log!("kmlink {} 启动：本机 {}，端口 {}，对方 {}", env!("CARGO_PKG_VERSION"), cfg.name, cfg.port, if cfg.peer.is_empty() { "（等对方连接）" } else { &cfg.peer });
+    log!(
+        "kmlink {} 启动：本机 {}（node_id={}），端口 {}，已配置对端 {} 台{}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.name,
+        cfg.node_id,
+        cfg.port,
+        cfg.peers.len(),
+        if cfg.peer.is_empty() { String::new() } else { format!("（主：{}）", cfg.peer) }
+    );
 
     // 上次若异常退出，光标可能还是透明的
     cursor::show();
@@ -146,6 +163,7 @@ fn daemon(with_console: bool) {
     audio.shutdown();
 
     cursor::show();
+    ipc::shutdown_ui();
     desktop::save_exit_status(&hub);
     log!("退出");
     log::flush(500);

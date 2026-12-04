@@ -1,0 +1,451 @@
+/* ═════════ KMLink · Multi-PC Extensions (TravelPerk Fresh Lime System) ═════════ */
+
+/* ── SpacePage: N-machine Canvas Selection, Density & Luminous Seams ── */
+.mon.local {
+  cursor: pointer;
+}
+
+.mon.local:hover {
+  box-shadow: 0 10px 26px -6px rgba(21, 22, 17, 0.14), 0 0 0 1.5px var(--pill-border);
+}
+
+.mon.local.selected,
+.mon.local.selected:hover,
+.mon.peer.selected,
+.mon.peer.selected:hover {
+  box-shadow: 0 10px 26px -6px rgba(21, 22, 17, 0.14), 0 0 0 2px var(--lime-seam);
+  z-index: 5;
+}
+
+.mon.peer.dragging {
+  z-index: 10;
+}
+
+.mon.driving,
+.mon.driven {
+  box-shadow: 0 10px 24px -6px rgba(155, 232, 30, 0.25), 0 0 0 1.5px var(--lime-seam);
+}
+
+.mon.compact {
+  padding: 7px 9px;
+  border-radius: 11px;
+}
+
+.mon.compact .mon-num {
+  font-size: 9.5px;
+}
+
+.mon.compact .mon-badge {
+  font-size: 9.5px;
+  height: 17px;
+  padding: 0 6px;
+  gap: 4px;
+}
+
+.mon.compact .mon-name-btn {
+  font-size: 11.5px;
+  gap: 3px;
+}
+
+.mon.compact .mon-res {
+  font-size: 9.5px;
+  margin-top: 1px;
+}
+
+.mon.micro {
+  padding: 5px 7px;
+  border-radius: 9px;
+}
+
+.mon.micro .mon-badge {
+  display: none;
+}
+
+.mon.micro .mon-name-btn {
+  font-size: 11px;
+}
+
+.seam-line.glow {
+  box-shadow: 0 0 8px 1px rgba(192, 255, 80, 0.72);
+}
+
+.stage-pos {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.stage-pos strong {
+  margin-right: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-pos-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-pos-num {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--card-bg);
+  border: 1px solid var(--line);
+  color: var(--fg);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.step-val.disabled {
+  color: var(--fg3);
+  cursor: default;
+}
+
+/* ── ConnPage: Compact Multi-Node Topology Strip (>=2 peers) ── */
+.topo-multi {
+  background: var(--stage-bg);
+  border-radius: 18px;
+  padding: 13px 16px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.topo-multi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.topo-multi-st {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg);
+}
+
+.topo-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+  gap: 9px;
+}
+
+.topo-chip {
+  min-width: 0;
+  background: var(--card-bg);
+  box-shadow: var(--micro-shadow);
+  border-radius: 13px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: box-shadow 120ms ease;
+}
+
+.topo-chip.local {
+  box-shadow: var(--micro-shadow-active);
+}
+
+.topo-chip.usb {
+  box-shadow: 0 8px 20px -6px rgba(253, 138, 95, 0.22), 0 0 0 1.25px var(--p-coral);
+}
+
+.topo-chip.off {
+  box-shadow: none;
+  border: 1.5px dashed var(--ctrl-border-strong);
+  opacity: 0.78;
+}
+
+.topo-chip-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.topo-chip-body {
+  min-width: 0;
+}
+
+.topo-chip-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topo-chip-ip {
+  margin-top: 1px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--fg2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.topo-chip-ip.err,
+.node-ip.err {
+  font-family: var(--font-ui);
+  color: var(--red);
+}
+
+/* ── ConnPage: Add Peer Input & Managed Peer List ── */
+.ed-input.add-peer-in {
+  width: 156px;
+}
+
+.ed-input.add-peer-in.with-port {
+  width: 136px;
+}
+
+.peer-list {
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+}
+
+.peer-row {
+  min-height: 46px;
+  padding: 6px 2px;
+  border-bottom: 1px solid var(--line-sub);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.peer-row:last-child {
+  border-bottom: none;
+}
+
+.peer-row-l {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+.peer-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.peer-row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.peer-row-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.peer-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--soft-bg);
+  color: var(--fg2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.peer-tag.discovered {
+  background: var(--p-sky);
+  color: var(--ink);
+}
+
+.peer-tag.inbound {
+  background: var(--p-lavender);
+  color: var(--ink);
+}
+
+.peer-row-addr {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.peer-row-addr.err {
+  font-family: var(--font-ui);
+  color: var(--red);
+}
+
+.peer-row-r {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ed-btn.primary:disabled .ico {
+  color: var(--fg3);
+}
+
+.ed-btn.icon-only.peer-rm-btn {
+  width: 26px;
+  height: 26px;
+  border-color: var(--line-strong);
+  color: var(--fg3);
+}
+
+.ed-btn.icon-only.peer-rm-btn .ico {
+  color: var(--fg3);
+}
+
+.ed-btn.icon-only.peer-rm-btn:not(:disabled):hover {
+  background: var(--red-soft);
+  border-color: var(--red);
+  color: var(--red);
+}
+
+.ed-btn.icon-only.peer-rm-btn:not(:disabled):hover .ico {
+  color: var(--red);
+}
+
+/* ── SharePage & TrayApp: Compact Wrap Audio Target Pills (>=5 options) ── */
+.sec-row.audio-row-wrap {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.arch-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.arch-pill-btn {
+  height: 24px;
+  min-width: 34px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--seg-bg);
+  color: var(--fg2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.arch-pill-btn:hover {
+  color: var(--fg);
+  border-color: var(--ctrl-border-strong);
+}
+
+.arch-pill-btn.active {
+  background: var(--lime);
+  border-color: var(--lime);
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.arch-pills.compact {
+  justify-content: flex-start;
+  gap: 4px;
+}
+
+.arch-pills.compact .arch-pill-btn {
+  height: 22px;
+  min-width: 32px;
+  padding: 0 8px;
+  font-size: 10.5px;
+}
+
+.tray-audio.stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+}
+
+.tray-audio-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tray-audio-head .tray-s {
+  margin-top: 0;
+  text-align: right;
+}
+
+/* ── macOS & Responsive Breakpoints ── */
+.os-macos .topo-chip,
+.os-macos .arch-pill-btn {
+  transition: none;
+}
+
+@media (max-width: 720px) {
+  .topo-multi {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .topo-strip {
+    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+    gap: 6px;
+  }
+
+  .ed-input.add-peer-in {
+    width: 132px;
+  }
+
+  .ed-input.add-peer-in.with-port {
+    width: 118px;
+  }
+}
+
+@media (min-width: 1040px) {
+  .topo-strip {
+    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+    gap: 10px;
+  }
+
+  .ed-input.add-peer-in {
+    width: 186px;
+  }
+
+  .ed-input.add-peer-in.with-port {
+    width: 168px;
+  }
+}

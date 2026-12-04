@@ -22,6 +22,7 @@ pub mod serve;
 use crate::cable::Cable;
 use crate::hub::Hub;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -305,6 +306,8 @@ pub fn descriptor(m: &Manifest) -> Vec<u8> {
 #[derive(Clone, Debug)]
 pub struct SessInfo {
     pub sid: u64,
+    /// 对端持久化节点 ID（多机按 node_id 维护独立文件连接）。
+    pub node_id: String,
     /// 本机是主会话的客户端：文件连接由本机拨。
     pub client: bool,
     /// 对方地址（客户端 = 拨的地址 = 对方 IP:端口；经线时是本机的桥）。
@@ -331,10 +334,26 @@ struct Link {
     used: Instant,
 }
 
+impl Default for Link {
+    fn default() -> Self {
+        Self {
+            sess: None,
+            sess_lost: None,
+            peer_id: 0,
+            conn: None,
+            want: false,
+            asked: None,
+            fails: 0,
+            used: Instant::now(),
+        }
+    }
+}
+
 pub struct Files {
     pub hub: Arc<Hub>,
     pub cable: Option<Arc<Cable>>,
-    link: Mutex<Link>,
+    /// 按对端 `node_id` 索引的文件连接表（锁序：只许 `fetch` → `links`）。
+    links: Mutex<HashMap<String, Link>>,
     link_cv: Condvar,
     next_conn: AtomicU64,
     pub serve: serve::Table,
@@ -357,7 +376,7 @@ pub fn start(hub: Arc<Hub>, cable: Option<Arc<Cable>>) {
     let f = Arc::new(Files {
         hub,
         cable,
-        link: Mutex::new(Link { sess: None, sess_lost: None, peer_id: 0, conn: None, want: false, asked: None, fails: 0, used: Instant::now() }),
+        links: Mutex::new(HashMap::new()),
         link_cv: Condvar::new(),
         next_conn: AtomicU64::new(1),
         serve: serve::Table::default(),
@@ -400,24 +419,26 @@ pub fn scan_async(g: u64, paths: Vec<std::path::PathBuf>) {
     });
 }
 
-/// 对方复制了文件：在工作线程里拉完整清单，结果经 ToDesktop::FilesReady 回 desktop。
-pub fn list_async(s: Summary, g: u64, ver: u64) {
+/// 对方复制了文件：在工作线程里向 `from_id` 拉完整清单，结果经 ToDesktop::FilesReady 回 desktop。
+pub fn list_async(from_id: String, from_name: String, s: Summary, g: u64, ver: u64) {
     let Some(f) = get() else { return };
     let me = f.clone();
     spawn("files-list", move || {
-        let r = me.fetch.get_list(&s);
+        let r = me.fetch.get_list(&from_id, &s);
         if let Err(e) = &r {
-            crate::log!("文件：拉对方的清单失败：{e}");
+            crate::log!("文件：拉对端 {from_id} 的清单失败：{e}");
         }
-        me.hub.to_desktop(crate::hub::ToDesktop::FilesReady { g, ver, r });
+        me.hub.to_desktop(crate::hub::ToDesktop::FilesReady { from_id, from_name, g, ver, r });
     });
 }
 
 /// 主会话建立（net::install）。
 pub fn session_up(s: SessInfo) {
     let Some(f) = get() else { return };
+    let node_id = s.node_id.clone();
     let restarted = {
-        let mut l = lock(&f.link);
+        let mut links = lock(&f.links);
+        let l = links.entry(node_id.clone()).or_default();
         let restarted = l.peer_id != 0 && s.peer_id != 0 && l.peer_id != s.peer_id;
         l.peer_id = s.peer_id;
         l.sess = Some(s);
@@ -427,47 +448,48 @@ pub fn session_up(s: SessInfo) {
         restarted
     };
     if restarted {
-        crate::log!("文件：对方重启了，作废它之前的清单");
-        f.close_conn("对方重启");
-        f.fetch.peer_restarted();
-        f.serve.peer_restarted();
-        ole::peer_restarted();
+        crate::log!("文件：对端 {node_id} 重启了，作废它之前的清单");
+        f.close_conn(&node_id, "对方重启");
+        f.fetch.peer_restarted(&node_id);
+        ole::peer_restarted(&node_id);
     }
     f.link_cv.notify_all();
 }
 
 /// 主会话结束（net::end_session）。文件连接先不关：换通道时主会话会很快重建。
-pub fn session_down(sid: u64) {
+pub fn session_down(node_id: &str, sid: u64) {
     let Some(f) = get() else { return };
-    let mut l = lock(&f.link);
-    if l.sess.as_ref().is_some_and(|s| s.sid == sid) {
-        l.sess = None;
-        l.sess_lost = Some(Instant::now());
+    let mut links = lock(&f.links);
+    if let Some(l) = links.get_mut(node_id) {
+        if l.sess.as_ref().is_some_and(|s| s.sid == sid) {
+            l.sess = None;
+            l.sess_lost = Some(Instant::now());
+        }
     }
-    drop(l);
+    drop(links);
     f.link_cv.notify_all();
 }
 
 /// 对方请本机拨文件连接（Msg::FileDial）。
-pub fn dial_asked(sid: u64) {
+pub fn dial_asked(node_id: &str, sid: u64) {
     let Some(f) = get() else { return };
-    let mut l = lock(&f.link);
-    if l.sess.as_ref().is_some_and(|s| s.sid == sid && s.client) {
-        l.want = true;
-        l.used = Instant::now();
+    let mut links = lock(&f.links);
+    if let Some(l) = links.get_mut(node_id) {
+        if l.sess.as_ref().is_some_and(|s| s.sid == sid && s.client) {
+            l.want = true;
+            l.used = Instant::now();
+        }
     }
-    drop(l);
+    drop(links);
     f.link_cv.notify_all();
 }
 
-/// listener 收到 KMLF：文件连接的服务端（本线程里做握手，认证后另起读写线程）。
+/// listener 收到 KMLF：文件连接的服务端（在 Hello 里按 `(peer_id, ticket)` 匹配对应主会话）。
 pub fn accept(stream: TcpStream, magic: [u8; 4]) {
     let Some(f) = get() else { return };
     let peer = stream.peer_addr().ok();
     let via_cable = peer.is_some_and(|p| f.cable.as_ref().is_some_and(|c| c.owns(p)));
-    let sess = lock(&f.link).sess.clone();
-    let Some(sess) = sess else { return };
-    match conn::Conn::handshake(f.clone(), stream, false, Some(magic), &sess, via_cable) {
+    match conn::Conn::handshake_server(f.clone(), stream, magic, via_cable) {
         Ok(c) => f.install(c),
         Err(e) => crate::log!("文件：来自 {} 的文件连接没建成：{e}", peer.map(|p| p.to_string()).unwrap_or_default()),
     }
@@ -478,9 +500,20 @@ impl Files {
         self.next_conn.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// 当前文件连接（没有就 None，并请拨号线程去建）。
-    pub fn conn(&self) -> Option<Arc<conn::Conn>> {
-        let mut l = lock(&self.link);
+    /// 服务端握手：在所有活跃主会话中按 `(peer_id, ticket)` 查出对应的 `SessInfo`（含 `node_id`）。
+    pub fn find_sess_by_ticket(&self, peer_id: u64, ticket: &[u8; 32]) -> Option<SessInfo> {
+        let links = lock(&self.links);
+        links
+            .values()
+            .filter_map(|l| l.sess.as_ref())
+            .find(|s| s.peer_id == peer_id && &s.ticket == ticket)
+            .cloned()
+    }
+
+    /// 指定对端的文件连接（没有就 None，并请拨号线程去建）。
+    pub fn conn(&self, node_id: &str) -> Option<Arc<conn::Conn>> {
+        let mut links = lock(&self.links);
+        let l = links.get_mut(node_id)?;
         l.used = Instant::now();
         if let Some(c) = l.conn.as_ref().filter(|c| c.alive()) {
             return Some(c.clone());
@@ -488,40 +521,39 @@ impl Files {
         l.conn = None;
         if !l.want {
             l.want = true;
-            drop(l);
+            drop(links);
             self.link_cv.notify_all();
         }
         None
     }
 
-    /// 当前文件连接（只看，不请拨号线程去建）。
-    pub fn current_conn(&self) -> Option<Arc<conn::Conn>> {
-        lock(&self.link).conn.clone().filter(|c| c.alive())
+    /// 指定对端当前文件连接（只看，不请拨号线程去建）。
+    pub fn current_conn(&self, node_id: &str) -> Option<Arc<conn::Conn>> {
+        lock(&self.links).get(node_id).and_then(|l| l.conn.clone()).filter(|c| c.alive())
     }
 
-    /// 文件连接现在走线吗（没有连接时看线通不通）。
-    pub fn via_cable(&self) -> bool {
-        match lock(&self.link).conn.as_ref().filter(|c| c.alive()) {
+    /// 指定对端的文件连接现在走线吗（没有文件连接时看主会话是否走线）。
+    pub fn via_cable(&self, node_id: &str) -> bool {
+        let links = lock(&self.links);
+        let Some(l) = links.get(node_id) else { return false };
+        match l.conn.as_ref().filter(|c| c.alive()) {
             Some(c) => c.cable,
-            None => self.cable.as_ref().is_some_and(|c| c.ready()),
+            None => l.sess.as_ref().is_some_and(|s| s.cable) && self.cable.as_ref().is_some_and(|c| c.ready()),
         }
     }
 
-    /// 对方的 instance id（没连过 = 0）。
-    pub fn peer_id(&self) -> u64 {
-        lock(&self.link).peer_id
-    }
-
     fn install(&self, c: Arc<conn::Conn>) {
+        let node_id = c.node_id.clone();
         let mut old = None;
         // 换上新连接和作废旧连接的在途请求在 fetch 锁内一起做：新连接上发出的请求不会被误作废
         self.fetch.on_conn_change(
+            &node_id,
             || {
-                let mut l = lock(&self.link);
+                let mut links = lock(&self.links);
+                let l = links.entry(node_id.clone()).or_default();
                 l.want = false;
                 l.fails = 0;
                 l.used = Instant::now();
-                // 下次断了马上请对方拨（“2 秒内只请一次”只管等的时候别反复请）
                 l.asked = None;
                 old = l.conn.replace(c.clone());
                 true
@@ -532,18 +564,18 @@ impl Files {
             o.close();
             self.serve.conn_lost(o.id);
         }
-        crate::log!("文件：文件连接已建立（{}）", if c.cable { "经 USB 线" } else { "局域网" });
+        crate::log!("文件：对端 {node_id} 文件连接已建立（{}）", if c.cable { "经 USB 线" } else { "局域网" });
         self.link_cv.notify_all();
     }
 
     /// 文件连接断了（conn 的读写线程发现）。
-    pub fn conn_lost(&self, id: u64, why: &str) {
+    pub fn conn_lost(&self, node_id: &str, id: u64, why: &str) {
         let mut was = false;
-        // 在 fetch 锁内看：是当前连接，或当前没有连接（已被 conn() / 拨号线程当死连接清掉）→ 在途请求都属于死连接，作废；
-        // 已经换上了新连接 → 不动（那些请求是新连接上的）
         self.fetch.on_conn_change(
+            node_id,
             || {
-                let mut l = lock(&self.link);
+                let mut links = lock(&self.links);
+                let Some(l) = links.get_mut(node_id) else { return false };
                 match l.conn.as_ref() {
                     Some(c) if c.id == id => {
                         l.conn = None;
@@ -558,94 +590,124 @@ impl Files {
         );
         self.serve.conn_lost(id);
         if was {
-            crate::log!("文件：文件连接断开（{why}）");
+            crate::log!("文件：对端 {node_id} 文件连接断开（{why}）");
         }
         self.link_cv.notify_all();
     }
 
-    fn close_conn(&self, why: &str) {
+    fn close_conn(&self, node_id: &str, why: &str) {
         let mut c = None;
         self.fetch.on_conn_change(
+            node_id,
             || {
-                c = lock(&self.link).conn.take();
+                c = lock(&self.links).get_mut(node_id).and_then(|l| l.conn.take());
                 c.is_some()
             },
             false,
         );
         if let Some(c) = c {
-            crate::log!("文件：关闭文件连接（{why}）");
+            crate::log!("文件：关闭对端 {node_id} 文件连接（{why}）");
             c.close();
             self.serve.conn_lost(c.id);
         }
     }
 
-    /// 拨号线程：有人要用、还没有连接时，本机是客户端就拨，是服务端就请对方拨。
+    fn close_all_conns(&self, why: &str) {
+        let ids: Vec<String> = lock(&self.links).keys().cloned().collect();
+        for id in ids {
+            self.close_conn(&id, why);
+        }
+    }
+
+    /// 拨号线程：遍历所有需要文件连接的对端，客户端直拨、服务端定向发 `Msg::FileDial`。
     fn run_dialer(self: Arc<Self>) {
         loop {
-            // 先问忙不忙再拿 link 锁（fetch 持自己的锁时会拿 link 锁：只许 fetch → link 这个顺序）
+            // 先问忙不忙再拿 links 锁（保持 fetch → links 锁序）
             let busy = self.fetch.busy() || self.serve.busy(IDLE_CLOSE);
-            let (sess, wait) = {
-                let mut l = lock(&self.link);
-                // 主会话断了太久 / 文件连接闲置太久：关掉
-                let orphan = l.sess.is_none() && l.sess_lost.is_some_and(|t| t.elapsed() > ORPHAN_AFTER);
-                let idle = l.conn.is_some() && l.used.elapsed() > IDLE_CLOSE && !busy;
-                if orphan || idle {
-                    drop(l);
-                    self.close_conn(if orphan { "主连接已断" } else { "闲置" });
-                    l = lock(&self.link);
+            let mut to_close: Vec<(String, &'static str)> = Vec::new();
+            let mut need_list: Vec<(SessInfo, Duration)> = Vec::new();
+            {
+                let mut links = lock(&self.links);
+                for (node_id, l) in links.iter_mut() {
+                    let orphan = l.sess.is_none() && l.sess_lost.is_some_and(|t| t.elapsed() > ORPHAN_AFTER);
+                    let idle = l.conn.is_some() && l.used.elapsed() > IDLE_CLOSE && !busy;
+                    if orphan {
+                        to_close.push((node_id.clone(), "主连接已断"));
+                        continue;
+                    }
+                    if idle {
+                        to_close.push((node_id.clone(), "闲置"));
+                        continue;
+                    }
+                    if l.conn.as_ref().is_some_and(|c| !c.alive()) {
+                        l.conn = None;
+                    }
+                    if l.want && l.conn.is_none() {
+                        if let Some(s) = l.sess.clone() {
+                            let backoff = Duration::from_millis((200u64 << l.fails.min(3)).min(1000));
+                            need_list.push((s, backoff));
+                        }
+                    }
                 }
-                if l.conn.as_ref().is_some_and(|c| !c.alive()) {
-                    l.conn = None;
-                }
-                let need = l.want && l.conn.is_none();
-                let sess = if need { l.sess.clone() } else { None };
-                let backoff = Duration::from_millis((200u64 << l.fails.min(3)).min(1000));
-                if sess.is_none() {
-                    let _ = self.link_cv.wait_timeout(l, Duration::from_secs(1));
+                if to_close.is_empty() && need_list.is_empty() {
+                    let _ = self.link_cv.wait_timeout(links, Duration::from_secs(1));
                     continue;
                 }
-                (sess, backoff)
-            };
-            let Some(s) = sess else { continue };
-            if s.client {
-                let cable_ready = self.cable.as_ref().and_then(|c| c.dial_bulk_addr());
-                let addr = match cable_ready {
-                    Some(a) => Some((a, true)),
-                    None if !s.cable => Some((s.peer, false)),
-                    // 主会话走线、线又不通了：等主会话在局域网上重建
-                    None => None,
-                };
-                let ok = match addr {
-                    Some((a, cable)) => match conn::Conn::dial(self.clone(), a, &s, cable) {
-                        Ok(c) => {
-                            self.install(c);
-                            true
+            }
+            for (node_id, why) in to_close {
+                self.close_conn(&node_id, why);
+            }
+            let mut min_sleep: Option<Duration> = None;
+            for (s, backoff) in need_list {
+                if s.client {
+                    // 仅当该对端的主会话本身走 USB 线时使用线缆大块通道，避免误连到另一台插线的机器
+                    let addr = if s.cable {
+                        self.cable.as_ref().and_then(|c| c.dial_bulk_addr()).map(|a| (a, true))
+                    } else {
+                        Some((s.peer, false))
+                    };
+                    let ok = match addr {
+                        Some((a, cable)) => match conn::Conn::dial(self.clone(), a, &s, cable) {
+                            Ok(c) => {
+                                self.install(c);
+                                true
+                            }
+                            Err(e) => {
+                                crate::log!("文件：拨对端 {} 文件连接 {a} 失败：{e}", s.node_id);
+                                false
+                            }
+                        },
+                        None => false,
+                    };
+                    if !ok {
+                        if let Some(l) = lock(&self.links).get_mut(&s.node_id) {
+                            l.fails = l.fails.saturating_add(1);
                         }
-                        Err(e) => {
-                            crate::log!("文件：拨文件连接 {a} 失败：{e}");
+                        min_sleep = Some(min_sleep.map_or(backoff, |m| m.min(backoff)));
+                    }
+                } else {
+                    let ask = {
+                        let mut links = lock(&self.links);
+                        if let Some(l) = links.get_mut(&s.node_id) {
+                            let due = l.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+                            if due {
+                                l.asked = Some(Instant::now());
+                            }
+                            due
+                        } else {
                             false
                         }
-                    },
-                    None => false,
-                };
-                if !ok {
-                    lock(&self.link).fails += 1;
-                    std::thread::sleep(wait);
-                }
-            } else {
-                let ask = {
-                    let mut l = lock(&self.link);
-                    let due = l.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
-                    if due {
-                        l.asked = Some(Instant::now());
+                    };
+                    if ask {
+                        self.hub.send_to(&s.node_id, crate::proto::Msg::FileDial);
                     }
-                    due
-                };
-                if ask {
-                    self.hub.send(crate::proto::Msg::FileDial);
+                    let d = Duration::from_millis(500);
+                    min_sleep = Some(min_sleep.map_or(d, |m| m.min(d)));
                 }
-                let l = lock(&self.link);
-                let _ = self.link_cv.wait_timeout(l, Duration::from_millis(500));
+            }
+            if let Some(d) = min_sleep {
+                let links = lock(&self.links);
+                let _ = self.link_cv.wait_timeout(links, d);
             }
         }
     }
@@ -657,7 +719,7 @@ pub fn shutdown(limit: Duration) {
     f.fetch.shutdown();
     prefetch::stop();
     ole::shutdown(limit);
-    f.close_conn("退出");
+    f.close_all_conns("退出");
 }
 
 #[cfg(test)]
