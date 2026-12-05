@@ -509,6 +509,8 @@ struct Config {
     num: u8,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     paused_peers: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    hidden_monitors: BTreeSet<String>,
     layout: LayoutCfg,
     input: InputCfg,
     clipboard: ClipCfg,
@@ -592,6 +594,7 @@ impl Default for Config {
             autostart: false,
             num: 0,
             paused_peers: BTreeSet::new(),
+            hidden_monitors: BTreeSet::new(),
             layout: LayoutCfg::default(),
             input: InputCfg::default(),
             clipboard: ClipCfg::default(),
@@ -1004,6 +1007,10 @@ pub fn lan_ips() -> Vec<String> {
     found.into_iter().map(|(ip, _)| ip.to_string()).collect()
 }
 
+fn monitor_key(l: i32, t: i32, r: i32, b: i32) -> String {
+    format!("{l},{t},{r},{b}")
+}
+
 fn fix_primary(ms: &mut [MonitorInfo]) {
     if ms.iter().filter(|m| m.primary).count() == 1 {
         return;
@@ -1036,6 +1043,8 @@ fn local_monitors() -> Vec<MonitorInfo> {
                     b: r.bottom,
                     dpi,
                     primary: mi.dwFlags & 1 != 0,
+                    key: monitor_key(r.left, r.top, r.right, r.bottom),
+                    hidden: false,
                 });
             }
         }
@@ -1048,7 +1057,16 @@ fn local_monitors() -> Vec<MonitorInfo> {
     v.retain(|m| m.r > m.l && m.b > m.t);
     v.sort_by_key(|m| (m.l, m.t));
     if v.is_empty() {
-        v.push(MonitorInfo { l: 0, t: 0, r: 1920, b: 1080, dpi: None, primary: true });
+        v.push(MonitorInfo {
+            l: 0,
+            t: 0,
+            r: 1920,
+            b: 1080,
+            dpi: None,
+            primary: true,
+            key: "0,0,1920,1080".into(),
+            hidden: false,
+        });
     }
     fix_primary(&mut v);
     v
@@ -1069,11 +1087,24 @@ struct CachedPeerEntry {
     name: String,
     monitors: Vec<PeerRect>,
     dpis: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hidden_monitors: Vec<PeerRect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hidden_dpis: Vec<u32>,
     last_addr: String,
 }
 
 fn placeholder_monitors() -> Vec<MonitorInfo> {
-    vec![MonitorInfo { l: 0, t: 0, r: 1920, b: 1080, dpi: None, primary: true }]
+    vec![MonitorInfo {
+        l: 0,
+        t: 0,
+        r: 1920,
+        b: 1080,
+        dpi: None,
+        primary: true,
+        key: "0,0,1920,1080".into(),
+        hidden: false,
+    }]
 }
 
 fn rects_to_monitors(rects: &[PeerRect], dpis: &[u32]) -> Vec<MonitorInfo> {
@@ -1088,12 +1119,71 @@ fn rects_to_monitors(rects: &[PeerRect], dpis: &[u32]) -> Vec<MonitorInfo> {
             b: r.b,
             dpi: dpis.get(i).copied().filter(|d| *d > 0),
             primary: false,
+            key: monitor_key(r.l, r.t, r.r, r.b),
+            hidden: false,
         })
         .collect();
     if !ms.is_empty() {
         fix_primary(&mut ms);
     }
     ms
+}
+
+fn rects_to_hidden_monitors(rects: &[PeerRect], dpis: &[u32]) -> Vec<MonitorInfo> {
+    rects
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.r > r.l && r.b > r.t)
+        .map(|(i, r)| MonitorInfo {
+            l: r.l,
+            t: r.t,
+            r: r.r,
+            b: r.b,
+            dpi: dpis.get(i).copied().filter(|d| *d > 0),
+            primary: false,
+            key: monitor_key(r.l, r.t, r.r, r.b),
+            hidden: true,
+        })
+        .collect()
+}
+
+fn split_local_monitor_infos(
+    all: Vec<MonitorInfo>,
+    hidden_keys: &BTreeSet<String>,
+) -> (Vec<MonitorInfo>, Vec<MonitorInfo>) {
+    let mut normalized: Vec<MonitorInfo> = all
+        .into_iter()
+        .map(|mut m| {
+            if m.key.is_empty() {
+                m.key = monitor_key(m.l, m.t, m.r, m.b);
+            }
+            m.hidden = false;
+            m
+        })
+        .collect();
+    if hidden_keys.is_empty() || normalized.len() <= 1 {
+        if !normalized.is_empty() {
+            fix_primary(&mut normalized);
+        }
+        return (normalized, Vec::new());
+    }
+    let mut active = Vec::with_capacity(normalized.len());
+    let mut hidden = Vec::new();
+    for mut m in normalized.clone() {
+        if hidden_keys.contains(&m.key) {
+            m.hidden = true;
+            hidden.push(m);
+        } else {
+            m.hidden = false;
+            active.push(m);
+        }
+    }
+    if active.is_empty() {
+        fix_primary(&mut normalized);
+        return (normalized, Vec::new());
+    }
+    fix_primary(&mut active);
+    (active, hidden)
 }
 
 fn load_peer_monitors_in(dir: &Path) -> Option<(String, Vec<MonitorInfo>)> {
@@ -1349,6 +1439,7 @@ fn resolve_offline_peers(
         addr: String,
         source: &'static str,
         monitors: Vec<MonitorInfo>,
+        hidden_monitors: Vec<MonitorInfo>,
         monitors_known: bool,
         pos: NodePos,
         num: u8,
@@ -1390,23 +1481,26 @@ fn resolve_offline_peers(
             used_cache_ids.insert(cid.clone());
         }
 
-        let (monitors, monitors_known, cached_name, last_addr) = if let Some((_, entry)) = matched {
-            let ms = rects_to_monitors(&entry.monitors, &entry.dpis);
-            let known = !ms.is_empty();
-            (
-                if known { ms } else { placeholder_monitors() },
-                known,
-                entry.name.trim().to_string(),
-                entry.last_addr.trim().to_string(),
-            )
-        } else if cfg.peers.len() == 1
-            && peers_cache.is_empty()
-            && let Some((ln, lms)) = legacy_peer
-        {
-            (lms.clone(), true, ln.trim().to_string(), String::new())
-        } else {
-            (placeholder_monitors(), false, String::new(), String::new())
-        };
+        let (monitors, hidden_monitors, monitors_known, cached_name, last_addr) =
+            if let Some((_, entry)) = matched {
+                let ms = rects_to_monitors(&entry.monitors, &entry.dpis);
+                let hms = rects_to_hidden_monitors(&entry.hidden_monitors, &entry.hidden_dpis);
+                let known = !ms.is_empty();
+                (
+                    if known { ms } else { placeholder_monitors() },
+                    hms,
+                    known,
+                    entry.name.trim().to_string(),
+                    entry.last_addr.trim().to_string(),
+                )
+            } else if cfg.peers.len() == 1
+                && peers_cache.is_empty()
+                && let Some((ln, lms)) = legacy_peer
+            {
+                (lms.clone(), Vec::new(), true, ln.trim().to_string(), String::new())
+            } else {
+                (placeholder_monitors(), Vec::new(), false, String::new(), String::new())
+            };
 
         raw.push(RawPeer {
             id,
@@ -1417,6 +1511,7 @@ fn resolve_offline_peers(
             addr: last_addr,
             source: "configured",
             monitors,
+            hidden_monitors,
             monitors_known,
             pos: NodePos::default(),
             num: 2,
@@ -1432,6 +1527,7 @@ fn resolve_offline_peers(
             continue;
         }
         let ms = rects_to_monitors(&entry.monitors, &entry.dpis);
+        let hms = rects_to_hidden_monitors(&entry.hidden_monitors, &entry.hidden_dpis);
         let known = !ms.is_empty();
         raw.push(RawPeer {
             id: cid.clone(),
@@ -1442,6 +1538,7 @@ fn resolve_offline_peers(
             addr: entry.last_addr.trim().to_string(),
             source: "discovered",
             monitors: if known { ms } else { placeholder_monitors() },
+            hidden_monitors: hms,
             monitors_known: known,
             pos: NodePos::default(),
             num: 2,
@@ -1542,7 +1639,9 @@ fn resolve_offline_peers(
                 supports_multi: false,
                 supports_upd: false,
                 monitors: r.monitors,
+                hidden_monitors: r.hidden_monitors,
                 monitors_known: r.monitors_known,
+                supports_monitor_shield: false,
                 pos: r.pos,
                 driving: false,
                 driven_by: false,
@@ -1593,7 +1692,8 @@ fn build_offline_snapshot_with_cfg(
 ) -> AppSnapshot {
     let peers_cache = load_peers_cache_in(dir);
     let legacy_peer = load_peer_monitors_in(dir);
-    let local_bounds = monitors_bounds(&local_mons);
+    let (active_local_mons, local_hidden_monitors) = split_local_monitor_infos(local_mons, &cfg.hidden_monitors);
+    let local_bounds = monitors_bounds(&active_local_mons);
     let resolved = resolve_offline_peers(&cfg, local_bounds, &peers_cache, &legacy_peer);
 
     let (peer_known, peer_name, peer_monitors, primary_id) = match resolved.primary_idx {
@@ -1714,7 +1814,8 @@ fn build_offline_snapshot_with_cfg(
         peer_num: resolved.peer_num,
         peer_config: cfg.peer.trim().into(),
         key: cfg.key,
-        local_monitors: local_mons,
+        local_monitors: active_local_mons,
+        local_hidden_monitors,
         peer_monitors,
         peer_known,
         layout,
@@ -1914,10 +2015,11 @@ fn handle_offline_cmd_in(
                 return CmdReply::err("排布方向无效");
             }
             let sc = sanitize_scale(scale);
-            let me = monitors_bounds(&local_mons);
             let peers_cache = load_peers_cache_in(dir);
             let legacy_peer = load_peer_monitors_in(dir);
             let cfg = update_config_in(dir, use_lock, |c| {
+                let (active_local, _) = split_local_monitor_infos(local_mons.clone(), &c.hidden_monitors);
+                let me = monitors_bounds(&active_local);
                 let resolved = resolve_offline_peers(c, me, &peers_cache, &legacy_peer);
                 let pb = resolved
                     .primary_idx
@@ -1955,10 +2057,11 @@ fn handle_offline_cmd_in(
             if sanitized.is_empty() {
                 return CmdReply::err("排布节点为空");
             }
-            let me = monitors_bounds(&local_mons);
             let peers_cache = load_peers_cache_in(dir);
             let legacy_peer = load_peer_monitors_in(dir);
             let cfg = update_config_in(dir, use_lock, |c| {
+                let (active_local, _) = split_local_monitor_infos(local_mons.clone(), &c.hidden_monitors);
+                let me = monitors_bounds(&active_local);
                 if !sanitized.contains_key(&c.node_id) {
                     let prev_local = c.canvas.nodes.get(&c.node_id).copied().map(sanitize_pos).unwrap_or_default();
                     sanitized.insert(c.node_id.clone(), prev_local);
@@ -1980,10 +2083,11 @@ fn handle_offline_cmd_in(
             }
             let pos = sanitize_pos(NodePos { x, y, scale });
             let id_owned = id_trim.to_string();
-            let me = monitors_bounds(&local_mons);
             let peers_cache = load_peers_cache_in(dir);
             let legacy_peer = load_peer_monitors_in(dir);
             let cfg = update_config_in(dir, use_lock, |c| {
+                let (active_local, _) = split_local_monitor_infos(local_mons.clone(), &c.hidden_monitors);
+                let me = monitors_bounds(&active_local);
                 c.canvas.nodes.entry(c.node_id.clone()).or_default();
                 let changed = c.canvas.nodes.get(&id_owned).is_none_or(|old| !pos_eq(*old, pos));
                 if changed {
@@ -2325,6 +2429,56 @@ fn handle_offline_cmd_in(
             });
             CmdReply::ok(snap_from(cfg))
         }
+        UiCmd::SetMonitorHidden { node_id, key, hidden } => {
+            let key_trim = key.trim();
+            if key_trim.is_empty() {
+                return CmdReply::err("缺少屏幕标识");
+            }
+            let target_id = node_id.trim();
+            let mut err_msg: Option<&'static str> = None;
+            let cfg = update_config_in(dir, use_lock, |c| {
+                if !target_id.is_empty() && target_id != c.node_id {
+                    err_msg = Some("对方未在线，无法修改其屏幕屏蔽状态");
+                    return;
+                }
+                let all_keys: Vec<String> = local_mons
+                    .iter()
+                    .map(|m| {
+                        if m.key.is_empty() {
+                            monitor_key(m.l, m.t, m.r, m.b)
+                        } else {
+                            m.key.clone()
+                        }
+                    })
+                    .collect();
+                if hidden {
+                    if !all_keys.iter().any(|k| k == key_trim) {
+                        err_msg = Some("未找到对应屏幕");
+                        return;
+                    }
+                    let mut next = c.hidden_monitors.clone();
+                    next.insert(key_trim.to_string());
+                    let active_after = all_keys.iter().filter(|k| !next.contains(*k)).count();
+                    if active_after == 0 {
+                        err_msg = Some("至少需要保留 1 块活跃屏幕");
+                        return;
+                    }
+                    c.hidden_monitors = next;
+                } else {
+                    c.hidden_monitors.remove(key_trim);
+                }
+            });
+            if let Some(msg) = err_msg {
+                return CmdReply::err(msg);
+            }
+            CmdReply::ok(snap_from(cfg))
+        }
+        UiCmd::RestoreAllMonitors => {
+            let cfg = update_config_in(dir, use_lock, |c| {
+                c.hidden_monitors.clear();
+            });
+            CmdReply::ok(snap_from(cfg))
+        }
         UiCmd::SetKey { key } => {
             let k: String = key.chars().filter(|c| !c.is_whitespace()).collect();
             if !parse_key_ok(&k) {
@@ -2424,8 +2578,26 @@ mod tests {
 
         // 离线排布 offset 钳制与多屏外接框
         let me = monitors_bounds(&[
-            MonitorInfo { l: -1920, t: 0, r: 0, b: 1080, dpi: Some(96), primary: false },
-            MonitorInfo { l: 0, t: 0, r: 2560, b: 1440, dpi: Some(144), primary: true },
+            MonitorInfo {
+                l: -1920,
+                t: 0,
+                r: 0,
+                b: 1080,
+                dpi: Some(96),
+                primary: false,
+                key: "-1920,0,0,1080".into(),
+                hidden: false,
+            },
+            MonitorInfo {
+                l: 0,
+                t: 0,
+                r: 2560,
+                b: 1440,
+                dpi: Some(144),
+                primary: true,
+                key: "0,0,2560,1440".into(),
+                hidden: false,
+            },
         ]);
         assert_eq!(me, (-1920, 0, 2560, 1440));
         assert_eq!(clamp_offset_in(me, "left", 1920.0, 1080.0, 99999), 1439);
@@ -2457,7 +2629,16 @@ mod tests {
     }
 
     fn test_local_monitors() -> Vec<MonitorInfo> {
-        vec![MonitorInfo { l: 0, t: 0, r: 2560, b: 1440, dpi: Some(144), primary: true }]
+        vec![MonitorInfo {
+            l: 0,
+            t: 0,
+            r: 2560,
+            b: 1440,
+            dpi: Some(144),
+            primary: true,
+            key: "0,0,2560,1440".into(),
+            hidden: false,
+        }]
     }
 
     fn test_ips() -> Vec<String> {
@@ -2589,6 +2770,8 @@ key = "{key}"
                 name: "LeftMac".into(),
                 monitors: vec![PeerRect { l: 0, t: 0, r: 1920, b: 1080 }],
                 dpis: vec![192],
+                hidden_monitors: Vec::new(),
+                hidden_dpis: Vec::new(),
                 last_addr: "192.168.1.20:47900".into(),
             },
         );
@@ -2598,6 +2781,8 @@ key = "{key}"
                 name: "RightWin".into(),
                 monitors: vec![PeerRect { l: 0, t: 0, r: 3840, b: 2160 }],
                 dpis: vec![144],
+                hidden_monitors: Vec::new(),
+                hidden_dpis: Vec::new(),
                 last_addr: "192.168.1.30:47900".into(),
             },
         );
@@ -2746,5 +2931,85 @@ key = "{key}"
         });
         assert!(forget_res.ok);
         assert!(!forget_res.snapshot.unwrap().disconnected_peers.iter().any(|d| d.id == "cccccccccccccccc"));
+    }
+
+    #[test]
+    fn offline_monitor_shield_primary_promotion_and_restore_all() {
+        let dir = TempDir::new("mon-shield");
+        let key = "12".repeat(32);
+        std::fs::write(
+            dir.0.join("config.toml"),
+            format!(
+                r#"node_id = "1111111111111111"
+name = "GEJUNJIE"
+port = 47900
+key = "{key}"
+"#
+            ),
+        )
+        .unwrap();
+
+        let dual_mons = vec![
+            MonitorInfo {
+                l: -546,
+                t: -2160,
+                r: 3294,
+                b: 0,
+                dpi: Some(144),
+                primary: false,
+                key: "-546,-2160,3294,0".into(),
+                hidden: false,
+            },
+            MonitorInfo {
+                l: 0,
+                t: 0,
+                r: 2560,
+                b: 1600,
+                dpi: Some(192),
+                primary: true,
+                key: "0,0,2560,1600".into(),
+                hidden: false,
+            },
+        ];
+        let run = |cmd: UiCmd| {
+            handle_offline_cmd_in(&dir.0, false, cmd, dual_mons.clone(), test_ips(), false, false)
+        };
+
+        // 屏蔽系统主屏：剩余副屏自动顶替 primary
+        let r1 = run(UiCmd::SetMonitorHidden {
+            node_id: String::new(),
+            key: "0,0,2560,1600".into(),
+            hidden: true,
+        });
+        assert!(r1.ok);
+        let s1 = r1.snapshot.unwrap();
+        assert_eq!(s1.local_monitors.len(), 1);
+        assert_eq!(s1.local_monitors[0].key, "-546,-2160,3294,0");
+        assert!(s1.local_monitors[0].primary);
+        assert_eq!(s1.local_hidden_monitors.len(), 1);
+        assert!(s1.local_hidden_monitors[0].hidden);
+
+        // 拒绝屏蔽最后一块活跃屏
+        let r_last = run(UiCmd::SetMonitorHidden {
+            node_id: "1111111111111111".into(),
+            key: "-546,-2160,3294,0".into(),
+            hidden: true,
+        });
+        assert!(!r_last.ok);
+
+        // 离线时拒绝修改远端设备屏幕屏蔽状态
+        let r_remote = run(UiCmd::SetMonitorHidden {
+            node_id: "2222222222222222".into(),
+            key: "0,0,1920,1080".into(),
+            hidden: true,
+        });
+        assert!(!r_remote.ok);
+
+        // 全部恢复
+        let r_all = run(UiCmd::RestoreAllMonitors);
+        assert!(r_all.ok);
+        let s_all = r_all.snapshot.unwrap();
+        assert_eq!(s_all.local_monitors.len(), 2);
+        assert!(s_all.local_hidden_monitors.is_empty());
     }
 }

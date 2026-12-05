@@ -501,6 +501,8 @@ pub struct Kvm {
     /// 本机物理鼠标解除 remote_guard 用的累计位移和最后一次时间
     phys_claim_acc: i64,
     phys_claim_at: Option<u32>,
+    /// 本机是否屏蔽了至少一块物理显示器（用于防回弹/拖动时阻止光标漏入虚空屏）
+    has_shielded_monitors: bool,
 }
 
 impl Kvm {
@@ -568,6 +570,7 @@ impl Kvm {
             inj_move_at: None,
             phys_claim_acc: 0,
             phys_claim_at: None,
+            has_shielded_monitors: !cfg.hidden_monitors.is_empty(),
         };
         k.apply_config(cfg);
         k
@@ -675,6 +678,7 @@ impl Kvm {
         self.follow = cfg.input.kbd_follow;
         self.mouse_on = cfg.share.mouse;
         self.kbd_on = cfg.share.keyboard;
+        self.has_shielded_monitors = !cfg.hidden_monitors.is_empty();
     }
 
     /// 键盘跟随最后在用的鼠标：键盘开着，且开了跟随或者鼠标关着（鼠标过不去，键盘只能靠跟随过去）。
@@ -1108,13 +1112,25 @@ impl Kvm {
         sides.sort_by(|a, b| b.1.cmp(&a.1));
 
         self.refuse_why = "";
+        let mut clamp_shielded = false;
         for &(side, outward) in &sides {
             if self.try_cross_side(p, side, outward, time, out) {
                 self.refused = "";
                 return true;
             }
+            if self.has_shielded_monitors
+                && self.mine.contains(c)
+                && !self.mine.contains(pt)
+                && matches!(self.refuse_why, "刚回到本机，先离开这条边再过去" | "鼠标键按着（拖动中）")
+            {
+                clamp_shielded = true;
+            }
         }
         self.refused = self.refuse_why;
+        if clamp_shielded {
+            out.push(Action::SetCursor(p));
+            return true;
+        }
         false
     }
 
@@ -2712,8 +2728,14 @@ pub fn run(hub: Arc<Hub>, rx: Receiver<ToInput>) {
     }
 
     let cfg = hub.cfg();
-    let mine = crate::sys::monitors();
-    crate::log!("本机显示器：{:?}", mine.monitors);
+    let (raw_desk, raw_dpis) = crate::sys::monitors_dpi();
+    let (mine, _, hidden_mons, _) =
+        crate::config::split_monitors_by_hidden(&raw_desk.monitors, &raw_dpis, &cfg.hidden_monitors);
+    if hidden_mons.is_empty() {
+        crate::log!("本机显示器：{:?}", mine.monitors);
+    } else {
+        crate::log!("本机活跃显示器：{:?}（已屏蔽 {} 块：{:?}）", mine.monitors, hidden_mons.len(), hidden_mons);
+    }
     // epoch 从时间起步，重启后也不会和上一次重复
     let epoch = (crate::config::now_ms() / 1000) as u32;
     ST.with(|s| *s.borrow_mut() = Some(Kvm::new(mine, &cfg, epoch, Box::new(probe_key))));
@@ -5113,5 +5135,43 @@ mod tests {
         t.t += 400;
         t.cross();
         assert_eq!(t.k.driving_target(), Some(PEER_B));
+    }
+
+    #[test]
+    fn shielded_phantom_monitor_crosses_directly_to_peer_above_and_clamps_during_disarm() {
+        // 真实复现场景：Win 笔记本 [0,0,2560,1600] 上方原本有虚空 4K 屏 [-546,-2160,3294,0]，
+        // 屏蔽后本机活跃桌面仅剩 [0,0,2560,1600]，Mac mini [0,0,1920,1080] 摆在正上方 (320, -1080)。
+        let mut cfg = base_cfg();
+        cfg.hidden_monitors.insert("-546,-2160,3294,0".into());
+        cfg.canvas.nodes.insert(LOCAL_ID.into(), NodePos { x: 0, y: 0, scale: 1.0 });
+        cfg.canvas.nodes.insert(PEER_B.into(), NodePos { x: 320, y: -1080, scale: 1.0 });
+        let active_laptop = Desk::new(vec![Rect::new(0, 0, 2560, 1600)]);
+        let mac_desk = Desk::new(vec![Rect::new(0, 0, 1920, 1080)]);
+        let mut t = T {
+            k: Kvm::new(active_laptop, &cfg, 1, Box::new(|_| false)),
+            held: Rc::new(RefCell::new([false; 256])),
+            probes: Rc::new(Cell::new(0)),
+            t: 1000,
+        };
+        t.msg(peer_up(PEER_B, mac_desk, crate::proto::CAPS));
+
+        // 1) 光标在笔记本上沿附近向上推入虚空屏区域 y=-12：必须吞掉并直接跨入上方 Mac mini！
+        let (v, out) = t.mouse_cur(MouseKind::Move, Point::new(1280, -12), Point::new(1280, 10), false);
+        assert_eq!(v, Verdict::Swallow);
+        assert_eq!(t.k.driving_target(), Some(PEER_B));
+        assert!(out.iter().any(|a| matches!(a, Action::SendTo { target, msg: Msg::Enter { y: 1079, .. } } if target == PEER_B)));
+
+        // 2) 从 Mac mini 下沿返回本机笔记本（落点在 (1280, 1)，且上边缘进入 disarm 防回弹窗口）
+        t.t += 100;
+        let _ = t.rel(0, 20);
+        assert!(!t.k.driving());
+
+        // 3) disarm 窗口内轻微上推 4px 到 y=-3（原本会滑进 Windows 虚空 4K 屏）：
+        //    因已屏蔽物理屏，必须把光标钳回 (1280, 0) 并吞掉事件，绝不漏入虚空屏！
+        t.t += 20;
+        let (v2, out2) = t.mouse_cur(MouseKind::Move, Point::new(1280, -3), Point::new(1280, 1), false);
+        assert_eq!(v2, Verdict::Swallow);
+        assert!(!t.k.driving());
+        assert_eq!(out2, vec![Action::SetCursor(Point::new(1280, 0))]);
     }
 }

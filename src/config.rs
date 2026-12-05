@@ -79,7 +79,46 @@ pub struct CachedPeer {
     pub name: String,
     pub monitors: Vec<Rect>,
     pub dpis: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_monitors: Vec<Rect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_dpis: Vec<u32>,
     pub last_addr: String,
+}
+
+/// 单块显示器的跨平台稳定几何键：`"l,t,r,b"`。
+pub fn monitor_key(r: Rect) -> String {
+    format!("{},{},{},{}", r.l, r.t, r.r, r.b)
+}
+
+/// 按本机 `hidden_monitors` 几何键集合将系统上报的全部显示器拆分为「活跃屏」与「已屏蔽屏」。
+/// 强制保底至少保留 1 块活跃屏：若所有物理显示器都命中屏蔽集（例如拔掉了唯一未屏蔽屏），自动全部按活跃处理。
+pub fn split_monitors_by_hidden(
+    monitors: &[Rect],
+    dpis: &[u32],
+    hidden_keys: &BTreeSet<String>,
+) -> (Desk, Vec<u32>, Vec<Rect>, Vec<u32>) {
+    if hidden_keys.is_empty() || monitors.len() <= 1 {
+        return (Desk::new(monitors.to_vec()), dpis.to_vec(), Vec::new(), Vec::new());
+    }
+    let mut act_r = Vec::with_capacity(monitors.len());
+    let mut act_d = Vec::with_capacity(dpis.len());
+    let mut hid_r = Vec::new();
+    let mut hid_d = Vec::new();
+    for (i, &r) in monitors.iter().enumerate() {
+        let d = dpis.get(i).copied().unwrap_or(96);
+        if hidden_keys.contains(&monitor_key(r)) {
+            hid_r.push(r);
+            hid_d.push(d);
+        } else {
+            act_r.push(r);
+            act_d.push(d);
+        }
+    }
+    if act_r.is_empty() {
+        return (Desk::new(monitors.to_vec()), dpis.to_vec(), Vec::new(), Vec::new());
+    }
+    (Desk::new(act_r), act_d, hid_r, hid_d)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +160,9 @@ pub struct Config {
     /// 手动断开的对端静音名单（阻止自动拨号、入站握手与 Gossip 自动重连）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_peers: Vec<BlockedPeer>,
+    /// 本机已屏蔽（隐藏）的显示器几何键集合（格式 `"l,t,r,b"`，不参与画布与跨屏边缘判定，至少保留 1 块活跃屏）。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden_monitors: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -448,6 +490,7 @@ impl Default for Config {
             paused_peers: BTreeSet::new(),
             paused_peer_revs: BTreeMap::new(),
             blocked_peers: Vec::new(),
+            hidden_monitors: BTreeSet::new(),
         }
     }
 }
@@ -1455,5 +1498,43 @@ peer = \"10.0.0.1\"
         d.set_peer_paused("11f2794bfa6d6b8b", "", false, 12346);
         assert!(!d.is_peer_paused("11f2794bfa6d6b8b", ""));
         assert_eq!(d.peer_pause_rev("11f2794bfa6d6b8b"), 12346);
+    }
+
+    #[test]
+    fn split_monitors_by_hidden_enforces_at_least_one_active() {
+        let m4k = Rect::new(-546, -2160, 3294, 0);
+        let mlap = Rect::new(0, 0, 2560, 1600);
+        let all = [m4k, mlap];
+        let dpis = [144, 192];
+
+        // 屏蔽 4K 副屏：只剩笔记本活跃屏
+        let mut hidden = BTreeSet::new();
+        hidden.insert(monitor_key(m4k));
+        let (act, act_d, hid, hid_d) = split_monitors_by_hidden(&all, &dpis, &hidden);
+        assert_eq!(act.monitors, vec![mlap]);
+        assert_eq!(act_d, vec![192]);
+        assert_eq!(hid, vec![m4k]);
+        assert_eq!(hid_d, vec![144]);
+
+        // 屏蔽主屏（笔记本）：允许，仅剩 4K 屏活跃
+        hidden.clear();
+        hidden.insert(monitor_key(mlap));
+        let (act2, act_d2, hid2, hid_d2) = split_monitors_by_hidden(&all, &dpis, &hidden);
+        assert_eq!(act2.monitors, vec![m4k]);
+        assert_eq!(act_d2, vec![144]);
+        assert_eq!(hid2, vec![mlap]);
+        assert_eq!(hid_d2, vec![192]);
+
+        // 若两块全命中屏蔽集：保底自动全部按活跃处理，绝不返回空桌面
+        hidden.insert(monitor_key(m4k));
+        let (act3, act_d3, hid3, hid_d3) = split_monitors_by_hidden(&all, &dpis, &hidden);
+        assert_eq!(act3.monitors, vec![m4k, mlap]);
+        assert_eq!(act_d3, vec![144, 192]);
+        assert!(hid3.is_empty() && hid_d3.is_empty());
+
+        // 单屏时即使命中也保底活跃
+        let (act4, _, hid4, _) = split_monitors_by_hidden(&[mlap], &[192], &hidden);
+        assert_eq!(act4.monitors, vec![mlap]);
+        assert!(hid4.is_empty());
     }
 }

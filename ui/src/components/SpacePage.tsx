@@ -14,8 +14,10 @@ import {
   getLocalId,
   getLocalPos,
   getPauseSummary,
+  monitorKey,
   nodeBounds,
   padNodeNum,
+  reflowCanvasForMonitorChange,
   resText,
   rescaleCanvasNode,
   sanitizeScale,
@@ -27,14 +29,17 @@ import {
 } from "../lib/geom";
 import {
   AudioIcon,
+  ChevronDownIcon,
   ClipIcon,
   CrossArrowsIcon,
+  EyeOffIcon,
   KbdIcon,
   MinusIcon,
   MouseIcon,
   PauseIcon,
   PencilIcon,
   PlusIcon,
+  RefreshIcon,
   UsbIcon,
 } from "../lib/icons";
 
@@ -50,6 +55,8 @@ interface SpaceNode {
   num: number;
   name: string;
   monitors: MonitorInfo[];
+  hiddenMonitors: MonitorInfo[];
+  canShieldMonitors: boolean;
   monitorsKnown: boolean;
   connected: boolean;
   paused: boolean;
@@ -57,6 +64,13 @@ interface SpaceNode {
   driving: boolean;
   drivenBy: boolean;
   pos: NodePos;
+}
+
+interface HiddenMonitorEntry {
+  node: SpaceNode;
+  mon: MonitorInfo;
+  key: string;
+  roleLabel: string;
 }
 
 interface DragState {
@@ -94,6 +108,9 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
 
   // 对方改名后需等对方写盘并回发 Hello，短暂乐观显示新名字避免闪烁回旧名
   const [pendingNames, setPendingNames] = useState<Record<string, { name: string; prev: string }>>({});
+  const [hoverHideKey, setHoverHideKey] = useState<string | null>(null);
+  const [hiddenExpanded, setHiddenExpanded] = useState(false);
+  const hiddenWrapRef = useRef<HTMLDivElement>(null);
 
   const localId = getLocalId(snap);
   const rawLocalPos = getLocalPos(snap);
@@ -106,6 +123,8 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
   useEffect(() => {
     setEditTargetId(null);
     setEditErr(false);
+    setHoverHideKey(null);
+    setHiddenExpanded(false);
     dragRef.current = null;
     setDrag(null);
   }, [resetSeq]);
@@ -173,6 +192,8 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
       num: snap.local_num,
       name: snap.local_name,
       monitors: snap.local_monitors,
+      hiddenMonitors: snap.local_hidden_monitors ?? [],
+      canShieldMonitors: true,
       monitorsKnown: true,
       connected: true,
       paused: Boolean(snap.paused),
@@ -187,6 +208,8 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
       num: p.num,
       name: pendingNames[p.id]?.name ?? p.name,
       monitors: p.monitors.length > 0 ? p.monitors : [{ l: 0, t: 0, r: 1920, b: 1080, dpi: null, primary: true }],
+      hiddenMonitors: p.hidden_monitors ?? [],
+      canShieldMonitors: Boolean(p.connected && p.supports_monitor_shield),
       monitorsKnown: p.monitors_known,
       connected: p.connected,
       paused: p.connected && Boolean(snap.paused || p.paused),
@@ -196,6 +219,46 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
       pos: optimisticNodes?.[p.id] ?? p.pos,
     })),
   ];
+
+  // 汇总本机 + 在线对端的全部已屏蔽显示器（供底沿收纳条展示与一键恢复）
+  const hiddenEntries: HiddenMonitorEntry[] = [];
+  for (const n of nodes) {
+    if (!n.isLocal && !n.connected) continue;
+    for (const hm of n.hiddenMonitors) {
+      const k = monitorKey(hm);
+      hiddenEntries.push({
+        node: n,
+        mon: hm,
+        key: k,
+        roleLabel: hm.l === 0 && hm.t === 0 ? "主屏" : "副屏",
+      });
+    }
+  }
+  const hiddenUniqueNames = Array.from(new Set(hiddenEntries.map((e) => e.node.name)));
+
+  useEffect(() => {
+    if (hiddenEntries.length < 2 && hiddenExpanded) {
+      setHiddenExpanded(false);
+    }
+  }, [hiddenEntries.length, hiddenExpanded]);
+
+  useEffect(() => {
+    if (!hiddenExpanded) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (hiddenWrapRef.current && !hiddenWrapRef.current.contains(e.target as Node)) {
+        setHiddenExpanded(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHiddenExpanded(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [hiddenExpanded]);
 
   const defaultSelectedId = rawPeers.find((p) => p.connected)?.id ?? rawPeers[0]?.id ?? localId;
   const effectiveSelectedId = selectedId && nodes.some((n) => n.id === selectedId) ? selectedId : defaultSelectedId;
@@ -415,6 +478,59 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
     applyScaleForSelected(1.0);
   };
 
+  const maybeReflowCanvasAfterMonitorChange = (updatedByNodeId: Map<string, MonitorInfo[]>) => {
+    if (updatedByNodeId.size === 0 || restCanvasNodes.length <= 1) return;
+    let working = restCanvasNodes;
+    let latestMap: Record<string, NodePos> | null = null;
+    for (const [tid, nextMons] of updatedByNodeId.entries()) {
+      if (nextMons.length === 0) continue;
+      latestMap = reflowCanvasForMonitorChange(working, tid, nextMons, localId);
+      working = working.map((n) => {
+        const np = latestMap![n.id];
+        const mons = n.id === tid ? nextMons : n.monitors;
+        return np ? { ...n, x: np.x, y: np.y, scale: np.scale, monitors: mons } : { ...n, monitors: mons };
+      });
+    }
+    if (!latestMap) return;
+    const changedIds = restCanvasNodes
+      .filter((n) => {
+        const next = latestMap![n.id];
+        return next && (Math.round(next.x) !== Math.round(n.x) || Math.round(next.y) !== Math.round(n.y));
+      })
+      .map((n) => n.id);
+    if (changedIds.length > 0) {
+      commitNodesUpdate(latestMap, changedIds.length === 1 ? changedIds[0] : undefined);
+    }
+  };
+
+  const handleToggleMonitorHidden = async (node: SpaceNode, mon: MonitorInfo, hidden: boolean) => {
+    if (!node.canShieldMonitors) return;
+    const key = monitorKey(mon);
+    if (hidden && node.monitors.length <= 1) return;
+    const r = await onCmd({ cmd: "set_monitor_hidden", node_id: node.id, key, hidden });
+    if (!r.ok) return;
+    const nextMons = hidden
+      ? node.monitors.filter((m) => monitorKey(m) !== key)
+      : [...node.monitors, { ...mon, hidden: false }];
+    if (nextMons.length > 0) {
+      maybeReflowCanvasAfterMonitorChange(new Map([[node.id, nextMons]]));
+    }
+  };
+
+  const handleRestoreAllMonitors = async () => {
+    if (hiddenEntries.length === 0) return;
+    const r = await onCmd({ cmd: "restore_all_monitors" });
+    setHiddenExpanded(false);
+    if (!r.ok) return;
+    const updates = new Map<string, MonitorInfo[]>();
+    for (const n of nodes) {
+      if ((n.isLocal || n.connected) && n.canShieldMonitors && n.hiddenMonitors.length > 0) {
+        updates.set(n.id, [...n.monitors, ...n.hiddenMonitors.map((m) => ({ ...m, hidden: false }))]);
+      }
+    }
+    maybeReflowCanvasAfterMonitorChange(updates);
+  };
+
   const beginEdit = (node: SpaceNode) => {
     if (!node.isLocal && !node.connected) return;
     setSelectedId(node.id);
@@ -601,6 +717,8 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
             const numStr = padNodeNum(node.num);
             const isSelected = node.id === selectedNode.id && (isMultiCanvas || selectedId === node.id);
             const canEdit = node.isLocal || node.connected;
+            const showShieldBtn = node.canShieldMonitors && node.monitors.length >= 2;
+            let subOrder = 1;
 
             return node.monitors.map((mon, idx) => {
               const worldL = activeX + (mon.l - nb.l) * sc;
@@ -615,6 +733,11 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
               };
               const box = toScreenRect(worldL, worldT, worldW, worldH, inset);
               const showMeta = idx === primaryIdx;
+              const subOrdinal = showMeta ? 1 : ++subOrder;
+              const subLabel = node.monitors.length === 2 ? "副屏" : `屏${subOrdinal}`;
+              const monKey = monitorKey(mon);
+              const monHoverId = `${node.id}:${monKey}`;
+              const isHidePreview = hoverHideKey === monHoverId;
               const compact = box.width < 126 || box.height < 70;
               const micro = box.width < 88 || box.height < 52;
 
@@ -631,6 +754,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                 isDraggingThis ? "dragging" : "",
                 node.driving ? "driving" : "",
                 node.drivenBy ? "driven" : "",
+                isHidePreview ? "hide-preview" : "",
                 compact ? "compact" : "",
                 micro ? "micro" : "",
               ]
@@ -639,7 +763,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
 
               return (
                 <div
-                  key={`${node.id}-${idx}`}
+                  key={`${node.id}-${monKey}`}
                   className={cls}
                   style={{ left: box.left, top: box.top, width: box.width, height: box.height }}
                   onClick={node.isLocal ? () => setSelectedId(node.id) : undefined}
@@ -649,38 +773,57 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                     <>
                       <div className="mon-top">
                         <span className="mon-num">{numStr}</span>
-                        {node.isLocal ? (
-                          <span className="mon-badge">本机</span>
-                        ) : isDraggingThis ? (
-                          <span className="mon-badge on">拖动中</span>
-                        ) : !node.connected ? (
-                          <span className="mon-badge off">离线</span>
-                        ) : node.paused ? (
-                          <span className="mon-badge pause">
-                            <span className="dot pause" />
-                            <span>{compact ? "暂停" : "已暂停"}</span>
-                          </span>
-                        ) : node.driving ? (
-                          <span className="mon-badge on">
-                            <span className="dot ink-dot" />
-                            <span>控制中</span>
-                          </span>
-                        ) : node.drivenBy ? (
-                          <span className="mon-badge on">
-                            <span className="dot ink-dot" />
-                            <span>操控中</span>
-                          </span>
-                        ) : node.viaUsb ? (
-                          <span className="mon-badge usb">
-                            <UsbIcon size={11} />
-                            <span>{compact ? "USB" : "USB 直连"}</span>
-                          </span>
-                        ) : (
-                          <span className="mon-badge on">
-                            <span className="dot ink-dot" />
-                            <span>{compact ? "在线" : "已连接"}</span>
-                          </span>
-                        )}
+                        <div className="mon-top-r">
+                          {node.isLocal ? (
+                            <span className="mon-badge">本机</span>
+                          ) : isDraggingThis ? (
+                            <span className="mon-badge on">拖动中</span>
+                          ) : !node.connected ? (
+                            <span className="mon-badge off">离线</span>
+                          ) : node.paused ? (
+                            <span className="mon-badge pause">
+                              <span className="dot pause" />
+                              <span>{compact ? "暂停" : "已暂停"}</span>
+                            </span>
+                          ) : node.driving ? (
+                            <span className="mon-badge on">
+                              <span className="dot ink-dot" />
+                              <span>控制中</span>
+                            </span>
+                          ) : node.drivenBy ? (
+                            <span className="mon-badge on">
+                              <span className="dot ink-dot" />
+                              <span>操控中</span>
+                            </span>
+                          ) : node.viaUsb ? (
+                            <span className="mon-badge usb">
+                              <UsbIcon size={11} />
+                              <span>{compact ? "USB" : "USB 直连"}</span>
+                            </span>
+                          ) : (
+                            <span className="mon-badge on">
+                              <span className="dot ink-dot" />
+                              <span>{compact ? "在线" : "已连接"}</span>
+                            </span>
+                          )}
+                          {showShieldBtn && (
+                            <button
+                              type="button"
+                              className="mon-hide-btn icon-only"
+                              title="屏蔽此屏"
+                              aria-label={`屏蔽 ${node.name} 主屏`}
+                              onMouseEnter={() => setHoverHideKey(monHoverId)}
+                              onMouseLeave={() => setHoverHideKey((cur) => (cur === monHoverId ? null : cur))}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setHoverHideKey(null);
+                                void handleToggleMonitorHidden(node, mon, true);
+                              }}
+                            >
+                              <EyeOffIcon size={10} />
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <div className="mon-bot">
                         {editTargetId === node.id ? (
@@ -735,19 +878,139 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                       </div>
                     </>
                   ) : (
-                    !micro && (
-                      <div className="mon-bot" style={{ marginTop: "auto" }}>
-                        <div className="mon-res">
-                          {resText(mon, !node.isLocal && !node.connected && node.monitorsKnown)}
-                        </div>
+                    <>
+                      <div className="mon-top">
+                        {!micro && (
+                          <span className="mon-sub-id">
+                            <span className="num">{numStr}</span>
+                            <span>·</span>
+                            <span>{subLabel}</span>
+                          </span>
+                        )}
+                        {showShieldBtn && (
+                          <button
+                            type="button"
+                            className={`mon-hide-btn ${compact ? "icon-only" : ""}`}
+                            title="屏蔽此屏"
+                            aria-label={`屏蔽 ${node.name} ${subLabel}`}
+                            onMouseEnter={() => setHoverHideKey(monHoverId)}
+                            onMouseLeave={() => setHoverHideKey((cur) => (cur === monHoverId ? null : cur))}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setHoverHideKey(null);
+                              void handleToggleMonitorHidden(node, mon, true);
+                            }}
+                          >
+                            <EyeOffIcon size={10} />
+                            {!compact && <span>屏蔽</span>}
+                          </button>
+                        )}
                       </div>
-                    )
+                      {!micro && (
+                        <div className="mon-bot" style={{ marginTop: "auto" }}>
+                          <div className="mon-res">
+                            {resText(mon, !node.isLocal && !node.connected && node.monitorsKnown)}
+                          </div>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               );
             });
           })}
         </div>
+
+        {/* 舞台底沿「已屏蔽」虚线轻收纳条（方案 A：0 屏蔽不占位，1 块一步恢复，≥2 块向上弹清单） */}
+        {hiddenEntries.length > 0 && (
+          <div className="hidden-bar-wrap" ref={hiddenWrapRef}>
+            {hiddenEntries.length >= 2 && hiddenExpanded && (
+              <div className="hidden-popover" role="region" aria-label="已屏蔽屏幕列表">
+                {hiddenEntries.map((item) => (
+                  <div key={`${item.node.id}-${item.key}`} className="hidden-pop-row">
+                    <div className="hidden-pop-l">
+                      <span className="hidden-dev">
+                        <span className="hidden-dev-num">{padNodeNum(item.node.num)}</span>
+                        <span className="hidden-dev-name">{item.node.name}</span>
+                      </span>
+                      <span className="hidden-role-chip">{item.roleLabel}</span>
+                      <span className="hidden-res">{resText(item.mon)}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="ed-btn restore-btn"
+                      disabled={!item.node.canShieldMonitors}
+                      onClick={() => void handleToggleMonitorHidden(item.node, item.mon, false)}
+                    >
+                      <RefreshIcon size={10} />
+                      <span>恢复</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="hidden-mon-bar">
+              {hiddenEntries.length === 1 ? (
+                <>
+                  <div className="hidden-bar-l">
+                    <span className="hidden-bar-ico">
+                      <EyeOffIcon size={12} />
+                    </span>
+                    <span className="hidden-tag">已屏蔽</span>
+                    <span className="hidden-dev">
+                      <span className="hidden-dev-num">{padNodeNum(hiddenEntries[0].node.num)}</span>
+                      <span className="hidden-dev-name">{hiddenEntries[0].node.name}</span>
+                    </span>
+                    <span className="hidden-sep" />
+                    <span className="hidden-res">{resText(hiddenEntries[0].mon)}</span>
+                  </div>
+                  <div className="hidden-bar-r">
+                    <button
+                      type="button"
+                      className="ed-btn restore-btn"
+                      disabled={!hiddenEntries[0].node.canShieldMonitors}
+                      onClick={() => void handleToggleMonitorHidden(hiddenEntries[0].node, hiddenEntries[0].mon, false)}
+                    >
+                      <RefreshIcon size={10} />
+                      <span>恢复</span>
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="hidden-bar-l">
+                    <span className="hidden-bar-ico">
+                      <EyeOffIcon size={12} />
+                    </span>
+                    <span className="hidden-tag">已屏蔽 {hiddenEntries.length} 块</span>
+                    <span className="hidden-dev">
+                      <span className="hidden-dev-name">{hiddenUniqueNames.join("、")}</span>
+                    </span>
+                  </div>
+                  <div className="hidden-bar-r">
+                    <button
+                      type="button"
+                      className={`ed-btn expand-btn ${hiddenExpanded ? "open" : ""}`}
+                      onClick={() => setHiddenExpanded((v) => !v)}
+                    >
+                      <span>{hiddenExpanded ? "收起" : "展开"}</span>
+                      <ChevronDownIcon size={10} />
+                    </button>
+                    <button
+                      type="button"
+                      className="ed-btn restore-btn"
+                      onClick={() => void handleRestoreAllMonitors()}
+                    >
+                      <RefreshIcon size={10} />
+                      <span>全部恢复</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
 
         <div className="stage-foot">
           <div className="stage-pos" title={`${selectedNode.name} ${footStatusText}`}>

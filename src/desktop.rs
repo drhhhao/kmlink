@@ -756,8 +756,11 @@ struct State {
     cfg_seen: Option<SystemTime>,
     cfg_bad: Option<SystemTime>,
     desk: Desk,
-    /// 本机各显示器的有效 DPI（和 desk.monitors 一一对应），随 Hello 发给对方。
+    /// 本机各活跃显示器的有效 DPI（和 desk.monitors 一一对应），随 Hello 发给对方。
     dpis: Vec<u32>,
+    /// 本机已屏蔽（隐藏）的显示器矩形与对应 DPI，随 Hello 发给对端展示与远程恢复。
+    hidden_monitors: Vec<crate::geom::Rect>,
+    hidden_dpis: Vec<u32>,
     /// 上次写进 status.json 的内容（t = 0；变了才写）。
     status_file: Option<StatusFile>,
     /// 上次写 status.json 失败了（连续失败只记一次日志）。
@@ -1043,6 +1046,13 @@ impl State {
             ToDesktop::Note(n) => self.note(&n),
             ToDesktop::KbdNote(ok) => self.kbd_note(ok),
             ToDesktop::Rename(name) => self.renamed_by_peer(&name),
+            ToDesktop::SetMonitorHidden { key, hidden, restore_all } => {
+                if let Err(e) = self.apply_local_monitor_hidden(&key, hidden, restore_all) {
+                    log!("对端请求调整本机屏幕屏蔽被拒绝：{e}");
+                } else {
+                    self.push_ipc_snapshot();
+                }
+            }
             ToDesktop::KbdTipGone => island::keyboard_gone(),
             ToDesktop::Update => {
                 self.refresh_tray();
@@ -1905,7 +1915,13 @@ impl State {
                             g.name = clean.clone();
                         }
                         let c = self.hub.cfg();
-                        self.hub.send(hello(&c, self.desk.clone(), self.dpis.clone()));
+                        self.hub.send(hello(
+                            &c,
+                            self.desk.clone(),
+                            self.dpis.clone(),
+                            self.hidden_monitors.clone(),
+                            self.hidden_dpis.clone(),
+                        ));
                         self.persist_cfg(&c, "IPC 保存本机名失败", |d| d.name = clean);
                     }
                     Ok(())
@@ -1941,7 +1957,13 @@ impl State {
                                 g.name = clean.clone();
                             }
                             let c = self.hub.cfg();
-                            self.hub.send(hello(&c, self.desk.clone(), self.dpis.clone()));
+                            self.hub.send(hello(
+                                &c,
+                                self.desk.clone(),
+                                self.dpis.clone(),
+                                self.hidden_monitors.clone(),
+                                self.hidden_dpis.clone(),
+                            ));
                             self.persist_cfg(&c, "IPC 保存本机名失败", |d| d.name = clean);
                         }
                         Ok(())
@@ -2448,6 +2470,8 @@ impl State {
                                 name: reconn_name,
                                 monitors: Vec::new(),
                                 dpis: Vec::new(),
+                                hidden_monitors: Vec::new(),
+                                hidden_dpis: Vec::new(),
                                 last_addr: reconn_dial.clone(),
                             },
                         );
@@ -2496,6 +2520,57 @@ impl State {
                     self.persist_cfg(&c, "IPC 清除断开记录失败", |d| {
                         d.blocked_peers = saved_blocked;
                     });
+                    Ok(())
+                }
+            }
+            UiCmd::SetMonitorHidden { node_id, key, hidden } => {
+                let target_id = node_id.trim();
+                let cur = self.hub.cfg();
+                if target_id.is_empty() || target_id == cur.node_id {
+                    self.apply_local_monitor_hidden(&key, hidden, false)
+                } else {
+                    let st = self.hub.status();
+                    match st.peers.get(target_id) {
+                        Some(p) if p.connected => {
+                            if p.caps & crate::proto::CAP_MONITOR_SHIELD == 0 {
+                                Err("对方版本过旧，不支持远程屏蔽屏幕".into())
+                            } else {
+                                log!(
+                                    "IPC：请求对端 {target_id} {}屏幕 {key}",
+                                    if hidden { "屏蔽" } else { "恢复" }
+                                );
+                                self.hub.send_to(
+                                    target_id,
+                                    Msg::SetMonitorHidden {
+                                        key: key.trim().to_string(),
+                                        hidden,
+                                        restore_all: false,
+                                    },
+                                );
+                                Ok(())
+                            }
+                        }
+                        _ => Err("未连接对方".into()),
+                    }
+                }
+            }
+            UiCmd::RestoreAllMonitors => {
+                if let Err(e) = self.apply_local_monitor_hidden("", false, true) {
+                    Err(e)
+                } else {
+                    let st = self.hub.status();
+                    for (pid, p) in &st.peers {
+                        if p.connected
+                            && !p.hidden_monitors.is_empty()
+                            && (p.caps & crate::proto::CAP_MONITOR_SHIELD) != 0
+                        {
+                            log!("IPC：请求对端 {pid} 恢复全部已屏蔽屏幕");
+                            self.hub.send_to(
+                                pid.clone(),
+                                Msg::SetMonitorHidden { key: String::new(), hidden: false, restore_all: true },
+                            );
+                        }
+                    }
                     Ok(())
                 }
             }
@@ -2912,21 +2987,88 @@ impl State {
         }
     }
 
+    fn apply_local_monitor_hidden(&mut self, key: &str, hidden: bool, restore_all: bool) -> Result<(), String> {
+        let (all_desk, all_dpis) = sys::monitors_dpi();
+        let cur = self.hub.cfg();
+        let mut next_hidden = cur.hidden_monitors.clone();
+        if restore_all {
+            if next_hidden.is_empty() {
+                return Ok(());
+            }
+            next_hidden.clear();
+        } else {
+            let k = key.trim();
+            if k.is_empty() {
+                return Err("缺少显示器标识".into());
+            }
+            if hidden {
+                let exists = all_desk.monitors.iter().any(|&r| config::monitor_key(r) == k);
+                if !exists {
+                    return Err("未找到该显示器".into());
+                }
+                let remaining = all_desk
+                    .monitors
+                    .iter()
+                    .filter(|&&r| {
+                        let mk = config::monitor_key(r);
+                        mk != k && !next_hidden.contains(&mk)
+                    })
+                    .count();
+                if remaining == 0 {
+                    return Err("至少保留 1 块活跃屏幕".into());
+                }
+                next_hidden.insert(k.to_string());
+            } else {
+                next_hidden.remove(k);
+            }
+        }
+        if next_hidden == cur.hidden_monitors {
+            return Ok(());
+        }
+        if let Ok(mut g) = self.hub.cfg.write() {
+            g.hidden_monitors = next_hidden.clone();
+        }
+        let c = self.hub.cfg();
+        let saved = next_hidden.clone();
+        self.persist_cfg(&c, "保存屏幕屏蔽配置失败", move |d| {
+            d.hidden_monitors = saved;
+        });
+        let (act_desk, act_dpis, hid_mons, hid_dpis) =
+            config::split_monitors_by_hidden(&all_desk.monitors, &all_dpis, &c.hidden_monitors);
+        self.desk = act_desk.clone();
+        self.dpis = act_dpis.clone();
+        self.hidden_monitors = hid_mons.clone();
+        self.hidden_dpis = hid_dpis.clone();
+        self.hub.to_input(ToInput::Config(Box::new(c.clone())));
+        self.hub.to_input(ToInput::LocalDesk(act_desk.clone()));
+        self.hub.send(hello(&c, act_desk, act_dpis, hid_mons, hid_dpis));
+        log!(
+            "本机屏幕屏蔽已更新：活跃 {} 块，已屏蔽 {} 块",
+            self.desk.monitors.len(),
+            self.hidden_monitors.len()
+        );
+        Ok(())
+    }
+
     fn display_changed(&mut self) {
-        let (d, dpis) = sys::monitors_dpi();
-        if d.is_empty() || (d == self.desk && dpis == self.dpis) {
+        let c = self.hub.cfg();
+        let (d, dpis, hid_mons, hid_dpis) = sys::active_monitors_dpi(&c.hidden_monitors);
+        if d.is_empty()
+            || (d == self.desk && dpis == self.dpis && hid_mons == self.hidden_monitors && hid_dpis == self.hidden_dpis)
+        {
             return;
         }
         if d != self.desk {
-            log!("显示器变化：{:?}", d.monitors);
+            log!("显示器变化：{:?}（已屏蔽 {} 块）", d.monitors, hid_mons.len());
             self.desk = d.clone();
             self.hub.to_input(ToInput::LocalDesk(d.clone()));
         } else {
-            log!("显示器缩放变化：{dpis:?}");
+            log!("显示器缩放或屏蔽列表变化：{dpis:?}");
         }
         self.dpis = dpis.clone();
-        let c = self.hub.cfg();
-        self.hub.send(hello(&c, d, dpis));
+        self.hidden_monitors = hid_mons.clone();
+        self.hidden_dpis = hid_dpis.clone();
+        self.hub.send(hello(&c, d, dpis, hid_mons, hid_dpis));
         self.push_ipc_snapshot();
     }
 
@@ -2993,8 +3135,24 @@ impl State {
         if c.peers != old.peers || c.peer != old.peer {
             self.hub.to_net(Out::WakeDialer);
         }
-        if c.name != old.name || c.port != old.port || c.num != old.num {
-            self.hub.send(hello(&c, self.desk.clone(), self.dpis.clone()));
+        if c.hidden_monitors != old.hidden_monitors {
+            let (d, dpis, hid_mons, hid_dpis) = sys::active_monitors_dpi(&c.hidden_monitors);
+            if !d.is_empty() {
+                self.desk = d.clone();
+                self.dpis = dpis.clone();
+                self.hidden_monitors = hid_mons.clone();
+                self.hidden_dpis = hid_dpis.clone();
+                self.hub.to_input(ToInput::LocalDesk(d.clone()));
+                self.hub.send(hello(&c, d, dpis, hid_mons, hid_dpis));
+            }
+        } else if c.name != old.name || c.port != old.port || c.num != old.num {
+            self.hub.send(hello(
+                &c,
+                self.desk.clone(),
+                self.dpis.clone(),
+                self.hidden_monitors.clone(),
+                self.hidden_dpis.clone(),
+            ));
         }
         if c.input.kbd_follow != old.input.kbd_follow {
             self.items.follow.set_checked(c.input.kbd_follow);
@@ -3007,7 +3165,13 @@ impl State {
     }
 }
 
-fn hello(c: &Config, d: Desk, dpis: Vec<u32>) -> Msg {
+fn hello(
+    c: &Config,
+    d: Desk,
+    dpis: Vec<u32>,
+    hidden_monitors: Vec<crate::geom::Rect>,
+    hidden_dpis: Vec<u32>,
+) -> Msg {
     Msg::Hello {
         ver: PROTO_VERSION,
         name: c.name.clone(),
@@ -3021,6 +3185,8 @@ fn hello(c: &Config, d: Desk, dpis: Vec<u32>) -> Msg {
         node_id: c.node_id.clone(),
         listen_port: c.port,
         lan_ips: crate::net::local_lan_ips(),
+        hidden_monitors,
+        hidden_dpis,
     }
 }
 
@@ -3272,7 +3438,7 @@ fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, show_settings: bool) {
     };
     let tray = build_tray(&items, &st);
 
-    let (desk, dpis) = sys::monitors_dpi();
+    let (desk, dpis, hidden_monitors, hidden_dpis) = sys::active_monitors_dpi(&cfg.hidden_monitors);
     let state = State {
         hub: hub.clone(),
         hwnd,
@@ -3292,6 +3458,8 @@ fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, show_settings: bool) {
         cfg_bad: None,
         desk,
         dpis,
+        hidden_monitors,
+        hidden_dpis,
         status_file: None,
         status_failed: false,
         shown: Some((st.connected, tip_text(&st))),

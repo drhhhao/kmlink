@@ -16,7 +16,8 @@ use crate::geom::{Desk, Layout, NodePos};
 use crate::hub::{Hub, Out, PeerRuntime, Piece, StreamRx, ToDesktop, ToInput};
 use crate::inject::Injector;
 use crate::proto::{
-    self, CAP_FILES, CAP_KBD, CAP_MULTI, CAP_PEER_PAUSE, CAP_SHARE, CAP_UPDATE, Frame, MAGIC, MAGIC_V1, MAX_PEERS, Msg,
+    self, CAP_FILES, CAP_KBD, CAP_MONITOR_SHIELD, CAP_MULTI, CAP_PEER_PAUSE, CAP_SHARE, CAP_UPDATE, Frame, MAGIC,
+    MAGIC_V1, MAX_PEERS, Msg,
     PeerGossip, PROTO_VERSION, UdpMsg,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError};
@@ -1025,7 +1026,7 @@ fn adopt_share(cur: &config::ShareCfg, mouse: bool, kbd: bool, rev: u64, my_id: 
 struct RxState {
     clip: ClipRx,
     clip_seen: u64,
-    desk: Option<(String, String, Desk, Vec<u32>, String)>,
+    desk: Option<(String, String, Desk, Vec<u32>, Vec<crate::geom::Rect>, Vec<u32>, String)>,
     desk_at: Option<Instant>,
     layout: Option<(Layout, u64)>,
     layout_at: Option<Instant>,
@@ -1157,7 +1158,7 @@ impl Net {
 
     fn hello(&self, cfg: &Config) -> Msg {
         let udp_port = self.udp.get().and_then(|u| u.local_addr().ok()).map(|a| a.port()).unwrap_or(cfg.port);
-        let (desk, dpis) = crate::sys::monitors_dpi();
+        let (desk, dpis, hidden_monitors, hidden_dpis) = crate::sys::active_monitors_dpi(&cfg.hidden_monitors);
         Msg::Hello {
             ver: PROTO_VERSION,
             name: cfg.name.clone(),
@@ -1171,6 +1172,8 @@ impl Net {
             node_id: cfg.node_id.clone(),
             listen_port: cfg.port,
             lan_ips: self.advertised_lan_ips(),
+            hidden_monitors,
+            hidden_dpis,
         }
     }
 
@@ -1628,7 +1631,21 @@ impl Net {
 
     fn handle(&self, sess: &Session, m: Msg, st: &mut RxState) {
         match m {
-            Msg::Hello { ver, name, monitors, udp_port, dpis, caps, num, app, listen_port, lan_ips, .. } => {
+            Msg::Hello {
+                ver,
+                name,
+                monitors,
+                udp_port,
+                dpis,
+                caps,
+                num,
+                app,
+                listen_port,
+                lan_ips,
+                hidden_monitors,
+                hidden_dpis,
+                ..
+            } => {
                 if ver != PROTO_VERSION {
                     crate::log!("对方协议版本 {ver} 与本机 {PROTO_VERSION} 不同");
                 }
@@ -1643,6 +1660,7 @@ impl Net {
                 *lock(&sess.peer_name) = name.clone();
                 let n_in = monitors.len();
                 let (monitors, dpis) = proto::sanitize_desk(monitors, dpis);
+                let (hidden_monitors, hidden_dpis) = proto::sanitize_desk(hidden_monitors, hidden_dpis);
                 if monitors.len() != n_in {
                     crate::log!("对方报来 {n_in} 块显示器，有效的 {} 块", monitors.len());
                 }
@@ -1661,7 +1679,15 @@ impl Net {
                     if caps & CAP_MULTI == 0 && lock(&self.sessions).len() <= 1 {
                         self.settle_num(num, sess.peer_id);
                     }
-                    st.desk = Some((sess.node_id.clone(), name.clone(), desk.clone(), dpis.clone(), dial_addr.clone()));
+                    st.desk = Some((
+                        sess.node_id.clone(),
+                        name.clone(),
+                        desk.clone(),
+                        dpis.clone(),
+                        hidden_monitors.clone(),
+                        hidden_dpis.clone(),
+                        dial_addr.clone(),
+                    ));
                 }
                 {
                     let mut u = lock(&sess.udp_peer);
@@ -1688,6 +1714,8 @@ impl Net {
                     app_version: app,
                     monitors,
                     dpis,
+                    hidden_monitors,
+                    hidden_dpis,
                     monitors_known: !desk.is_empty(),
                     client: sess.client,
                     last_error: if udp_down { ERR_UDP_DOWN.into() } else { String::new() },
@@ -1845,6 +1873,9 @@ impl Net {
             }
             Msg::FileDial => crate::files::dial_asked(&sess.node_id, sess.id),
             Msg::PeerPause { paused, rev } => self.apply_peer_pause(sess, paused, rev),
+            Msg::SetMonitorHidden { key, hidden, restore_all } => {
+                self.hub.to_desktop(ToDesktop::SetMonitorHidden { key, hidden, restore_all });
+            }
         }
     }
 
@@ -1954,7 +1985,7 @@ impl Net {
 
     /// 确保本机与新连入对端在 `hub.cfg.canvas.nodes` 中都有坐标（不改 rev，供自动布局和输入状态机使用）。
     fn ensure_canvas_entry(&self, sess: &Session, peer_desk: &Desk) {
-        let local_desk = crate::sys::monitors();
+        let local_desk = crate::sys::active_monitors(&self.hub.cfg().hidden_monitors);
         let peer_desks: HashMap<String, Desk> = self
             .all_sessions()
             .into_iter()
@@ -2048,7 +2079,7 @@ impl Net {
             crate::log!("忽略对端 {} 不合理的画布（rev {rev}）", sess.node_id);
             return;
         };
-        let local_desk = crate::sys::monitors();
+        let local_desk = crate::sys::active_monitors(&self.hub.cfg().hidden_monitors);
         let peer_desks: HashMap<String, Desk> = self
             .all_sessions()
             .into_iter()
@@ -2133,7 +2164,7 @@ impl Net {
         }
         let is_multi_peer = sess.caps() & CAP_MULTI != 0;
         let mine = theirs.mirrored();
-        let local_desk = crate::sys::monitors();
+        let local_desk = crate::sys::active_monitors(&self.hub.cfg().hidden_monitors);
         let peer_desk = lock(&sess.peer_desk).clone();
         let new_cfg = {
             let mut c = self.hub.cfg.write().unwrap_or_else(|e| e.into_inner());
@@ -2217,13 +2248,15 @@ impl Net {
         let now = Instant::now();
         let due = |at: Option<Instant>| force || at.is_none_or(|t| now.saturating_duration_since(t) >= PERSIST_EVERY);
         if st.desk.is_some() && due(st.desk_at) {
-            if let Some((node_id, name, desk, dpis, addr)) = st.desk.take() {
+            if let Some((node_id, name, desk, dpis, hidden_monitors, hidden_dpis, addr)) = st.desk.take() {
                 config::save_peer_cache_entry(
                     &node_id,
                     config::CachedPeer {
                         name: name.clone(),
                         monitors: desk.monitors.clone(),
                         dpis: dpis.clone(),
+                        hidden_monitors,
+                        hidden_dpis,
                         last_addr: addr,
                     },
                 );
@@ -2779,7 +2812,12 @@ impl Net {
                 } else if let (Some(&lp), Some(&pp)) = (nodes.get(&cfg.node_id), nodes.get(&sess.node_id)) {
                     let pd = lock(&sess.peer_desk).clone();
                     if !pd.is_empty() {
-                        let lay = crate::geom::canvas_to_layout(&crate::sys::monitors(), lp, &pd, pp);
+                        let lay = crate::geom::canvas_to_layout(
+                            &crate::sys::active_monitors(&cfg.hidden_monitors),
+                            lp,
+                            &pd,
+                            pp,
+                        );
                         sess.enqueue_msg(Msg::Layout { side: lay.side, offset: lay.offset, scale: lay.scale, rev: *rev });
                     }
                 }
@@ -2814,6 +2852,11 @@ impl Net {
             }
             Msg::PeerPause { .. } => {
                 if caps & CAP_PEER_PAUSE != 0 {
+                    sess.enqueue_msg(m.clone());
+                }
+            }
+            Msg::SetMonitorHidden { .. } => {
+                if caps & CAP_MONITOR_SHIELD != 0 {
                     sess.enqueue_msg(m.clone());
                 }
             }
@@ -4445,6 +4488,8 @@ mod tests {
             node_id: String::new(),
             listen_port: 0,
             lan_ips: Vec::new(),
+            hidden_monitors: Vec::new(),
+            hidden_dpis: Vec::new(),
         };
         write_frame(&mut s, &mut ch.tx, &proto::encode_msg(&legacy_hello)).unwrap();
 

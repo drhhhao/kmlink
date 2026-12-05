@@ -325,6 +325,7 @@ public struct KMConfig: Codable, Equatable, Sendable {
     public var pausedPeers: Set<String>
     public var pausedPeerRevs: [String: UInt64]
     public var blockedPeers: [BlockedPeer]
+    public var hiddenMonitors: Set<String>
 
     public init(
         nodeId: String = KMConfig.newNodeId(),
@@ -342,7 +343,8 @@ public struct KMConfig: Codable, Equatable, Sendable {
         num: UInt8 = 0,
         pausedPeers: Set<String> = [],
         pausedPeerRevs: [String: UInt64] = [:],
-        blockedPeers: [BlockedPeer] = []
+        blockedPeers: [BlockedPeer] = [],
+        hiddenMonitors: Set<String> = []
     ) {
         let cleanNodeId = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.nodeId = cleanNodeId.isEmpty ? Self.newNodeId() : cleanNodeId
@@ -370,6 +372,7 @@ public struct KMConfig: Codable, Equatable, Sendable {
         self.pausedPeers = pausedPeers
         self.pausedPeerRevs = pausedPeerRevs
         self.blockedPeers = blockedPeers
+        self.hiddenMonitors = hiddenMonitors
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -378,6 +381,7 @@ public struct KMConfig: Codable, Equatable, Sendable {
         case pausedPeers = "paused_peers"
         case pausedPeerRevs = "paused_peer_revs"
         case blockedPeers = "blocked_peers"
+        case hiddenMonitors = "hidden_monitors"
     }
 
     public init(from decoder: Decoder) throws {
@@ -414,6 +418,40 @@ public struct KMConfig: Codable, Equatable, Sendable {
         self.pausedPeers = try c.decodeIfPresent(Set<String>.self, forKey: .pausedPeers) ?? []
         self.pausedPeerRevs = try c.decodeIfPresent([String: UInt64].self, forKey: .pausedPeerRevs) ?? [:]
         self.blockedPeers = try c.decodeIfPresent([BlockedPeer].self, forKey: .blockedPeers) ?? []
+        self.hiddenMonitors = Set(try c.decodeIfPresent([String].self, forKey: .hiddenMonitors) ?? [])
+    }
+
+    public static func monitorKey(_ r: KMRect) -> String {
+        "\(r.l),\(r.t),\(r.r),\(r.b)"
+    }
+
+    /// Splits OS-reported monitors into active & hidden sets, strictly keeping at least 1 active monitor.
+    public static func splitMonitorsByHidden(
+        monitors: [KMRect],
+        dpis: [UInt32],
+        hiddenKeys: Set<String>
+    ) -> (activeDesk: Desk, activeDpis: [UInt32], hiddenMonitors: [KMRect], hiddenDpis: [UInt32]) {
+        if hiddenKeys.isEmpty || monitors.count <= 1 {
+            return (Desk(monitors: monitors), dpis, [], [])
+        }
+        var actR: [KMRect] = []
+        var actD: [UInt32] = []
+        var hidR: [KMRect] = []
+        var hidD: [UInt32] = []
+        for (i, r) in monitors.enumerated() {
+            let d: UInt32 = i < dpis.count ? dpis[i] : 96
+            if hiddenKeys.contains(monitorKey(r)) {
+                hidR.append(r)
+                hidD.append(d)
+            } else {
+                actR.append(r)
+                actD.append(d)
+            }
+        }
+        if actR.isEmpty {
+            return (Desk(monitors: monitors), dpis, [], [])
+        }
+        return (Desk(monitors: actR), actD, hidR, hidD)
     }
 
     public func isPeerPaused(_ id: String) -> Bool {
@@ -560,17 +598,30 @@ public struct CachedPeerInfo: Codable, Equatable, Sendable {
     public var name: String
     public var monitors: [KMRect]
     public var dpis: [UInt32]
+    public var hiddenMonitors: [KMRect]
+    public var hiddenDpis: [UInt32]
     public var lastAddr: String
 
-    public init(name: String = "", monitors: [KMRect] = [], dpis: [UInt32] = [], lastAddr: String = "") {
+    public init(
+        name: String = "",
+        monitors: [KMRect] = [],
+        dpis: [UInt32] = [],
+        hiddenMonitors: [KMRect] = [],
+        hiddenDpis: [UInt32] = [],
+        lastAddr: String = ""
+    ) {
         self.name = name
         self.monitors = monitors
         self.dpis = dpis
+        self.hiddenMonitors = hiddenMonitors
+        self.hiddenDpis = hiddenDpis
         self.lastAddr = lastAddr
     }
 
     private enum CodingKeys: String, CodingKey {
         case name, monitors, dpis
+        case hiddenMonitors = "hidden_monitors"
+        case hiddenDpis = "hidden_dpis"
         case lastAddr = "last_addr"
     }
 
@@ -579,6 +630,8 @@ public struct CachedPeerInfo: Codable, Equatable, Sendable {
         self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         self.monitors = try c.decodeIfPresent([KMRect].self, forKey: .monitors) ?? []
         self.dpis = try c.decodeIfPresent([UInt32].self, forKey: .dpis) ?? []
+        self.hiddenMonitors = try c.decodeIfPresent([KMRect].self, forKey: .hiddenMonitors) ?? []
+        self.hiddenDpis = try c.decodeIfPresent([UInt32].self, forKey: .hiddenDpis) ?? []
         self.lastAddr = try c.decodeIfPresent(String.self, forKey: .lastAddr) ?? ""
     }
 }

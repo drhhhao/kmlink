@@ -86,10 +86,10 @@ runTest("protocol_rust_wire_format") {
     var frame = Data([KMProto.frameMsg])
     frame.append(Data(rustHello.utf8))
 
-    if case let .msg(.hello(ver, name, monitors, udpPort, id, dpis, caps, num, app, nodeId, listenPort, lanIps)) = FrameCodec.decode(frame) {
+    if case let .msg(.hello(ver, name, monitors, udpPort, id, dpis, caps, num, app, nodeId, listenPort, lanIps, hidMons, hidDpis)) = FrameCodec.decode(frame) {
         check(ver == 2 && name == "工位电脑" && monitors == [KMRect(l: 0, t: 0, r: 2560, b: 1440)], "hello fields")
         check(udpPort == 47900 && id == 99 && dpis == [144] && caps == 31 && num == 2 && app == "0.1.5", "hello metadata")
-        check(nodeId == "" && listenPort == 0 && lanIps.isEmpty, "legacy hello multi defaults")
+        check(nodeId == "" && listenPort == 0 && lanIps.isEmpty && hidMons.isEmpty && hidDpis.isEmpty, "legacy hello multi defaults")
     } else {
         check(false, "decode Rust Hello JSON")
     }
@@ -113,6 +113,7 @@ runTest("protocol_rust_wire_format") {
         .canvas(rev: 777, nodes: ["a": NodePos(x: 0, y: 0, scale: 1.0), "b": NodePos(x: 1920, y: -40, scale: 0.75)]),
         .audioRoute(target: "all", rev: 888),
         .peerPause(paused: true, rev: 999),
+        .setMonitorHidden(key: "-546,-2160,3294,0", hidden: true, restoreAll: false),
     ]
     for m in msgs {
         let encoded = FrameCodec.encodeMsg(m)
@@ -137,7 +138,7 @@ runTest("multi_pc_protocol_rust_wire_compat") {
     // Exact Rust multi-PC Hello JSON
     let rustHelloMulti = #"{"type":"Hello","ver":2,"name":"工位Win","monitors":[{"l":0,"t":0,"r":3840,"b":2160}],"udp_port":47900,"id":1234,"dpis":[144],"caps":63,"num":1,"app":"0.2.0","node_id":"0123456789abcdef","listen_port":47900,"lan_ips":["192.168.1.104","10.0.0.5"]}"#
     var fHello = Data([KMProto.frameMsg]); fHello.append(Data(rustHelloMulti.utf8))
-    if case let .msg(.hello(ver, name, _, _, _, _, caps, _, _, nodeId, listenPort, lanIps)) = FrameCodec.decode(fHello) {
+    if case let .msg(.hello(ver, name, _, _, _, _, caps, _, _, nodeId, listenPort, lanIps, _, _)) = FrameCodec.decode(fHello) {
         check(ver == 2 && name == "工位Win" && (caps & KMProto.capMulti) != 0, "multi hello base")
         check(nodeId == "0123456789abcdef" && listenPort == 47900 && lanIps == ["192.168.1.104", "10.0.0.5"], "multi hello extensions")
     } else {
@@ -173,6 +174,7 @@ runTest("multi_pc_protocol_rust_wire_compat") {
 
     // Exact Rust PeerPause JSON + CAP_PEER_PAUSE
     check((KMProto.caps & KMProto.capPeerPause) == KMProto.capPeerPause, "CAPS includes CAP_PEER_PAUSE (64)")
+    check((KMProto.caps & KMProto.capMonitorShield) == KMProto.capMonitorShield, "CAPS includes CAP_MONITOR_SHIELD (128)")
     let rustPeerPause = #"{"type":"PeerPause","paused":true,"rev":777888}"#
     var fPeerPause = Data([KMProto.frameMsg]); fPeerPause.append(Data(rustPeerPause.utf8))
     if case let .msg(.peerPause(paused, rev)) = FrameCodec.decode(fPeerPause) {
@@ -181,8 +183,25 @@ runTest("multi_pc_protocol_rust_wire_compat") {
         check(false, "decode Rust PeerPause JSON")
     }
 
+    // Exact Rust SetMonitorHidden + Hello.hidden_monitors JSON interop
+    let rustSetHidden = #"{"type":"SetMonitorHidden","key":"-546,-2160,3294,0","hidden":true,"restore_all":false}"#
+    var fSetHidden = Data([KMProto.frameMsg]); fSetHidden.append(Data(rustSetHidden.utf8))
+    if case let .msg(.setMonitorHidden(key, hidden, restoreAll)) = FrameCodec.decode(fSetHidden) {
+        check(key == "-546,-2160,3294,0" && hidden == true && restoreAll == false, "decode Rust SetMonitorHidden")
+    } else {
+        check(false, "decode Rust SetMonitorHidden JSON")
+    }
+
+    let rustHelloHidden = #"{"type":"Hello","ver":2,"name":"GEJUNJIE","monitors":[{"l":0,"t":0,"r":2560,"b":1600}],"udp_port":47900,"id":9,"dpis":[192],"caps":255,"num":1,"app":"0.2.3","node_id":"7aba35abd76ab952","listen_port":47900,"lan_ips":[],"hidden_monitors":[{"l":-546,"t":-2160,"r":3294,"b":0}],"hidden_dpis":[144]}"#
+    var fHelloHidden = Data([KMProto.frameMsg]); fHelloHidden.append(Data(rustHelloHidden.utf8))
+    if case let .msg(.hello(_, name, mons, _, _, dpis, _, _, _, _, _, _, hidMons, hidDpis)) = FrameCodec.decode(fHelloHidden) {
+        check(name == "GEJUNJIE" && mons.count == 1 && dpis == [192] && hidMons == [KMRect(l: -546, t: -2160, r: 3294, b: 0)] && hidDpis == [144], "decode Rust Hello with hidden_monitors")
+    } else {
+        check(false, "decode Rust Hello with hidden_monitors")
+    }
+
     // Verify Swift encoder produces exact Rust serde keys
-    check(KMProto.appVersion == "0.2.3-mac", "appVersion bumped to 0.2.3-mac")
+    check(KMProto.appVersion == "0.2.4-mac", "appVersion bumped to 0.2.4-mac")
     let encodedHello = FrameCodec.encodeMsg(.hello(
         ver: 2, name: "Mac", monitors: [KMRect(l: 0, t: 0, r: 1512, b: 982)],
         udpPort: 47900, id: 7, dpis: [96], caps: KMProto.caps, num: 1, app: KMProto.appVersion,
@@ -218,6 +237,7 @@ runTest("config_multi_pc_migration_and_cache") {
     // Reload and verify node_id was persisted identically
     var mutableCfg = cfg
     mutableCfg.setPeerPaused(id: "1122334455667788", paused: true, rev: 12345)
+    mutableCfg.hiddenMonitors = ["-546,-2160,3294,0"]
     mutableCfg.blockedPeers = [
         BlockedPeer(nodeId: "9988776655443322", name: "WinB", addr: "192.168.1.99:47900", source: "discovered", hidden: false),
         BlockedPeer(nodeId: "", name: "", addr: "10.20.30.40:47900", source: "configured", hidden: false),
@@ -225,6 +245,13 @@ runTest("config_multi_pc_migration_and_cache") {
     try? mutableCfg.save(to: cfgURL)
     let (reloaded, _) = KMConfig.loadOrCreate(at: cfgURL)
     check(reloaded.nodeId == cfg.nodeId, "persisted node_id stable across reloads")
+    check(reloaded.hiddenMonitors == ["-546,-2160,3294,0"], "persisted hiddenMonitors roundtrip")
+    let m4k = KMRect(l: -546, t: -2160, r: 3294, b: 0)
+    let mLap = KMRect(l: 0, t: 0, r: 2560, b: 1600)
+    let split1 = KMConfig.splitMonitorsByHidden(monitors: [m4k, mLap], dpis: [144, 192], hiddenKeys: ["-546,-2160,3294,0"])
+    check(split1.activeDesk.monitors == [mLap] && split1.hiddenMonitors == [m4k] && split1.hiddenDpis == [144], "splitMonitorsByHidden hides secondary")
+    let splitAll = KMConfig.splitMonitorsByHidden(monitors: [m4k, mLap], dpis: [144, 192], hiddenKeys: ["-546,-2160,3294,0", "0,0,2560,1600"])
+    check(splitAll.activeDesk.monitors == [m4k, mLap] && splitAll.hiddenMonitors.isEmpty, "splitMonitorsByHidden keeps at least 1 active")
     check(reloaded.isPeerPaused("1122334455667788") && reloaded.peerPauseRev("1122334455667788") == 12345, "persisted pausedPeers roundtrip")
     check(reloaded.isPeerBlocked(nodeId: "9988776655443322") && !reloaded.isPeerBlocked(nodeId: "1122334455667788"), "persisted blockedPeers roundtrip")
     check(reloaded.isPeerBlocked(nodeId: "abcdef0123456789", addr: "10.20.30.40:47900"), "ip-only blocked peer blocks inbound real nodeId")

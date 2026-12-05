@@ -230,6 +230,11 @@ export function statusText(side: Side, offset: number): string {
   return `在本机${sideLabelZh(side)} · ${dir} ${Math.abs(o)} px`;
 }
 
+export function monitorKey(mon: Pick<MonitorInfo, "l" | "t" | "r" | "b" | "key">): string {
+  const k = mon.key?.trim();
+  return k ? k : `${mon.l},${mon.t},${mon.r},${mon.b}`;
+}
+
 export function resText(mon: MonitorInfo, offline?: boolean): string {
   const w = mon.r - mon.l;
   const h = mon.b - mon.t;
@@ -846,6 +851,164 @@ export function rescaleCanvasNode(
       }
     }
 
+    const snapped = snapNodeToNeighbors(cur, placed, wantX, wantY, { alignTol: 0 });
+    map[cur.id] = { x: snapped.x, y: snapped.y, scale: sanitizeScale(cur.scale) };
+    placed.push({ ...cur, x: snapped.x, y: snapped.y });
+  }
+
+  return map;
+}
+
+/**
+ * 某个节点的活跃显示器集合发生变化（屏蔽或恢复单屏）时，保持上游贴合边不动并沿邻接图顺序重排下游邻居，
+ * 避免屏蔽后产生空隙断链，或恢复后与邻居重叠。
+ */
+export function reflowCanvasForMonitorChange(
+  nodes: CanvasNode[],
+  targetId: string,
+  nextMonitors: MonitorInfo[],
+  localId: string
+): Record<string, NodePos> {
+  if (nextMonitors.length === 0) {
+    const unchanged: Record<string, NodePos> = {};
+    for (const n of nodes) {
+      unchanged[n.id] = { x: Math.round(n.x), y: Math.round(n.y), scale: sanitizeScale(n.scale) };
+    }
+    return unchanged;
+  }
+  const target = nodes.find((n) => n.id === targetId);
+  if (!target) {
+    return rescaleCanvasNode(nodes, targetId, 1.0, localId);
+  }
+  const oldBoundsMap = new Map<string, Bounds>();
+  for (const n of nodes) oldBoundsMap.set(n.id, nodeBounds(n));
+
+  const seamsBefore = allContactSeams(nodes);
+  const adj = new Map<string, Set<string>>();
+  for (const n of nodes) adj.set(n.id, new Set());
+  for (const s of seamsBefore) {
+    adj.get(s.aId)?.add(s.bId);
+    adj.get(s.bId)?.add(s.aId);
+  }
+
+  const rootId = nodes.some((n) => n.id === localId) ? localId : targetId;
+  const depth = new Map<string, number>();
+  const bfsQueue: string[] = [rootId];
+  depth.set(rootId, 0);
+  while (bfsQueue.length > 0) {
+    const cur = bfsQueue.shift()!;
+    const d = depth.get(cur)!;
+    for (const nb of adj.get(cur) ?? []) {
+      if (!depth.has(nb)) {
+        depth.set(nb, d + 1);
+        bfsQueue.push(nb);
+      }
+    }
+  }
+  const depthOf = (id: string) => depth.get(id) ?? Number.POSITIVE_INFINITY;
+
+  const reachableWithoutTarget = new Set<string>();
+  if (targetId !== rootId) {
+    const q: string[] = [rootId];
+    reachableWithoutTarget.add(rootId);
+    while (q.length > 0) {
+      const cur = q.shift()!;
+      for (const nb of adj.get(cur) ?? []) {
+        if (nb !== targetId && !reachableWithoutTarget.has(nb)) {
+          reachableWithoutTarget.add(nb);
+          q.push(nb);
+        }
+      }
+    }
+  }
+
+  const targetDepth = depthOf(targetId);
+  const fixedNodes: CanvasNode[] = [];
+  const reflowNodes: CanvasNode[] = [];
+  for (const n of nodes) {
+    if (n.id === targetId) continue;
+    const nd = depthOf(n.id);
+    if (targetId !== rootId && reachableWithoutTarget.has(n.id) && nd <= targetDepth) {
+      fixedNodes.push(n);
+    } else if (nd === Number.POSITIVE_INFINITY) {
+      fixedNodes.push(n);
+    } else {
+      reflowNodes.push(n);
+    }
+  }
+
+  const sc = sanitizeScale(target.scale);
+  const map: Record<string, NodePos> = {};
+  for (const n of nodes) {
+    map[n.id] = { x: Math.round(n.x), y: Math.round(n.y), scale: sanitizeScale(n.scale) };
+  }
+
+  const oldTargetB = oldBoundsMap.get(targetId)!;
+  const newDesk = deskBounds(nextMonitors);
+  const newW = newDesk.w * sc;
+  const newH = newDesk.h * sc;
+  const placed: CanvasNode[] = [...fixedNodes];
+
+  if (targetId === rootId || fixedNodes.length === 0) {
+    map[targetId] = { x: Math.round(target.x), y: Math.round(target.y), scale: sc };
+  } else {
+    let wantX = target.x;
+    let wantY = target.y;
+    for (const u of fixedNodes) {
+      const uB = oldBoundsMap.get(u.id)!;
+      if (Math.abs(oldTargetB.r - uB.l) <= SEAM_TOL) wantX = uB.l - newW;
+      else if (Math.abs(oldTargetB.l - uB.r) <= SEAM_TOL) wantX = uB.r;
+      if (Math.abs(oldTargetB.b - uB.t) <= SEAM_TOL) wantY = uB.t - newH;
+      else if (Math.abs(oldTargetB.t - uB.b) <= SEAM_TOL) wantY = uB.b;
+    }
+    const snapped = snapNodeToNeighbors({ monitors: nextMonitors, scale: sc }, fixedNodes, wantX, wantY, {
+      alignTol: 0,
+    });
+    map[targetId] = { x: snapped.x, y: snapped.y, scale: sc };
+  }
+
+  const placedTarget: CanvasNode = {
+    ...target,
+    monitors: nextMonitors,
+    x: map[targetId].x,
+    y: map[targetId].y,
+    scale: sc,
+  };
+  placed.push(placedTarget);
+
+  reflowNodes.sort((a, b) => {
+    const dd = depthOf(a.id) - depthOf(b.id);
+    if (dd !== 0) return dd;
+    const da = Math.hypot(a.x - target.x, a.y - target.y);
+    const db = Math.hypot(b.x - target.x, b.y - target.y);
+    return da - db;
+  });
+
+  for (const cur of reflowNodes) {
+    const oldCurB = oldBoundsMap.get(cur.id)!;
+    let wantX = cur.x;
+    let wantY = cur.y;
+    const parentNeighbors = placed
+      .filter((p) => adj.get(cur.id)?.has(p.id))
+      .sort((a, b) => depthOf(a.id) - depthOf(b.id));
+    if (parentNeighbors.length > 0) {
+      const parent = parentNeighbors[0];
+      const oldParentB = oldBoundsMap.get(parent.id)!;
+      const newParentB = nodeBounds(parent);
+      if (Math.abs(oldCurB.l - oldParentB.r) <= SEAM_TOL) {
+        wantX = newParentB.r;
+        wantY = oldCurB.t + (newParentB.t - oldParentB.t);
+      } else if (Math.abs(oldCurB.r - oldParentB.l) <= SEAM_TOL) {
+        wantX = newParentB.l - oldCurB.w;
+        wantY = oldCurB.t + (newParentB.t - oldParentB.t);
+      } else if (Math.abs(oldCurB.t - oldParentB.b) <= SEAM_TOL) {
+        wantY = newParentB.b;
+        wantX = oldCurB.l + (newParentB.l - oldParentB.l);
+      } else if (Math.abs(oldCurB.b - oldParentB.t) <= SEAM_TOL) {
+        wantY = newParentB.t - oldCurB.h;
+        wantX = oldCurB.l + (newParentB.l - oldParentB.l);
+      }
+    }
     const snapped = snapNodeToNeighbors(cur, placed, wantX, wantY, { alignTol: 0 });
     map[cur.id] = { x: snapped.x, y: snapped.y, scale: sanitizeScale(cur.scale) };
     placed.push({ ...cur, x: snapped.x, y: snapped.y });

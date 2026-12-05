@@ -1,6 +1,6 @@
 [package]
 name = "kmlink-ui"
-version = "0.2.3"
+version = "0.2.4"
 description = "kmlink macOS 原生风格 Tauri v2 界面（设置窗口 + 托盘控制中心）"
 edition = "2024"
 license = "GPL-3.0-or-later"

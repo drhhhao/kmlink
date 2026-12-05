@@ -30,8 +30,22 @@ pub fn dpi_aware() {
 }
 
 /// 本机所有显示器（物理像素，虚拟桌面坐标），按 (左, 上) 排序。
+#[cfg(test)]
 pub fn monitors() -> Desk {
     monitors_dpi().0
+}
+
+/// 按本机已屏蔽集合过滤后的本机活跃显示器（保证至少保留 1 块活跃屏）。
+pub fn active_monitors(hidden_keys: &std::collections::BTreeSet<String>) -> Desk {
+    active_monitors_dpi(hidden_keys).0
+}
+
+/// 按本机已屏蔽集合将本机显示器拆分为 `(活跃桌面, 活跃 DPI, 已屏蔽矩形, 已屏蔽 DPI)`。
+pub fn active_monitors_dpi(
+    hidden_keys: &std::collections::BTreeSet<String>,
+) -> (Desk, Vec<u32>, Vec<Rect>, Vec<u32>) {
+    let (all, dpis) = monitors_dpi();
+    crate::config::split_monitors_by_hidden(&all.monitors, &dpis, hidden_keys)
 }
 
 /// 本机显示器 + 每块的有效 DPI（96 = 100%，和 monitors 一一对应，顺序同 `monitors()`）。取不到 DPI 的按 96。

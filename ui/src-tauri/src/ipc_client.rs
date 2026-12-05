@@ -36,6 +36,10 @@ pub struct MonitorInfo {
     pub b: i32,
     pub dpi: Option<u32>,
     pub primary: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,7 +95,11 @@ pub struct PeerSnapshot {
     pub supports_multi: bool,
     pub supports_upd: bool,
     pub monitors: Vec<MonitorInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_monitors: Vec<MonitorInfo>,
     pub monitors_known: bool,
+    #[serde(default)]
+    pub supports_monitor_shield: bool,
     pub pos: NodePos,
     pub driving: bool,
     pub driven_by: bool,
@@ -136,6 +144,8 @@ pub struct AppSnapshot {
     pub key: String,
 
     pub local_monitors: Vec<MonitorInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_hidden_monitors: Vec<MonitorInfo>,
     pub peer_monitors: Vec<MonitorInfo>,
     pub peer_known: bool,
     pub layout: LayoutState,
@@ -246,6 +256,13 @@ pub enum UiCmd {
         addr: Option<String>,
     },
     ForgetDisconnectedPeer { id: String },
+    SetMonitorHidden {
+        #[serde(default)]
+        node_id: String,
+        key: String,
+        hidden: bool,
+    },
+    RestoreAllMonitors,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -672,8 +689,27 @@ mod tests {
             peer_num: 2,
             peer_config: "192.168.1.20".into(),
             key: "a".repeat(64),
-            local_monitors: vec![MonitorInfo { l: 0, t: 0, r: 2560, b: 1440, dpi: Some(144), primary: true }],
-            peer_monitors: vec![MonitorInfo { l: 0, t: 0, r: 1920, b: 1080, dpi: Some(192), primary: true }],
+            local_monitors: vec![MonitorInfo {
+                l: 0,
+                t: 0,
+                r: 2560,
+                b: 1440,
+                dpi: Some(144),
+                primary: true,
+                key: "0,0,2560,1440".into(),
+                hidden: false,
+            }],
+            local_hidden_monitors: Vec::new(),
+            peer_monitors: vec![MonitorInfo {
+                l: 0,
+                t: 0,
+                r: 1920,
+                b: 1080,
+                dpi: Some(192),
+                primary: true,
+                key: "0,0,1920,1080".into(),
+                hidden: false,
+            }],
             peer_known: true,
             layout: LayoutState { side: "right".into(), offset: 0, scale: 1.0 },
             share_mouse: true,
@@ -714,8 +750,19 @@ mod tests {
                     caps: 63,
                     supports_multi: true,
                     supports_upd: true,
-                    monitors: vec![MonitorInfo { l: 0, t: 0, r: 1920, b: 1080, dpi: Some(192), primary: true }],
+                    monitors: vec![MonitorInfo {
+                        l: 0,
+                        t: 0,
+                        r: 1920,
+                        b: 1080,
+                        dpi: Some(192),
+                        primary: true,
+                        key: "0,0,1920,1080".into(),
+                        hidden: false,
+                    }],
+                    hidden_monitors: Vec::new(),
                     monitors_known: true,
+                    supports_monitor_shield: true,
                     pos: NodePos { x: 2560, y: 0, scale: 1.0 },
                     driving: false,
                     driven_by: false,
@@ -736,8 +783,19 @@ mod tests {
                     caps: 63,
                     supports_multi: true,
                     supports_upd: true,
-                    monitors: vec![MonitorInfo { l: 0, t: 0, r: 1920, b: 1200, dpi: Some(120), primary: true }],
+                    monitors: vec![MonitorInfo {
+                        l: 0,
+                        t: 0,
+                        r: 1920,
+                        b: 1200,
+                        dpi: Some(120),
+                        primary: true,
+                        key: "0,0,1920,1200".into(),
+                        hidden: false,
+                    }],
+                    hidden_monitors: Vec::new(),
                     monitors_known: true,
+                    supports_monitor_shield: true,
                     pos: NodePos { x: -1920, y: 120, scale: 1.25 },
                     driving: true,
                     driven_by: false,
@@ -797,6 +855,7 @@ mod tests {
             "supports_upd",
             "monitors",
             "monitors_known",
+            "supports_monitor_shield",
             "pos",
             "driving",
             "driven_by",
@@ -887,6 +946,15 @@ mod tests {
                 UiCmd::ForgetDisconnectedPeer { id: "1111222233334444".into() },
                 r#"{"cmd":"forget_disconnected_peer","id":"1111222233334444"}"#,
             ),
+            (
+                UiCmd::SetMonitorHidden {
+                    node_id: "1111222233334444".into(),
+                    key: "-546,-2160,3294,0".into(),
+                    hidden: true,
+                },
+                r#"{"cmd":"set_monitor_hidden","node_id":"1111222233334444","key":"-546,-2160,3294,0","hidden":true}"#,
+            ),
+            (UiCmd::RestoreAllMonitors, r#"{"cmd":"restore_all_monitors"}"#),
         ];
 
         for (cmd, expected_json) in cases {

@@ -6,6 +6,7 @@ import type {
   CmdReply,
   DisconnectedPeer,
   InitialMeta,
+  MonitorInfo,
   NodePos,
   PeerSnapshot,
   PlatformKind,
@@ -16,6 +17,7 @@ import {
   MAX_PEERS,
   cleanName,
   deskBounds,
+  monitorKey,
   nodeBounds,
   padNodeNum,
   peerPosFromLayout,
@@ -904,6 +906,69 @@ function applyMockCmd(cmd: UiCmd): CmdReply {
         return { ok: false, error: "未找到已断开记录" };
       }
       s.disconnected_peers = nextDisc;
+      break;
+    }
+    case "set_monitor_hidden": {
+      const targetId = cmd.node_id.trim();
+      const applyToggle = (
+        active: MonitorInfo[],
+        hiddenList: MonitorInfo[]
+      ): { ok: true; active: MonitorInfo[]; hidden: MonitorInfo[] } | { ok: false; error: string } => {
+        if (cmd.hidden) {
+          const hit = active.find((m) => monitorKey(m) === cmd.key);
+          if (!hit) return { ok: false, error: "未找到该显示器" };
+          if (active.length <= 1) return { ok: false, error: "至少保留 1 块活跃屏幕" };
+          const nextActive = active.filter((m) => monitorKey(m) !== cmd.key);
+          if (!nextActive.some((m) => m.primary) && nextActive.length > 0) {
+            nextActive[0] = { ...nextActive[0], primary: true };
+          }
+          return {
+            ok: true,
+            active: nextActive,
+            hidden: [...hiddenList, { ...hit, primary: false, hidden: true }],
+          };
+        }
+        const hit = hiddenList.find((m) => monitorKey(m) === cmd.key);
+        if (!hit) return { ok: true, active, hidden: hiddenList };
+        return {
+          ok: true,
+          active: [...active, { ...hit, hidden: false }],
+          hidden: hiddenList.filter((m) => monitorKey(m) !== cmd.key),
+        };
+      };
+
+      if (!targetId || targetId === localId) {
+        const res = applyToggle(s.local_monitors, s.local_hidden_monitors ?? []);
+        if (!res.ok) return { ok: false, error: res.error };
+        s.local_monitors = res.active;
+        s.local_hidden_monitors = res.hidden;
+      } else {
+        const peers = s.peers ?? [];
+        const p = peers.find((x) => x.id === targetId);
+        if (!p || !p.connected) return { ok: false, error: "未连接对方" };
+        const res = applyToggle(p.monitors, p.hidden_monitors ?? []);
+        if (!res.ok) return { ok: false, error: res.error };
+        p.monitors = res.active;
+        p.hidden_monitors = res.hidden;
+        syncLegacyFieldsFromMulti(s);
+      }
+      break;
+    }
+    case "restore_all_monitors": {
+      if ((s.local_hidden_monitors ?? []).length > 0) {
+        s.local_monitors = [
+          ...s.local_monitors,
+          ...(s.local_hidden_monitors ?? []).map((m) => ({ ...m, hidden: false })),
+        ];
+        s.local_hidden_monitors = [];
+      }
+      for (const p of s.peers ?? []) {
+        if (p.connected && (p.hidden_monitors ?? []).length > 0) {
+          p.monitors = [...p.monitors, ...(p.hidden_monitors ?? []).map((m) => ({ ...m, hidden: false }))];
+          p.hidden_monitors = [];
+        }
+      }
+      syncLegacyFieldsFromMulti(s);
       break;
     }
     case "set_port": {

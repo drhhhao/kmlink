@@ -60,6 +60,10 @@ pub struct MonitorInfo {
     pub b: i32,
     pub dpi: Option<u32>,
     pub primary: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -102,7 +106,11 @@ pub struct PeerSnapshot {
     pub supports_multi: bool,
     pub supports_upd: bool,
     pub monitors: Vec<MonitorInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_monitors: Vec<MonitorInfo>,
     pub monitors_known: bool,
+    #[serde(default)]
+    pub supports_monitor_shield: bool,
     pub pos: NodePos,
     pub driving: bool,
     pub driven_by: bool,
@@ -147,6 +155,8 @@ pub struct AppSnapshot {
     pub key: String,
 
     pub local_monitors: Vec<MonitorInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_hidden_monitors: Vec<MonitorInfo>,
     pub peer_monitors: Vec<MonitorInfo>,
     pub peer_known: bool,
     pub layout: LayoutState,
@@ -251,6 +261,13 @@ pub enum UiCmd {
         addr: Option<String>,
     },
     ForgetDisconnectedPeer { id: String },
+    SetMonitorHidden {
+        #[serde(default)]
+        node_id: String,
+        key: String,
+        hidden: bool,
+    },
+    RestoreAllMonitors,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -522,6 +539,8 @@ pub fn local_monitors_info() -> Vec<MonitorInfo> {
                     b: r.bottom,
                     dpi,
                     primary: mi.dwFlags & 1 != 0,
+                    key: config::monitor_key(Rect::new(r.left, r.top, r.right, r.bottom)),
+                    hidden: false,
                 });
             }
         }
@@ -534,7 +553,16 @@ pub fn local_monitors_info() -> Vec<MonitorInfo> {
     v.retain(|m| m.r > m.l && m.b > m.t);
     v.sort_by_key(|m| (m.l, m.t));
     if v.is_empty() {
-        v.push(MonitorInfo { l: 0, t: 0, r: 1920, b: 1080, dpi: None, primary: true });
+        v.push(MonitorInfo {
+            l: 0,
+            t: 0,
+            r: 1920,
+            b: 1080,
+            dpi: None,
+            primary: true,
+            key: "0,0,1920,1080".into(),
+            hidden: false,
+        });
     }
     fix_primary(&mut v);
     v
@@ -552,12 +580,71 @@ pub fn rects_to_monitors(rects: &[Rect], dpis: &[u32]) -> Vec<MonitorInfo> {
             b: r.b,
             dpi: dpis.get(i).copied().filter(|d| *d > 0),
             primary: false,
+            key: config::monitor_key(*r),
+            hidden: false,
         })
         .collect();
     if !ms.is_empty() {
         fix_primary(&mut ms);
     }
     ms
+}
+
+pub fn rects_to_hidden_monitors(rects: &[Rect], dpis: &[u32]) -> Vec<MonitorInfo> {
+    rects
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.w() > 0 && r.h() > 0)
+        .map(|(i, r)| MonitorInfo {
+            l: r.l,
+            t: r.t,
+            r: r.r,
+            b: r.b,
+            dpi: dpis.get(i).copied().filter(|d| *d > 0),
+            primary: false,
+            key: config::monitor_key(*r),
+            hidden: true,
+        })
+        .collect()
+}
+
+pub fn split_local_monitor_infos(
+    all: Vec<MonitorInfo>,
+    hidden_keys: &std::collections::BTreeSet<String>,
+) -> (Vec<MonitorInfo>, Vec<MonitorInfo>) {
+    let mut normalized: Vec<MonitorInfo> = all
+        .into_iter()
+        .map(|mut m| {
+            if m.key.is_empty() {
+                m.key = config::monitor_key(Rect::new(m.l, m.t, m.r, m.b));
+            }
+            m.hidden = false;
+            m
+        })
+        .collect();
+    if hidden_keys.is_empty() || normalized.len() <= 1 {
+        if !normalized.is_empty() {
+            fix_primary(&mut normalized);
+        }
+        return (normalized, Vec::new());
+    }
+    let mut active = Vec::with_capacity(normalized.len());
+    let mut hidden = Vec::new();
+    for mut m in normalized.clone() {
+        if hidden_keys.contains(&m.key) {
+            m.hidden = true;
+            hidden.push(m);
+        } else {
+            m.hidden = false;
+            active.push(m);
+        }
+    }
+    if active.is_empty() {
+        fix_primary(&mut normalized);
+        return (normalized, Vec::new());
+    }
+    fix_primary(&mut active);
+    (active, hidden)
 }
 
 pub fn load_peer_monitors_info() -> Option<(String, Vec<MonitorInfo>)> {
@@ -570,7 +657,16 @@ pub fn load_peer_monitors_info() -> Option<(String, Vec<MonitorInfo>)> {
 }
 
 pub fn placeholder_peer_monitors() -> Vec<MonitorInfo> {
-    vec![MonitorInfo { l: 0, t: 0, r: 1920, b: 1080, dpi: None, primary: true }]
+    vec![MonitorInfo {
+        l: 0,
+        t: 0,
+        r: 1920,
+        b: 1080,
+        dpi: None,
+        primary: true,
+        key: "0,0,1920,1080".into(),
+        hidden: false,
+    }]
 }
 
 pub fn desk_from_monitors(ms: &[MonitorInfo]) -> Desk {
@@ -589,6 +685,7 @@ pub fn build_snapshot_with(
     upd_fields: config::StatusFile,
 ) -> AppSnapshot {
     let local_id = cfg.node_id.trim();
+    let (local_monitors, local_hidden_monitors) = split_local_monitor_infos(local_monitors, &cfg.hidden_monitors);
     let local_desk = desk_from_monitors(&local_monitors);
     let local_pos = cfg.canvas.nodes.get(local_id).copied().map(sanitize_node_pos).unwrap_or_default();
 
@@ -605,7 +702,9 @@ pub fn build_snapshot_with(
         caps: u32,
         supports_multi: bool,
         supports_upd: bool,
+        supports_monitor_shield: bool,
         monitors: Vec<MonitorInfo>,
+        hidden_monitors: Vec<MonitorInfo>,
         monitors_known: bool,
         pos: NodePos,
         last_error: String,
@@ -680,33 +779,56 @@ pub fn build_snapshot_with(
         let cache_monitors = matched_cache
             .map(|(_, e)| rects_to_monitors(&e.monitors, &e.dpis))
             .filter(|ms| !ms.is_empty());
+        let cache_hidden = matched_cache
+            .map(|(_, e)| rects_to_hidden_monitors(&e.hidden_monitors, &e.hidden_dpis))
+            .unwrap_or_default();
         let cache_name = matched_cache.map(|(_, e)| e.name.trim().to_string()).unwrap_or_default();
         let cache_addr = matched_cache.map(|(_, e)| e.last_addr.trim().to_string()).unwrap_or_default();
 
-        let (connected, via_usb, addr, app_version, caps, supports_multi, supports_upd, last_error, live_name, live_ms) =
-            if let Some(rt) = matched_live {
-                let ms = if rt.monitors_known {
-                    let v = rects_to_monitors(&rt.monitors, &rt.dpis);
-                    if v.is_empty() { None } else { Some(v) }
-                } else {
-                    None
-                };
-                (
-                    rt.connected,
-                    rt.connected && (rt.via_usb || rt.addr == crate::net::CABLE_ADDR),
-                    if !rt.addr.trim().is_empty() { rt.addr.clone() } else { cache_addr },
-                    rt.app_version.clone(),
-                    rt.caps,
-                    rt.caps & crate::proto::CAP_MULTI != 0,
-                    rt.connected && (rt.caps & crate::proto::CAP_UPDATE != 0),
-                    rt.last_error.clone(),
-                    rt.name.trim().to_string(),
-                    ms,
-                )
+        let (
+            connected,
+            via_usb,
+            addr,
+            app_version,
+            caps,
+            supports_multi,
+            supports_upd,
+            supports_monitor_shield,
+            last_error,
+            live_name,
+            live_ms,
+            live_hidden,
+        ) = if let Some(rt) = matched_live {
+            let ms = if rt.monitors_known {
+                let v = rects_to_monitors(&rt.monitors, &rt.dpis);
+                if v.is_empty() { None } else { Some(v) }
             } else {
-                (false, false, cache_addr, String::new(), 0, false, false, String::new(), String::new(), None)
+                None
             };
+            let hm = if rt.monitors_known {
+                Some(rects_to_hidden_monitors(&rt.hidden_monitors, &rt.hidden_dpis))
+            } else {
+                None
+            };
+            (
+                rt.connected,
+                rt.connected && (rt.via_usb || rt.addr == crate::net::CABLE_ADDR),
+                if !rt.addr.trim().is_empty() { rt.addr.clone() } else { cache_addr },
+                rt.app_version.clone(),
+                rt.caps,
+                rt.caps & crate::proto::CAP_MULTI != 0,
+                rt.connected && (rt.caps & crate::proto::CAP_UPDATE != 0),
+                rt.connected && (rt.caps & crate::proto::CAP_MONITOR_SHIELD != 0),
+                rt.last_error.clone(),
+                rt.name.trim().to_string(),
+                ms,
+                hm,
+            )
+        } else {
+            (false, false, cache_addr, String::new(), 0, false, false, false, String::new(), String::new(), None, None)
+        };
 
+        let hidden_monitors = live_hidden.unwrap_or(cache_hidden);
         let (monitors, monitors_known, legacy_name) = if let Some(ms) = live_ms {
             (ms, true, String::new())
         } else if let Some(ms) = cache_monitors {
@@ -745,7 +867,9 @@ pub fn build_snapshot_with(
             caps,
             supports_multi,
             supports_upd,
+            supports_monitor_shield,
             monitors,
+            hidden_monitors,
             monitors_known,
             pos: NodePos::default(),
             last_error,
@@ -771,6 +895,13 @@ pub fn build_snapshot_with(
             if v.is_empty() { None } else { Some(v) }
         } else {
             None
+        };
+        let hidden_monitors = if rt.monitors_known {
+            rects_to_hidden_monitors(&rt.hidden_monitors, &rt.hidden_dpis)
+        } else {
+            cached
+                .map(|e| rects_to_hidden_monitors(&e.hidden_monitors, &e.hidden_dpis))
+                .unwrap_or_default()
         };
         let cache_ms = cached.map(|e| rects_to_monitors(&e.monitors, &e.dpis)).filter(|v| !v.is_empty());
         let (monitors, monitors_known) = if let Some(ms) = live_ms {
@@ -807,7 +938,9 @@ pub fn build_snapshot_with(
             caps: rt.caps,
             supports_multi: rt.caps & crate::proto::CAP_MULTI != 0,
             supports_upd: rt.connected && (rt.caps & crate::proto::CAP_UPDATE != 0),
+            supports_monitor_shield: rt.connected && (rt.caps & crate::proto::CAP_MONITOR_SHIELD != 0),
             monitors,
+            hidden_monitors,
             monitors_known,
             pos: NodePos::default(),
             last_error: rt.last_error.clone(),
@@ -841,7 +974,9 @@ pub fn build_snapshot_with(
             caps: 0,
             supports_multi: false,
             supports_upd: false,
+            supports_monitor_shield: false,
             monitors: if known { ms } else { placeholder_peer_monitors() },
+            hidden_monitors: rects_to_hidden_monitors(&entry.hidden_monitors, &entry.hidden_dpis),
             monitors_known: known,
             pos: NodePos::default(),
             last_error: String::new(),
@@ -931,7 +1066,9 @@ pub fn build_snapshot_with(
                 caps: r.caps,
                 supports_multi: r.supports_multi,
                 supports_upd: r.supports_upd,
+                supports_monitor_shield: r.supports_monitor_shield,
                 monitors: r.monitors,
+                hidden_monitors: r.hidden_monitors,
                 monitors_known: r.monitors_known,
                 pos: r.pos,
                 driving,
@@ -1079,6 +1216,7 @@ pub fn build_snapshot_with(
         peer_config: cfg.peer.trim().into(),
         key: cfg.key.clone(),
         local_monitors,
+        local_hidden_monitors,
         peer_monitors,
         peer_known,
         layout: LayoutState {
@@ -1778,8 +1916,27 @@ mod tests {
             peer_num: 2,
             peer_config: "192.168.1.118".into(),
             key: "a".repeat(64),
-            local_monitors: vec![MonitorInfo { l: 0, t: 0, r: 3840, b: 2160, dpi: Some(144), primary: true }],
-            peer_monitors: vec![MonitorInfo { l: 0, t: 0, r: 2560, b: 1600, dpi: Some(144), primary: true }],
+            local_monitors: vec![MonitorInfo {
+                l: 0,
+                t: 0,
+                r: 3840,
+                b: 2160,
+                dpi: Some(144),
+                primary: true,
+                key: "0,0,3840,2160".into(),
+                hidden: false,
+            }],
+            local_hidden_monitors: Vec::new(),
+            peer_monitors: vec![MonitorInfo {
+                l: 0,
+                t: 0,
+                r: 2560,
+                b: 1600,
+                dpi: Some(144),
+                primary: true,
+                key: "0,0,2560,1600".into(),
+                hidden: false,
+            }],
             peer_known: true,
             layout: LayoutState { side: "left".into(), offset: 416, scale: 1.0 },
             share_mouse: true,
@@ -1816,7 +1973,18 @@ mod tests {
                 caps: crate::proto::CAPS,
                 supports_multi: true,
                 supports_upd: true,
-                monitors: vec![MonitorInfo { l: 0, t: 0, r: 2560, b: 1600, dpi: Some(144), primary: true }],
+                supports_monitor_shield: true,
+                monitors: vec![MonitorInfo {
+                    l: 0,
+                    t: 0,
+                    r: 2560,
+                    b: 1600,
+                    dpi: Some(144),
+                    primary: true,
+                    key: "0,0,2560,1600".into(),
+                    hidden: false,
+                }],
+                hidden_monitors: Vec::new(),
                 monitors_known: true,
                 pos: NodePos { x: -2560, y: 416, scale: 1.0 },
                 driving: false,
@@ -1988,6 +2156,7 @@ mod tests {
             "caps",
             "supports_multi",
             "supports_upd",
+            "supports_monitor_shield",
             "monitors",
             "monitors_known",
             "pos",
@@ -2090,6 +2259,8 @@ mod tests {
                 caps: crate::proto::CAPS,
                 monitors: vec![Rect::new(0, 0, 1920, 1080)],
                 dpis: vec![96],
+                hidden_monitors: Vec::new(),
+                hidden_dpis: Vec::new(),
                 monitors_known: true,
                 last_error: String::new(),
             },
@@ -2110,6 +2281,8 @@ mod tests {
                 caps: crate::proto::CAPS,
                 monitors: vec![Rect::new(0, 0, 2560, 1440)],
                 dpis: vec![144],
+                hidden_monitors: Vec::new(),
+                hidden_dpis: Vec::new(),
                 monitors_known: true,
                 last_error: String::new(),
             },
@@ -2122,7 +2295,16 @@ mod tests {
             &cfg,
             &st,
             vec!["192.168.1.20".into()],
-            vec![MonitorInfo { l: 0, t: 0, r: 1920, b: 1080, dpi: Some(96), primary: true }],
+            vec![MonitorInfo {
+                l: 0,
+                t: 0,
+                r: 1920,
+                b: 1080,
+                dpi: Some(96),
+                primary: true,
+                key: "0,0,1920,1080".into(),
+                hidden: false,
+            }],
             false,
             &BTreeMap::new(),
             None,
@@ -2172,5 +2354,93 @@ mod tests {
             ui_command_args(ext.as_ref().unwrap(), &["--daemon", "--show", "tray"]),
             vec!["--daemon", "--show", "tray"]
         );
+    }
+
+    #[test]
+    fn snapshot_splits_local_and_peer_hidden_monitors_and_promotes_primary() {
+        let mut cfg = Config {
+            node_id: "bbb2222222222222".into(),
+            name: "GEJUNJIE".into(),
+            key: config::new_key_hex(),
+            ..Config::default()
+        };
+        // 屏蔽 OS 主屏（0,0,3840,2160），允许剩余副屏自动接管 primary
+        cfg.hidden_monitors.insert("0,0,3840,2160".into());
+
+        let mut st = Status::default();
+        st.peers.insert(
+            "aaa1111111111111".into(),
+            crate::hub::PeerRuntime {
+                id: "aaa1111111111111".into(),
+                sid: 1,
+                name: "MacMini".into(),
+                addr: "10.200.96.115:47900".into(),
+                dial_addr: "10.200.96.115:47900".into(),
+                connected: true,
+                client: true,
+                via_usb: false,
+                source: "configured".into(),
+                app_version: "0.2.4".into(),
+                caps: crate::proto::CAPS,
+                monitors: vec![Rect::new(0, 0, 1920, 1080)],
+                dpis: vec![96],
+                hidden_monitors: vec![Rect::new(1920, 0, 3840, 1080)],
+                hidden_dpis: vec![96],
+                monitors_known: true,
+                last_error: String::new(),
+            },
+        );
+        st.refresh_summary(None);
+
+        let snap = build_snapshot_with(
+            &cfg,
+            &st,
+            vec!["10.4.63.46".into()],
+            vec![
+                MonitorInfo {
+                    l: 0,
+                    t: 0,
+                    r: 3840,
+                    b: 2160,
+                    dpi: Some(144),
+                    primary: true,
+                    key: "0,0,3840,2160".into(),
+                    hidden: false,
+                },
+                MonitorInfo {
+                    l: 0,
+                    t: 2160,
+                    r: 2560,
+                    b: 3760,
+                    dpi: Some(192),
+                    primary: false,
+                    key: "0,2160,2560,3760".into(),
+                    hidden: false,
+                },
+            ],
+            false,
+            &BTreeMap::new(),
+            None,
+            config::StatusFile::default(),
+        );
+        assert_eq!(snap.local_monitors.len(), 1);
+        assert_eq!(snap.local_monitors[0].key, "0,2160,2560,3760");
+        assert!(snap.local_monitors[0].primary);
+        assert_eq!(snap.local_hidden_monitors.len(), 1);
+        assert_eq!(snap.local_hidden_monitors[0].key, "0,0,3840,2160");
+        assert!(snap.local_hidden_monitors[0].hidden);
+
+        assert_eq!(snap.peers.len(), 1);
+        assert!(snap.peers[0].supports_monitor_shield);
+        assert_eq!(snap.peers[0].hidden_monitors.len(), 1);
+        assert_eq!(snap.peers[0].hidden_monitors[0].key, "1920,0,3840,1080");
+        assert!(snap.peers[0].hidden_monitors[0].hidden);
+
+        let c1 = UiCmd::SetMonitorHidden { node_id: "aaa1111111111111".into(), key: "0,0,1920,1080".into(), hidden: true };
+        let j1 = serde_json::to_string(&c1).unwrap();
+        assert_eq!(serde_json::from_str::<UiCmd>(&j1).unwrap(), c1);
+        let c2 = UiCmd::RestoreAllMonitors;
+        let j2 = serde_json::to_string(&c2).unwrap();
+        assert_eq!(serde_json::from_str::<UiCmd>(&j2).unwrap(), c2);
     }
 }

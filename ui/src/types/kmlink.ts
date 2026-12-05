@@ -9,6 +9,8 @@ export interface MonitorInfo {
   b: number;
   dpi: number | null;
   primary: boolean;
+  key?: string;
+  hidden?: boolean;
 }
 
 export interface LayoutState {
@@ -43,7 +45,9 @@ export interface PeerSnapshot {
   caps: number;
   supports_multi: boolean;
   supports_upd: boolean;
+  supports_monitor_shield?: boolean;
   monitors: MonitorInfo[];
+  hidden_monitors?: MonitorInfo[];
   monitors_known: boolean;
   pos: NodePos;
   driving: boolean;
@@ -115,6 +119,7 @@ export interface AppSnapshot {
   key: string;
 
   local_monitors: MonitorInfo[];
+  local_hidden_monitors?: MonitorInfo[];
   peer_monitors: MonitorInfo[];
   peer_known: boolean;
   layout: LayoutState;
@@ -194,6 +199,8 @@ export type UiCmd =
   | { cmd: "remove_peer"; id: string; addr?: string }
   | { cmd: "reconnect_peer"; id: string; addr?: string }
   | { cmd: "forget_disconnected_peer"; id: string; addr?: string }
+  | { cmd: "set_monitor_hidden"; node_id: string; key: string; hidden: boolean }
+  | { cmd: "restore_all_monitors" }
   | { cmd: "set_port"; port: number }
   | { cmd: "set_key"; key: string }
   | { cmd: "rotate_key" }

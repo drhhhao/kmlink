@@ -87,6 +87,8 @@ pub enum ToDesktop {
     KbdNote(bool),
     /// 对方在它的设置窗口里给本机改了名（未清理）：写进本机 config.toml。
     Rename(String),
+    /// 对方在空间页请求屏蔽或恢复本机的某块显示器（或一键全部恢复）。
+    SetMonitorHidden { key: String, hidden: bool, restore_all: bool },
     /// 收起正显示的“键盘 <本机名>”提示。
     KbdTipGone,
     /// 检查更新 / 更新的状态变了（update::state()）。
@@ -600,6 +602,8 @@ pub struct PeerRuntime {
     pub caps: u32,
     pub monitors: Vec<Rect>,
     pub dpis: Vec<u32>,
+    pub hidden_monitors: Vec<Rect>,
+    pub hidden_dpis: Vec<u32>,
     pub monitors_known: bool,
     pub last_error: String,
 }

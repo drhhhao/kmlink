@@ -3,7 +3,7 @@ import zlib
 
 public enum KMProto {
     public static let protoVersion: UInt32 = 2
-    public static let appVersion: String = "0.2.3-mac"
+    public static let appVersion: String = "0.2.4-mac"
 
     public static let capKbd: UInt32 = 1
     public static let capAudio: UInt32 = 2
@@ -12,8 +12,9 @@ public enum KMProto {
     public static let capFiles: UInt32 = 16
     public static let capMulti: UInt32 = 32
     public static let capPeerPause: UInt32 = 64
-    /// macOS client capabilities: keyboard follow, audio sync, mouse/kbd switches, file copy/paste, multi-PC mesh, per-peer pause.
-    public static let caps: UInt32 = capKbd | capAudio | capShare | capFiles | capMulti | capPeerPause
+    public static let capMonitorShield: UInt32 = 128
+    /// macOS client capabilities: keyboard follow, audio sync, mouse/kbd switches, file copy/paste, multi-PC mesh, per-peer pause, monitor shielding.
+    public static let caps: UInt32 = capKbd | capAudio | capShare | capFiles | capMulti | capPeerPause | capMonitorShield
     public static let maxPeers: Int = 8
 
     public static let magic = Data("KML2".utf8)
@@ -110,7 +111,9 @@ public enum Msg: Equatable, Sendable {
         app: String,
         nodeId: String = "",
         listenPort: UInt16 = 0,
-        lanIps: [String] = []
+        lanIps: [String] = [],
+        hiddenMonitors: [KMRect] = [],
+        hiddenDpis: [UInt32] = []
     )
     case layout(side: Side, offset: Int32, scale: Double, rev: UInt64)
     case enter(epoch: UInt32, x: Int32, y: Int32, prev: UInt32)
@@ -143,6 +146,7 @@ public enum Msg: Equatable, Sendable {
     case canvas(rev: UInt64, nodes: [String: NodePos])
     case audioRoute(target: String, rev: UInt64)
     case peerPause(paused: Bool, rev: UInt64)
+    case setMonitorHidden(key: String, hidden: Bool, restoreAll: Bool)
     case unknown(String)
 }
 
@@ -151,6 +155,7 @@ extension Msg: Codable {
         case type
         case ver, name, monitors, udpPort = "udp_port", id, dpis, caps, num, app
         case nodeId = "node_id", listenPort = "listen_port", lanIps = "lan_ips"
+        case hiddenMonitors = "hidden_monitors", hiddenDpis = "hidden_dpis"
         case side, offset, scale, rev
         case epoch, x, y, prev
         case button, down
@@ -167,6 +172,7 @@ extension Msg: Codable {
         case version
         case mid, count, bytes, tops, dirs, top, digest
         case peers, nodes, target, paused
+        case key, hidden, restoreAll = "restore_all"
     }
 
     public init(from decoder: Decoder) throws {
@@ -186,7 +192,9 @@ extension Msg: Codable {
                 app: try c.decodeIfPresent(String.self, forKey: .app) ?? "",
                 nodeId: try c.decodeIfPresent(String.self, forKey: .nodeId) ?? "",
                 listenPort: try c.decodeIfPresent(UInt16.self, forKey: .listenPort) ?? 0,
-                lanIps: try c.decodeIfPresent([String].self, forKey: .lanIps) ?? []
+                lanIps: try c.decodeIfPresent([String].self, forKey: .lanIps) ?? [],
+                hiddenMonitors: try c.decodeIfPresent([KMRect].self, forKey: .hiddenMonitors) ?? [],
+                hiddenDpis: try c.decodeIfPresent([UInt32].self, forKey: .hiddenDpis) ?? []
             )
         case "Layout":
             self = .layout(
@@ -315,6 +323,12 @@ extension Msg: Codable {
                 paused: try c.decode(Bool.self, forKey: .paused),
                 rev: try c.decode(UInt64.self, forKey: .rev)
             )
+        case "SetMonitorHidden":
+            self = .setMonitorHidden(
+                key: try c.decodeIfPresent(String.self, forKey: .key) ?? "",
+                hidden: try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false,
+                restoreAll: try c.decodeIfPresent(Bool.self, forKey: .restoreAll) ?? false
+            )
         default:
             self = .unknown(type)
         }
@@ -323,7 +337,7 @@ extension Msg: Codable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case let .hello(ver, name, monitors, udpPort, id, dpis, caps, num, app, nodeId, listenPort, lanIps):
+        case let .hello(ver, name, monitors, udpPort, id, dpis, caps, num, app, nodeId, listenPort, lanIps, hiddenMonitors, hiddenDpis):
             try c.encode("Hello", forKey: .type)
             try c.encode(ver, forKey: .ver)
             try c.encode(name, forKey: .name)
@@ -337,6 +351,12 @@ extension Msg: Codable {
             try c.encode(nodeId, forKey: .nodeId)
             try c.encode(listenPort, forKey: .listenPort)
             try c.encode(lanIps, forKey: .lanIps)
+            if !hiddenMonitors.isEmpty {
+                try c.encode(hiddenMonitors, forKey: .hiddenMonitors)
+            }
+            if !hiddenDpis.isEmpty {
+                try c.encode(hiddenDpis, forKey: .hiddenDpis)
+            }
         case let .layout(side, offset, scale, rev):
             try c.encode("Layout", forKey: .type)
             try c.encode(side, forKey: .side)
@@ -461,6 +481,11 @@ extension Msg: Codable {
             try c.encode("PeerPause", forKey: .type)
             try c.encode(paused, forKey: .paused)
             try c.encode(rev, forKey: .rev)
+        case let .setMonitorHidden(key, hidden, restoreAll):
+            try c.encode("SetMonitorHidden", forKey: .type)
+            try c.encode(key, forKey: .key)
+            try c.encode(hidden, forKey: .hidden)
+            try c.encode(restoreAll, forKey: .restoreAll)
         case let .unknown(name):
             try c.encode(name, forKey: .type)
         }

@@ -16,10 +16,12 @@ import {
   getConnectedCount,
   getLocalPos,
   makeAudioSelectCmd,
+  monitorKey,
   nodeBounds,
   normalizePeers,
   peerPosFromLayout,
   rectsOverlap,
+  reflowCanvasForMonitorChange,
   resText,
   rescaleCanvasNode,
   shortKey,
@@ -512,5 +514,36 @@ describe("multi-PC 2D canvas geometry", () => {
     expect(info4.shareOptions.map((o) => o.label)).toEqual(["01", "02", "03", "04", "全部"]);
     expect(info4.rowHint).toBe("全部播放");
     expect(info4.tileSub).toBe("全部放");
+  });
+
+  it("reflowCanvasForMonitorChange keeps neighbors snapped on shield and avoids overlap on restore", () => {
+    const m4k = mon(-546, -2160, 3294, 0, 144, false);
+    const mLap = mon(0, 0, 2560, 1600, 192, true);
+    expect(monitorKey(m4k)).toBe("-546,-2160,3294,0");
+
+    // 屏蔽前：GEJUNJIE（含虚空 4K 屏，宽 3840、高 3760）位于 (0, 0)，Mac mini 贴靠右侧 (3840, 0)
+    const winNode: CanvasNode = { id: "win", x: 0, y: 0, scale: 1, monitors: [m4k, mLap], connected: true, num: 1 };
+    const macNode = mkNode("mac", 3840, 0, 1920, 1080, 1, true, 2);
+
+    // 屏蔽 4K 屏后：GEJUNJIE 缩为 2560×1600，Mac mini 必须自动贴回右沿 (2560, 0) 不产生断缝
+    const afterHide = reflowCanvasForMonitorChange([winNode, macNode], "win", [mLap], "win");
+    expect(afterHide.win).toEqual({ x: 0, y: 0, scale: 1 });
+    expect(afterHide.mac).toEqual({ x: 2560, y: 0, scale: 1 });
+    const hiddenNodes: CanvasNode[] = [
+      { ...winNode, monitors: [mLap], ...afterHide.win },
+      { ...macNode, ...afterHide.mac },
+    ];
+    expect(allContactSeams(hiddenNodes)).toHaveLength(1);
+
+    // 把 Mac mini 放到笔记本正上方 (320, -1080)，随后恢复 4K 屏：两机绝不重叠且保持贴合
+    const winAbove: CanvasNode = { id: "win", x: 0, y: 0, scale: 1, monitors: [mLap], connected: true, num: 1 };
+    const macAbove = mkNode("mac", 320, -1080, 1920, 1080, 1, true, 2);
+    const afterRestore = reflowCanvasForMonitorChange([winAbove, macAbove], "win", [m4k, mLap], "win");
+    const restoredNodes: CanvasNode[] = [
+      { ...winAbove, monitors: [m4k, mLap], ...afterRestore.win },
+      { ...macAbove, ...afterRestore.mac },
+    ];
+    expect(rectsOverlap(nodeBounds(restoredNodes[0]), nodeBounds(restoredNodes[1]), 0.5)).toBe(false);
+    expect(allContactSeams(restoredNodes)).toHaveLength(1);
   });
 });

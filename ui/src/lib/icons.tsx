@@ -318,6 +318,21 @@ export const ChevronRightIcon: React.FC<IconProps> = ({ size = 12, strokeWidth =
   </svg>
 );
 
+export const ChevronDownIcon: React.FC<IconProps> = ({ size = 11, strokeWidth = 2.0, className }) => (
+  <svg {...base(size, strokeWidth, className)}>
+    <polyline points="6.5 9.5 12 15 17.5 9.5" />
+  </svg>
+);
+
+export const EyeOffIcon: React.FC<IconProps> = ({ size = 11, strokeWidth = 1.9, className }) => (
+  <svg {...base(size, strokeWidth, className)}>
+    <path d="M17.9 17.9A10.1 10.1 0 0 1 12 19.8c-6.4 0-9.6-7.8-9.6-7.8a18.2 18.2 0 0 1 4.9-5.8" />
+    <path d="M9.9 4.5A9.4 9.4 0 0 1 12 4.2c6.4 0 9.6 7.8 9.6 7.8a18.4 18.4 0 0 1-2.1 3.1" />
+    <path d="M14.1 14.1a3 3 0 0 1-4.2-4.2" />
+    <line x1="3" y1="3" x2="21" y2="21" />
+  </svg>
+);
+
 export const WinMinIcon: React.FC<IconProps> = ({ size = 12, strokeWidth = 1.5, className }) => (
   <svg {...base(size, strokeWidth, className)}>
     <line x1="6" y1="12" x2="18" y2="12" />

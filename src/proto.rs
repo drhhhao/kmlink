@@ -37,8 +37,11 @@ pub const CAP_FILES: u32 = 16;
 pub const CAP_MULTI: u32 = 32;
 /// Hello.caps：支持单台对端指定暂停双向同步（PeerPause）。
 pub const CAP_PEER_PAUSE: u32 = 64;
+/// Hello.caps：支持单块显示器屏蔽 / 恢复（Hello.hidden_monitors + SetMonitorHidden）。
+pub const CAP_MONITOR_SHIELD: u32 = 128;
 /// 本机支持的能力。
-pub const CAPS: u32 = CAP_KBD | CAP_AUDIO | CAP_UPDATE | CAP_SHARE | CAP_FILES | CAP_MULTI | CAP_PEER_PAUSE;
+pub const CAPS: u32 =
+    CAP_KBD | CAP_AUDIO | CAP_UPDATE | CAP_SHARE | CAP_FILES | CAP_MULTI | CAP_PEER_PAUSE | CAP_MONITOR_SHIELD;
 /// 同时活跃的对端上限（共 9 台电脑）。
 pub const MAX_PEERS: usize = 8;
 /// TCP 握手魔数（KML2：握手带 X25519 临时公钥）。
@@ -111,6 +114,12 @@ pub enum Msg {
         /// 本机局域网 IP 列表（供多机发现与自动组网）；旧版本不带 = 空。
         #[serde(default)]
         lan_ips: Vec<String>,
+        /// 本机已屏蔽（隐藏）的显示器列表（仅用于对端在空间页展示并支持一键恢复，不参与跨屏边缘）；旧版本不带 = 空。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hidden_monitors: Vec<Rect>,
+        /// 与 `hidden_monitors` 一一对应的有效 DPI；旧版本不带 = 空。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hidden_dpis: Vec<u32>,
     },
     /// 排布（从发送方的角度）。接收方若 rev 更新，则镜像后保存。
     Layout { side: Side, offset: i32, scale: f64, rev: u64 },
@@ -204,6 +213,16 @@ pub enum Msg {
     AudioRoute { target: String, rev: u64 },
     /// 单台对端指定暂停双向同步（仅作用于本条会话两端，不影响网格内其余电脑）：只发给带 CAP_PEER_PAUSE 的对端。
     PeerPause { paused: bool, rev: u64 },
+    /// 远程请求对方屏蔽或恢复某块显示器（按几何键 `"l,t,r,b"`；`restore_all = true` 时一键恢复该机全部屏蔽屏）。
+    /// 只发给带 CAP_MONITOR_SHIELD 的对端；对方校验保底保留 ≥1 块活跃屏后更新配置并重发 Hello。
+    SetMonitorHidden {
+        #[serde(default)]
+        key: String,
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        restore_all: bool,
+    },
 }
 
 /// UDP 明文。
@@ -676,8 +695,12 @@ pub(crate) mod tests {
             node_id: "0123456789abcdef".into(),
             listen_port: 47900,
             lan_ips: vec!["192.168.1.10".into()],
+            hidden_monitors: vec![Rect::new(-546, -2160, 3294, 0)],
+            hidden_dpis: vec![144],
         };
         assert_eq!(rt(&h), h);
+        let mh = Msg::SetMonitorHidden { key: "-546,-2160,3294,0".into(), hidden: true, restore_all: false };
+        assert_eq!(rt(&mh), mh);
         let u = Msg::Update { version: "0.1.1".into() };
         assert_eq!(rt(&u), u);
         // 多机协议消息往返与标签校验

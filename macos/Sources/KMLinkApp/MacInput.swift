@@ -77,12 +77,28 @@ final class MacInputController: @unchecked Sendable {
     // Edge guard & Active tracking
     private var disarmedSide: Side?
     private var returnedAt: TimeInterval = 0
+    private var lastRestoreWarpAt: TimeInterval = 0
+    private var lastHomeLoc: CGPoint?
     private var yieldCooldownUntil: TimeInterval = 0
     private var kbdCooldownUntil: TimeInterval = 0
     private var lastActiveSentAt: TimeInterval = 0
     private var homeMoveAccum: Double = 0
     private var homeMoveAccumAt: TimeInterval = 0
     private var hotkeySwallowedDown = false
+
+    /// Reads high-precision pointer deltas from a CGEvent (preserves subpixel trackpad movement
+    /// where integer delta fields can truncate to 0).
+    private static func eventMouseDelta(_ event: CGEvent) -> (Double, Double) {
+        var dx = event.getDoubleValueField(.mouseEventDeltaX)
+        var dy = event.getDoubleValueField(.mouseEventDeltaY)
+        if dx == 0 {
+            dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
+        }
+        if dy == 0 {
+            dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
+        }
+        return (dx, dy)
+    }
 
     // Modifier tracking for .flagsChanged
     private var lastModifierFlags: UInt64 = 0
@@ -536,9 +552,13 @@ final class MacInputController: @unchecked Sendable {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
             activeTriggered = true
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
-            let dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
+            let (dx, dy) = Self.eventMouseDelta(event)
             lock.lock()
+            // Ignore warp-contaminated deltas immediately after showAndRestoreCursor warps the cursor.
+            if (now - lastRestoreWarpAt) < 0.15 {
+                lock.unlock()
+                return
+            }
             // Issue #2 fix: 300ms idle reset + 24px threshold matching Windows ACTIVE_MOVE_PX / ACTIVE_IDLE_MS
             if (now - homeMoveAccumAt) > Self.activeIdleSec {
                 homeMoveAccum = 0
@@ -619,12 +639,15 @@ final class MacInputController: @unchecked Sendable {
 
     private func checkAndEnterPeer(event: CGEvent) -> Bool {
         let loc = event.location
-        let pt = KMPoint(Int32(loc.x.rounded()), Int32(loc.y.rounded()))
+        // Use floor() rather than rounded(): Apple trackpads emit fractional coordinates like (0.6, y)
+        // inside the leftmost pixel [0, 1); rounded() turned 0.6 into 1 and missed onOuterEdge(.left).
+        let pt = KMPoint(Int32(floor(loc.x)), Int32(floor(loc.y)))
         let now = ProcessInfo.processInfo.systemUptime
-        let dx = event.getIntegerValueField(.mouseEventDeltaX)
-        let dy = event.getIntegerValueField(.mouseEventDeltaY)
+        var (dx, dy) = Self.eventMouseDelta(event)
 
         lock.lock()
+        let prevLoc = lastHomeLoc
+        lastHomeLoc = loc
         guard !peers.isEmpty, !paused, !driven, config.share.mouse, !localDesk.isEmpty else {
             lock.unlock()
             return false
@@ -632,6 +655,18 @@ final class MacInputController: @unchecked Sendable {
         if now < yieldCooldownUntil {
             lock.unlock()
             return false
+        }
+        // Apple trackpad drivers (mouseEventSubtype == 3) mix CGWarpMouseCursorPosition displacement
+        // into the next 1-2 mouseMoved deltas; ignore spurious huge deltas right after restoring home.
+        if (now - lastRestoreWarpAt) < 0.08 && hypot(dx, dy) > 150.0 {
+            lock.unlock()
+            return false
+        }
+
+        // Slow subpixel trackpad movement can report delta=(0, 0) even as `loc` advances across the edge.
+        if dx == 0 && dy == 0, let prev = prevLoc {
+            dx = loc.x - prev.x
+            dy = loc.y - prev.y
         }
 
         let clamped = localDesk.clamp(pt)
@@ -698,13 +733,12 @@ final class MacInputController: @unchecked Sendable {
         exitSide = crossing.exitSide
         peerButtonsHeld.removeAll()
         lastModifierFlags = event.flags.rawValue
-        let park = localDesk.parkPoint()
         lock.unlock()
 
         if let oldKbd = leaveOtherKbd {
             onSendMsg?(oldKbd.nodeId, .kbdLeave(epoch: oldKbd.epoch))
         }
-        hideAndParkCursor(at: park, expectedEpoch: newEpoch)
+        hideAndFreezeCursor(expectedEpoch: newEpoch)
         onSendMsg?(crossing.targetId, .enter(epoch: newEpoch, x: crossing.entryPoint.x, y: crossing.entryPoint.y, prev: prevEpoch))
         if wasKbdOut { onKbdOutChanged?(nil) }
         onDrivingChanged?(crossing.targetId)
@@ -765,8 +799,7 @@ final class MacInputController: @unchecked Sendable {
     private func handleEventWhileDriving(type: CGEventType, event: CGEvent, cfg: KMConfig) -> Bool {
         switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
-            let dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
+            let (dx, dy) = Self.eventMouseDelta(event)
             if dx == 0 && dy == 0 { return true }
 
             lock.lock()
@@ -1007,7 +1040,14 @@ final class MacInputController: @unchecked Sendable {
     }
 
     // Issue #2 fix: dedicated `cursorLock` (`cursorLock` -> `lock`) eliminates cross-thread cursor freeze/hide races.
-    private func hideAndParkCursor(at pt: KMPoint, expectedEpoch: UInt32) {
+    // Trackpad fix: do NOT call CGWarpMouseCursorPosition when entering driving mode.
+    // On macOS, Apple Magic Trackpad & MacBook built-in Trackpad drivers (mouseEventSubtype == 3)
+    // inject the CGWarp displacement (plus a multi-frame acceleration decay tail) directly into
+    // subsequent mouseEventDeltaX/Y values even after CGAssociateMouseAndMouseCursorPosition(0).
+    // Because warping from any edge to screen center always points opposite to the exit edge,
+    // it caused VirtualCursor to bounce back home within 1 frame (~8ms). Decoupling with
+    // CGAssociateMouseAndMouseCursorPosition(0) + CGDisplayHideCursor freezes the cursor with zero warp delta.
+    private func hideAndFreezeCursor(expectedEpoch: UInt32) {
         cursorLock.lock()
         defer { cursorLock.unlock() }
         lock.lock()
@@ -1016,7 +1056,6 @@ final class MacInputController: @unchecked Sendable {
         guard shouldHide else { return }
 
         CGAssociateMouseAndMouseCursorPosition(0)
-        CGWarpMouseCursorPosition(CGPoint(x: Double(pt.x), y: Double(pt.y)))
         if !cursorHidden {
             CGDisplayHideCursor(CGMainDisplayID())
             cursorHidden = true
@@ -1028,9 +1067,16 @@ final class MacInputController: @unchecked Sendable {
         defer { cursorLock.unlock() }
         lock.lock()
         let shouldShow = (drivingTargetId == nil)
+        if shouldShow {
+            lastRestoreWarpAt = ProcessInfo.processInfo.systemUptime
+            lastHomeLoc = CGPoint(x: Double(pt.x), y: Double(pt.y))
+        }
         lock.unlock()
         guard shouldShow else { return }
 
+        if let src = CGEventSource(stateID: .hidSystemState) {
+            src.localEventsSuppressionInterval = 0.0
+        }
         CGWarpMouseCursorPosition(CGPoint(x: Double(pt.x), y: Double(pt.y)))
         CGAssociateMouseAndMouseCursorPosition(1)
         if cursorHidden {

@@ -13,6 +13,8 @@ private struct WireMonitorInfo: Encodable {
     let b: Int32
     let dpi: UInt32?
     let primary: Bool
+    let key: String
+    let hidden: Bool
 }
 
 private struct WireLayoutState: Encodable {
@@ -39,7 +41,9 @@ private struct WirePeerSnapshot: Encodable {
     let caps: UInt32
     let supports_multi: Bool
     let supports_upd: Bool
+    let supports_monitor_shield: Bool
     let monitors: [WireMonitorInfo]
+    let hidden_monitors: [WireMonitorInfo]
     let monitors_known: Bool
     let pos: NodePos
     let driving: Bool
@@ -110,6 +114,7 @@ private struct WireAppSnapshot: Encodable {
     let key: String
 
     let local_monitors: [WireMonitorInfo]
+    let local_hidden_monitors: [WireMonitorInfo]
     let peer_monitors: [WireMonitorInfo]
     let peer_known: Bool
     let layout: WireLayoutState
@@ -729,6 +734,23 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             }
             return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
 
+        case "set_monitor_hidden":
+            let nodeId = (cmd["node_id"] as? String) ?? ""
+            let key = (cmd["key"] as? String) ?? ""
+            guard let hidden = Self.jsonBool(cmd["hidden"]) else {
+                return WireCmdReply(ok: false, error: "参数无效", snapshot: nil)
+            }
+            if let err = controller.setMonitorHidden(nodeId: nodeId, key: key, hidden: hidden) {
+                return WireCmdReply(ok: false, error: err, snapshot: nil)
+            }
+            return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
+
+        case "restore_all_monitors":
+            if let err = controller.restoreAllMonitors() {
+                return WireCmdReply(ok: false, error: err, snapshot: nil)
+            }
+            return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
+
         case "set_port":
             guard let p = Self.jsonInt(cmd["port"]), p >= 1, p <= 65535 else {
                 return WireCmdReply(ok: false, error: "端口须为 1～65535", snapshot: nil)
@@ -812,18 +834,51 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let primaryRec = connectedRecs.first ?? peerRecs.first
         let peerNum: UInt8 = primaryRec?.num ?? (meOne ? 2 : 1)
 
-        let localMons = (controller.localMonitors.isEmpty
+        let rawLocalMons = controller.localMonitors.isEmpty
             ? [KMRect(l: 0, t: 0, r: 1512, b: 982)]
             : controller.localMonitors
-        ).enumerated().map { idx, m in
-            WireMonitorInfo(l: m.l, t: m.t, r: m.r, b: m.b, dpi: nil, primary: idx == 0)
+        let localPrimaryIdx = rawLocalMons.firstIndex(where: { $0.l == 0 && $0.t == 0 }) ?? 0
+        let localMons = rawLocalMons.enumerated().map { idx, m in
+            WireMonitorInfo(
+                l: m.l, t: m.t, r: m.r, b: m.b,
+                dpi: nil,
+                primary: idx == localPrimaryIdx,
+                key: KMConfig.monitorKey(m),
+                hidden: false
+            )
+        }
+        let localHiddenMons = controller.localHiddenMonitors.enumerated().map { _, m in
+            WireMonitorInfo(
+                l: m.l, t: m.t, r: m.r, b: m.b,
+                dpi: nil,
+                primary: false,
+                key: KMConfig.monitorKey(m),
+                hidden: true
+            )
         }
 
         let wirePeers: [WirePeerSnapshot] = peerRecs.map { rec in
             let rawMons = rec.monitorsKnown ? rec.monitors : [KMRect(l: 0, t: 0, r: 1920, b: 1080)]
+            let pPrimaryIdx = rawMons.firstIndex(where: { $0.l == 0 && $0.t == 0 }) ?? 0
             let wMons = rawMons.enumerated().map { idx, m in
                 let dpi: UInt32? = (idx < rec.dpis.count && rec.dpis[idx] > 0) ? rec.dpis[idx] : nil
-                return WireMonitorInfo(l: m.l, t: m.t, r: m.r, b: m.b, dpi: dpi, primary: idx == 0)
+                return WireMonitorInfo(
+                    l: m.l, t: m.t, r: m.r, b: m.b,
+                    dpi: dpi,
+                    primary: idx == pPrimaryIdx,
+                    key: KMConfig.monitorKey(m),
+                    hidden: false
+                )
+            }
+            let wHiddenMons = rec.hiddenMonitors.enumerated().map { idx, m in
+                let dpi: UInt32? = (idx < rec.hiddenDpis.count && rec.hiddenDpis[idx] > 0) ? rec.hiddenDpis[idx] : nil
+                return WireMonitorInfo(
+                    l: m.l, t: m.t, r: m.r, b: m.b,
+                    dpi: dpi,
+                    primary: false,
+                    key: KMConfig.monitorKey(m),
+                    hidden: true
+                )
             }
             return WirePeerSnapshot(
                 id: rec.id,
@@ -838,7 +893,9 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                 caps: rec.caps,
                 supports_multi: rec.supportsMulti,
                 supports_upd: rec.supportsUpd,
+                supports_monitor_shield: rec.supportsMonitorShield,
                 monitors: wMons,
+                hidden_monitors: wHiddenMons,
                 monitors_known: rec.monitorsKnown,
                 pos: rec.pos,
                 driving: rec.driving,
@@ -856,7 +913,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let primaryWire = wirePeers.first(where: \.connected) ?? wirePeers.first
         let peerKnown = primaryWire?.monitors_known ?? !controller.peerMonitors.isEmpty
         let peerMons: [WireMonitorInfo] = primaryWire?.monitors ?? [
-            WireMonitorInfo(l: 0, t: 0, r: 1920, b: 1080, dpi: nil, primary: true)
+            WireMonitorInfo(l: 0, t: 0, r: 1920, b: 1080, dpi: nil, primary: true, key: "0,0,1920,1080", hidden: false)
         ]
 
         // Audio target & legacy slot alignment
@@ -931,6 +988,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             peer_config: cfg.peers.first?.addr ?? cfg.peer,
             key: cfg.key,
             local_monitors: localMons,
+            local_hidden_monitors: localHiddenMons,
             peer_monitors: peerMons,
             peer_known: peerKnown,
             layout: WireLayoutState(

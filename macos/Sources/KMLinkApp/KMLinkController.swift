@@ -8,20 +8,34 @@ private final class ConfigBox: @unchecked Sendable {
     private var cfg: KMConfig
     private var desk: Desk
     private var dpis: [UInt32]
+    private var hiddenMonitors: [KMRect]
+    private var hiddenDpis: [UInt32]
     private var paused = false
     private var peerCaps: [String: UInt32] = [:]
     private var peerNames: [String: String] = [:]
 
-    init(cfg: KMConfig, desk: Desk, dpis: [UInt32]) {
+    init(cfg: KMConfig, desk: Desk, dpis: [UInt32], hiddenMonitors: [KMRect] = [], hiddenDpis: [UInt32] = []) {
         self.cfg = cfg
         self.desk = desk
         self.dpis = dpis
+        self.hiddenMonitors = hiddenMonitors
+        self.hiddenDpis = hiddenDpis
     }
 
     func getConfig() -> KMConfig { lock.lock(); defer { lock.unlock() }; return cfg }
     func setConfig(_ c: KMConfig) { lock.lock(); cfg = c; lock.unlock() }
     func getDeskAndDPIs() -> (Desk, [UInt32]) { lock.lock(); defer { lock.unlock() }; return (desk, dpis) }
-    func setDeskAndDPIs(_ d: Desk, _ p: [UInt32]) { lock.lock(); desk = d; dpis = p; lock.unlock() }
+    func getHiddenMonitorsAndDPIs() -> ([KMRect], [UInt32]) {
+        lock.lock(); defer { lock.unlock() }; return (hiddenMonitors, hiddenDpis)
+    }
+    func setDeskAndDPIs(_ d: Desk, _ p: [UInt32], hidden: [KMRect] = [], hiddenDpis hd: [UInt32] = []) {
+        lock.lock()
+        desk = d
+        dpis = p
+        hiddenMonitors = hidden
+        hiddenDpis = hd
+        lock.unlock()
+    }
     func isPaused() -> Bool { lock.lock(); defer { lock.unlock() }; return paused }
     func setPaused(_ p: Bool) { lock.lock(); paused = p; lock.unlock() }
     func isConnected() -> Bool { lock.lock(); defer { lock.unlock() }; return !peerCaps.isEmpty }
@@ -67,8 +81,11 @@ struct PeerSnapshotRecord: Sendable {
     let caps: UInt32
     let supportsMulti: Bool
     let supportsUpd: Bool
+    let supportsMonitorShield: Bool
     let monitors: [KMRect]
     let dpis: [UInt32]
+    let hiddenMonitors: [KMRect]
+    let hiddenDpis: [UInt32]
     let monitorsKnown: Bool
     let pos: NodePos
     let driving: Bool
@@ -104,6 +121,8 @@ final class KMLinkController {
     var peerMonitors: [KMRect] = [] { didSet { scheduleStateNotify() } }
     var peerDPIs: [UInt32] = [] { didSet { scheduleStateNotify() } }
     var localMonitors: [KMRect] = [] { didSet { scheduleStateNotify() } }
+    var localHiddenMonitors: [KMRect] = [] { didSet { scheduleStateNotify() } }
+    var localHiddenDPIs: [UInt32] = [] { didSet { scheduleStateNotify() } }
     var localIPs: [String] = [] { didSet { scheduleStateNotify() } }
     var lastError: String = "" { didSet { scheduleStateNotify() } }
     var audioHint: String = "" { didSet { scheduleStateNotify() } }
@@ -186,16 +205,29 @@ final class KMLinkController {
             try? cfg.save(to: targetURL)
         }
 
-        let (desk, dpis) = MacDisplayMonitor.currentDeskAndDPIs()
+        let (rawDesk, rawDpis) = MacDisplayMonitor.currentDeskAndDPIs()
+        let split = KMConfig.splitMonitorsByHidden(
+            monitors: rawDesk.monitors,
+            dpis: rawDpis,
+            hiddenKeys: cfg.hiddenMonitors
+        )
         self.firstRun = isFirst
         self.config = cfg
         self.peersCache = PeerCacheStore.load()
-        self.localMonitors = desk.monitors
+        self.localMonitors = split.activeDesk.monitors
+        self.localHiddenMonitors = split.hiddenMonitors
+        self.localHiddenDPIs = split.hiddenDpis
         self.localIPs = localIPv4Addresses()
         self.accessibilityGranted = MacInputController.checkAccessibility(prompt: false)
         self.logs = KMLogger.shared.recentEntries()
 
-        self.box = ConfigBox(cfg: cfg, desk: desk, dpis: dpis)
+        self.box = ConfigBox(
+            cfg: cfg,
+            desk: split.activeDesk,
+            dpis: split.activeDpis,
+            hiddenMonitors: split.hiddenMonitors,
+            hiddenDpis: split.hiddenDpis
+        )
         self.net = NetEngine()
         self.input = MacInputController()
         self.injector = MacInjector()
@@ -352,12 +384,20 @@ final class KMLinkController {
         }
 
         // Displays
-        displays.onDisplaysChanged = { [weak self, box, weak input, weak net] desk, dpis in
-            box.setDeskAndDPIs(desk, dpis)
-            input?.updateLocalDesk(desk)
+        displays.onDisplaysChanged = { [weak self, box, weak input, weak net] rawDesk, rawDpis in
+            let hiddenKeys = box.getConfig().hiddenMonitors
+            let split = KMConfig.splitMonitorsByHidden(
+                monitors: rawDesk.monitors,
+                dpis: rawDpis,
+                hiddenKeys: hiddenKeys
+            )
+            box.setDeskAndDPIs(split.activeDesk, split.activeDpis, hidden: split.hiddenMonitors, hiddenDpis: split.hiddenDpis)
+            input?.updateLocalDesk(split.activeDesk)
             net?.sendHelloAndState()
             Task { @MainActor [weak self] in
-                self?.localMonitors = desk.monitors
+                self?.localMonitors = split.activeDesk.monitors
+                self?.localHiddenMonitors = split.hiddenMonitors
+                self?.localHiddenDPIs = split.hiddenDpis
             }
         }
 
@@ -723,6 +763,85 @@ final class KMLinkController {
         return nil
     }
 
+    func setMonitorHidden(nodeId rawNodeId: String, key rawKey: String, hidden: Bool) -> String? {
+        let targetId = rawNodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if targetId.isEmpty || targetId == config.nodeId {
+            return applyLocalMonitorHidden(key: key, hidden: hidden, restoreAll: false)
+        }
+        guard let peer = connectedPeers[targetId] else {
+            return "未连接对方"
+        }
+        guard (peer.caps & KMProto.capMonitorShield) != 0 else {
+            return "对方版本过旧，不支持远程屏蔽屏幕"
+        }
+        kmlog("请求对端 \(peer.name) \(hidden ? "屏蔽" : "恢复")屏幕 \(key)")
+        net.send(to: targetId, msg: .setMonitorHidden(key: key, hidden: hidden, restoreAll: false))
+        return nil
+    }
+
+    func restoreAllMonitors() -> String? {
+        if let err = applyLocalMonitorHidden(key: "", hidden: false, restoreAll: true) {
+            return err
+        }
+        for (pid, peer) in connectedPeers {
+            if !peer.hiddenMonitors.isEmpty && (peer.caps & KMProto.capMonitorShield) != 0 {
+                kmlog("请求对端 \(peer.name) 恢复全部已屏蔽屏幕")
+                net.send(to: pid, msg: .setMonitorHidden(key: "", hidden: false, restoreAll: true))
+            }
+        }
+        return nil
+    }
+
+    fileprivate func handlePeerSetMonitorHidden(fromNodeId: String, key: String, hidden: Bool, restoreAll: Bool) {
+        if let err = applyLocalMonitorHidden(key: key, hidden: hidden, restoreAll: restoreAll) {
+            kmlog("对端 \(fromNodeId) 请求调整本机屏幕屏蔽被拒绝：\(err)")
+        }
+    }
+
+    private func applyLocalMonitorHidden(key: String, hidden: Bool, restoreAll: Bool) -> String? {
+        let (allDesk, allDpis) = MacDisplayMonitor.currentDeskAndDPIs()
+        var nextHidden = config.hiddenMonitors
+        if restoreAll {
+            if nextHidden.isEmpty { return nil }
+            nextHidden.removeAll()
+        } else {
+            let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !k.isEmpty else { return "缺少显示器标识" }
+            if hidden {
+                let exists = allDesk.monitors.contains { KMConfig.monitorKey($0) == k }
+                guard exists else { return "未找到该显示器" }
+                let remaining = allDesk.monitors.filter {
+                    let mk = KMConfig.monitorKey($0)
+                    return mk != k && !nextHidden.contains(mk)
+                }.count
+                guard remaining > 0 else { return "至少保留 1 块活跃屏幕" }
+                nextHidden.insert(k)
+            } else {
+                nextHidden.remove(k)
+            }
+        }
+        guard nextHidden != config.hiddenMonitors else { return nil }
+        config.hiddenMonitors = nextHidden
+        box.setConfig(config)
+        try? config.save(to: configURL)
+
+        let split = KMConfig.splitMonitorsByHidden(
+            monitors: allDesk.monitors,
+            dpis: allDpis,
+            hiddenKeys: nextHidden
+        )
+        box.setDeskAndDPIs(split.activeDesk, split.activeDpis, hidden: split.hiddenMonitors, hiddenDpis: split.hiddenDpis)
+        localMonitors = split.activeDesk.monitors
+        localHiddenMonitors = split.hiddenMonitors
+        localHiddenDPIs = split.hiddenDpis
+        input.updateConfig(config)
+        input.updateLocalDesk(split.activeDesk)
+        net.sendHelloAndState(cfg: config)
+        kmlog("本机屏幕屏蔽已更新：活跃 \(split.activeDesk.monitors.count) 块，已屏蔽 \(split.hiddenMonitors.count) 块")
+        return nil
+    }
+
     func forgetDisconnectedPeer(id rawId: String, addr rawAddr: String?) -> String? {
         let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
         let addr = rawAddr?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -944,6 +1063,8 @@ final class KMLinkController {
             let caps: UInt32
             let monitors: [KMRect]
             let dpis: [UInt32]
+            let hiddenMonitors: [KMRect]
+            let hiddenDpis: [UInt32]
             let monitorsKnown: Bool
             let lastError: String
         }
@@ -976,6 +1097,8 @@ final class KMLinkController {
                     caps: live.caps,
                     monitors: live.desk.monitors,
                     dpis: live.dpis,
+                    hiddenMonitors: live.hiddenMonitors,
+                    hiddenDpis: live.hiddenDpis,
                     monitorsKnown: !live.desk.isEmpty,
                     lastError: ""
                 ))
@@ -1001,6 +1124,8 @@ final class KMLinkController {
                     caps: 0,
                     monitors: mons,
                     dpis: dpis,
+                    hiddenMonitors: cached?.hiddenMonitors ?? [],
+                    hiddenDpis: cached?.hiddenDpis ?? [],
                     monitorsKnown: !mons.isEmpty,
                     lastError: err
                 ))
@@ -1023,6 +1148,8 @@ final class KMLinkController {
                 caps: live.caps,
                 monitors: live.desk.monitors,
                 dpis: live.dpis,
+                hiddenMonitors: live.hiddenMonitors,
+                hiddenDpis: live.hiddenDpis,
                 monitorsKnown: !live.desk.isEmpty,
                 lastError: ""
             ))
@@ -1047,6 +1174,8 @@ final class KMLinkController {
                 caps: KMProto.capMulti,
                 monitors: mons,
                 dpis: dpis,
+                hiddenMonitors: cached?.hiddenMonitors ?? [],
+                hiddenDpis: cached?.hiddenDpis ?? [],
                 monitorsKnown: !mons.isEmpty,
                 lastError: peerErrors[nid] ?? ""
             ))
@@ -1110,8 +1239,11 @@ final class KMLinkController {
                 caps: r.caps,
                 supportsMulti: (r.caps & KMProto.capMulti) != 0,
                 supportsUpd: (r.caps & KMProto.capUpdate) != 0,
+                supportsMonitorShield: r.connected && (r.caps & KMProto.capMonitorShield) != 0,
                 monitors: r.monitors,
                 dpis: r.dpis,
+                hiddenMonitors: r.hiddenMonitors,
+                hiddenDpis: r.hiddenDpis,
                 monitorsKnown: r.monitorsKnown,
                 pos: pos,
                 driving: drivingTargetId == r.id,
@@ -1261,6 +1393,8 @@ final class KMLinkController {
             name: peer.name,
             monitors: peer.desk.monitors,
             dpis: peer.dpis,
+            hiddenMonitors: peer.hiddenMonitors,
+            hiddenDpis: peer.hiddenDpis,
             lastAddr: "\(peer.peerIP):\(peer.listenPort)"
         )
         peersCache[peer.nodeId] = cached
@@ -1681,6 +1815,7 @@ private final class NetBridge: NetSessionDelegate, @unchecked Sendable {
     }
 
     func localDeskAndDPIs() -> (Desk, [UInt32]) { box.getDeskAndDPIs() }
+    func localHiddenMonitorsAndDPIs() -> ([KMRect], [UInt32]) { box.getHiddenMonitorsAndDPIs() }
     func currentConfig() -> KMConfig { box.getConfig() }
 
     func netDidConnect(_ peer: PeerInfo) {
@@ -1810,6 +1945,12 @@ private final class NetBridge: NetSessionDelegate, @unchecked Sendable {
 
     func netDidReceivePeerPause(fromNodeId: String, paused: Bool, rev: UInt64) {
         Task { @MainActor [weak owner] in owner?.handlePeerPause(fromNodeId: fromNodeId, paused: paused, rev: rev) }
+    }
+
+    func netDidReceiveSetMonitorHidden(fromNodeId: String, key: String, hidden: Bool, restoreAll: Bool) {
+        Task { @MainActor [weak owner] in
+            owner?.handlePeerSetMonitorHidden(fromNodeId: fromNodeId, key: key, hidden: hidden, restoreAll: restoreAll)
+        }
     }
 
     func netDidReceiveClipForget(fromNodeId _: String) {
