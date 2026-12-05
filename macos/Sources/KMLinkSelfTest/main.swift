@@ -182,7 +182,7 @@ runTest("multi_pc_protocol_rust_wire_compat") {
     }
 
     // Verify Swift encoder produces exact Rust serde keys
-    check(KMProto.appVersion == "0.2.2-mac", "appVersion bumped to 0.2.2-mac")
+    check(KMProto.appVersion == "0.2.3-mac", "appVersion bumped to 0.2.3-mac")
     let encodedHello = FrameCodec.encodeMsg(.hello(
         ver: 2, name: "Mac", monitors: [KMRect(l: 0, t: 0, r: 1512, b: 982)],
         udpPort: 47900, id: 7, dpis: [96], caps: KMProto.caps, num: 1, app: KMProto.appVersion,

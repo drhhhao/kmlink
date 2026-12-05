@@ -1570,6 +1570,25 @@ pub fn send_cmd_to_daemon(cmd: &UiCmd) -> Option<CmdReply> {
     send_cmd_to(DEFAULT_PIPE_PREFIX, cmd)
 }
 
+fn wake_settings_at(prefix: &str, attempts: usize, retry_delay: Duration) -> bool {
+    allow_ui_foreground();
+    for attempt in 0..attempts {
+        if send_cmd_to(prefix, &UiCmd::OpenSettings).is_some_and(|r| r.ok) {
+            return true;
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(retry_delay);
+        }
+    }
+    false
+}
+
+/// 检测到后台已在运行时再次双击 `kmlink.exe`：允许前景切换并通知已运行的实例唤起设置窗口。
+/// 若首个实例刚启动尚未就绪命名管道，短暂重试最多约 0.5 秒。
+pub fn wake_running_settings() -> bool {
+    wake_settings_at(DEFAULT_PIPE_PREFIX, 5, Duration::from_millis(120))
+}
+
 // ───────────────────────── 全局后台单实例 + Tauri UI 进程拉起 ─────────────────────────
 
 static SERVER: OnceLock<Arc<Server>> = OnceLock::new();
@@ -1880,6 +1899,31 @@ mod tests {
         assert!(!srv.try_deliver(DaemonEvent::ShowSettings, Duration::from_millis(500)));
         assert!(!srv.has_clients());
 
+        srv.shutdown();
+    }
+
+    #[test]
+    fn wake_running_settings_sends_open_settings() {
+        let prefix = test_prefix("wake");
+        // 未监听时快速返回 false
+        assert!(!wake_settings_at(&prefix, 1, Duration::from_millis(10)));
+
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_c = woke.clone();
+        let srv = Server::start_with_handler(
+            &prefix,
+            Arc::new(move |cmd| match cmd {
+                UiCmd::OpenSettings => {
+                    woke_c.store(true, Ordering::SeqCst);
+                    CmdReply::ok(dummy_snapshot(false))
+                }
+                _ => CmdReply::err("unsupported"),
+            }),
+            Some(dummy_snapshot(false)),
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(wake_settings_at(&prefix, 3, Duration::from_millis(30)));
+        assert!(woke.load(Ordering::SeqCst));
         srv.shutdown();
     }
 

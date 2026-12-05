@@ -99,9 +99,15 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         controller.start()
         refreshStatusIcon()
 
-        if controller.firstRun || controller.config.peer.isEmpty || !controller.accessibilityGranted {
+        let isAutostart = CommandLine.arguments.contains("--autostart")
+        if controller.firstRun || !isAutostart || !controller.accessibilityGranted {
             openSettingsWindow()
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettingsWindow()
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {

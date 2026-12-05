@@ -91,7 +91,7 @@ fn main() {
             console();
             println!("{}", config::new_key_hex());
         }
-        _ => daemon(args.iter().any(|a| a == "--console")),
+        _ => daemon(&args),
     }
 }
 
@@ -103,7 +103,13 @@ fn console() {
     }
 }
 
-fn daemon(with_console: bool) {
+fn should_open_settings_on_start(first_run: bool, is_autostart: bool, updated: bool) -> bool {
+    first_run || (!is_autostart && !updated)
+}
+
+fn daemon(args: &[String]) {
+    let with_console = args.iter().any(|a| a == "--console");
+    let is_autostart = args.iter().any(|a| a == "--autostart");
     if with_console {
         console();
         log::CONSOLE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -115,10 +121,16 @@ fn daemon(with_console: bool) {
     ui::load_fonts();
 
     // 刚被旧版本更新换上来：先等旧进程退出（它还占着单实例互斥量）
-    let updated_from = update::after_update(&std::env::args().collect::<Vec<_>>());
-    // 只允许一个实例（另一个以管理员身份运行时也算）
+    let updated_from = update::after_update(args);
+    // 只允许一个实例（另一个以管理员身份运行时也算）；再次手动双击时自动唤起设置窗口而非静默退出
     if sys::already_running(sys::DAEMON_MUTEX, true) {
-        log!("已经在运行，退出");
+        if is_autostart {
+            log!("已经在运行（开机自启跳过），退出");
+        } else if ipc::wake_running_settings() {
+            log!("已经在运行，已唤起设置窗口");
+        } else {
+            log!("已经在运行，但唤起设置窗口失败，退出");
+        }
         log::flush(500);
         return;
     }
@@ -129,6 +141,7 @@ fn daemon(with_console: bool) {
     sys::raise_process_priority();
 
     let (cfg, first_run) = config::Config::load_or_create();
+    let show_settings_on_start = should_open_settings_on_start(first_run, is_autostart, updated_from.is_some());
     if let Some(old) = &updated_from {
         log!("更新：{old} → {}", update::VERSION);
     }
@@ -150,7 +163,7 @@ fn daemon(with_console: bool) {
     let hub = Arc::new(hub);
     let injector = Arc::new(inject::Injector::new(hub.clone()));
     injector.start();
-    desktop::spawn(hub.clone(), rx.desktop, first_run);
+    desktop::spawn(hub.clone(), rx.desktop, show_settings_on_start);
     let audio = audio::Port::new(hub.clone());
     audio::spawn(audio.clone());
     net::spawn(hub.clone(), rx.net, injector.clone(), audio.clone());
@@ -193,5 +206,21 @@ fn no_power_throttling() {
     };
     if let Err(e) = r {
         log!("关闭电源节流失败：{e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_open_settings_on_start;
+
+    #[test]
+    fn start_settings_window_policy() {
+        // 手动双击启动（无论是否首次创建配置）都唤起设置窗口
+        assert!(should_open_settings_on_start(true, false, false));
+        assert!(should_open_settings_on_start(false, false, false));
+        // 开机自启与自动更新重启默认静默驻留托盘（除非尚未生成配置）
+        assert!(!should_open_settings_on_start(false, true, false));
+        assert!(!should_open_settings_on_start(false, false, true));
+        assert!(should_open_settings_on_start(true, true, false));
     }
 }

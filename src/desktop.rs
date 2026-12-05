@@ -43,7 +43,7 @@
 //!
 //! 叫醒：hub 往隐藏窗口 PostMessage(WM_APP_WAKE)，窗口过程里 drain channel（托盘菜单的模态循环里也能收到）；
 //! 线程消息 WM_APP_WAKE（窗口登记前）和每秒的 TIMER_CONFIG 也会 drain 一次兜底。
-//! first_run = true 时（刚生成了配置）：启动后直接打开设置窗口（`<当前exe> settings`）。
+//! show_settings = true 时（首次运行或手动双击启动）：启动后直接打开设置窗口。
 //!
 //! 内存：空闲时这里不持有任何剪贴板内容，只留一个 u64 摘要；大缓冲（读出的图片、待写的对方内容）用完即释放。
 //! 发一张图片时的峰值 ≈ 读出的一份原始数据 + 压缩器（约 0.3 MiB）+ 未发出的压缩数据（≤ 1 MiB）。
@@ -128,8 +128,8 @@ thread_local! {
 /// 剪贴板同步状态：桌面线程与压缩工作线程共用。
 static SYNC: Mutex<ClipSync> = Mutex::new(ClipSync::new());
 
-pub fn spawn(hub: Arc<Hub>, rx: Receiver<ToDesktop>, first_run: bool) {
-    let r = std::thread::Builder::new().name("desktop".into()).spawn(move || run(hub, rx, first_run));
+pub fn spawn(hub: Arc<Hub>, rx: Receiver<ToDesktop>, show_settings: bool) {
+    let r = std::thread::Builder::new().name("desktop".into()).spawn(move || run(hub, rx, show_settings));
     if let Err(e) = r {
         log!("desktop 线程启动失败：{e}");
     }
@@ -2559,12 +2559,8 @@ impl State {
                 Ok(())
             }
             UiCmd::OpenSettings => {
-                crate::ipc::hide_tray();
-                if crate::ipc::open_settings() {
-                    Ok(())
-                } else {
-                    Err("未找到 Tauri 界面".into())
-                }
+                open_settings();
+                Ok(())
             }
             UiCmd::OpenConfigDir => {
                 open_config_dir();
@@ -3198,7 +3194,7 @@ fn build_tray(items: &Items, st: &Status) -> Option<TrayIcon> {
     }
 }
 
-fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, first_run: bool) {
+fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, show_settings: bool) {
     let Some(hwnd) = create_window() else {
         // 没有窗口也要能响应 Quit 等，最低限度：只 drain channel
         log!("desktop：没有窗口，剪贴板/托盘不可用");
@@ -3319,7 +3315,7 @@ fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, first_run: bool) {
     // 登记前可能已有 Status 等消息：先刷新一次（也写启动时的 status.json）
     let _ = with_state(|s| s.refresh_tray());
 
-    if first_run {
+    if show_settings {
         open_settings();
     }
 

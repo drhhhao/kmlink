@@ -127,9 +127,9 @@ pub fn daemon_running() -> bool {
 
 // ---------- 开机自启（HKCU\...\Run 的 "kmlink" 值） ----------
 
-/// 开机自启的注册表值：带引号的 exe 路径。
+/// 开机自启的注册表值：带引号的 exe 路径 + `--autostart`（开机静默驻留托盘，手动双击才弹设置窗）。
 pub(crate) fn run_value(exe: &Path) -> String {
-    format!("\"{}\"", exe.display())
+    format!("\"{}\" --autostart", exe.display())
 }
 
 fn open_run_key(sam: REG_SAM_FLAGS) -> Option<HKEY> {
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn run_value_quoted() {
         let p = Path::new(r"C:\Program Files\kmlink\kmlink.exe");
-        assert_eq!(run_value(p), "\"C:\\Program Files\\kmlink\\kmlink.exe\"");
+        assert_eq!(run_value(p), "\"C:\\Program Files\\kmlink\\kmlink.exe\" --autostart");
     }
 
     #[test]
