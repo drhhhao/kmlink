@@ -6,7 +6,7 @@
 - **Windows 端**：单个免安装 `kmlink.exe`（Rust 核心 + 内嵌 WebView2 统一界面）。
 - **macOS 端**：原生 Swift + WKWebView 应用 `KMLink.app`（预构建 `.dmg` 拖入「应用程序」即用）。
 
-![kmlink v0.2.4 界面总览](docs/images/hero-overview.png)
+![kmlink v0.2.5 界面总览](docs/images/hero-overview.png)
 
 ---
 
@@ -17,7 +17,7 @@
 | 平台 | 完整图文教程 | 下载产物（[Releases](https://github.com/drhhhao/kmlink/releases)） |
 | --- | --- | --- |
 | **Windows 10 / 11** | **[Windows 图文使用教程](docs/windows.md)** | `kmlink.exe`（单文件免安装） |
-| **macOS 13+** | **[macOS 图文使用教程](macos/README.md)** | `kmlink-v0.2.4-macos-arm64.dmg` |
+| **macOS 13+** | **[macOS 图文使用教程](macos/README.md)** | `kmlink-v0.2.5-macos-arm64.dmg` |
 
 ---
 

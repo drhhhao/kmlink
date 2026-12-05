@@ -121,6 +121,7 @@ final class KMLinkController {
     var peerMonitors: [KMRect] = [] { didSet { scheduleStateNotify() } }
     var peerDPIs: [UInt32] = [] { didSet { scheduleStateNotify() } }
     var localMonitors: [KMRect] = [] { didSet { scheduleStateNotify() } }
+    var localDPIs: [UInt32] = [] { didSet { scheduleStateNotify() } }
     var localHiddenMonitors: [KMRect] = [] { didSet { scheduleStateNotify() } }
     var localHiddenDPIs: [UInt32] = [] { didSet { scheduleStateNotify() } }
     var localIPs: [String] = [] { didSet { scheduleStateNotify() } }
@@ -169,6 +170,7 @@ final class KMLinkController {
     private let clipboard: MacClipboardSync
     private let displays: MacDisplayMonitor
     private let netBridge: NetBridge
+    private var initialDisplayMapper: DisplayLayoutMapper
 
     private let configURL: URL?
     let firstRun: Bool
@@ -205,21 +207,23 @@ final class KMLinkController {
             try? cfg.save(to: targetURL)
         }
 
-        let (rawDesk, rawDpis) = MacDisplayMonitor.currentDeskAndDPIs()
+        let dispSnap = MacDisplayMonitor.currentSnapshot()
         let split = KMConfig.splitMonitorsByHidden(
-            monitors: rawDesk.monitors,
-            dpis: rawDpis,
+            monitors: dispSnap.desk.monitors,
+            dpis: dispSnap.dpis,
             hiddenKeys: cfg.hiddenMonitors
         )
         self.firstRun = isFirst
         self.config = cfg
         self.peersCache = PeerCacheStore.load()
         self.localMonitors = split.activeDesk.monitors
+        self.localDPIs = split.activeDpis
         self.localHiddenMonitors = split.hiddenMonitors
         self.localHiddenDPIs = split.hiddenDpis
         self.localIPs = localIPv4Addresses()
         self.accessibilityGranted = MacInputController.checkAccessibility(prompt: false)
         self.logs = KMLogger.shared.recentEntries()
+        self.initialDisplayMapper = dispSnap.mapper
 
         self.box = ConfigBox(
             cfg: cfg,
@@ -231,6 +235,7 @@ final class KMLinkController {
         self.net = NetEngine()
         self.input = MacInputController()
         self.injector = MacInjector()
+        self.injector.setDisplayMapper(dispSnap.mapper)
         self.audio = MacAudioEngine()
         self.files = FileTransferEngine()
         self.clipboard = MacClipboardSync()
@@ -384,18 +389,20 @@ final class KMLinkController {
         }
 
         // Displays
-        displays.onDisplaysChanged = { [weak self, box, weak input, weak net] rawDesk, rawDpis in
+        displays.onDisplaysChanged = { [weak self, box, weak input, weak injector, weak net] dispSnap in
             let hiddenKeys = box.getConfig().hiddenMonitors
             let split = KMConfig.splitMonitorsByHidden(
-                monitors: rawDesk.monitors,
-                dpis: rawDpis,
+                monitors: dispSnap.desk.monitors,
+                dpis: dispSnap.dpis,
                 hiddenKeys: hiddenKeys
             )
             box.setDeskAndDPIs(split.activeDesk, split.activeDpis, hidden: split.hiddenMonitors, hiddenDpis: split.hiddenDpis)
-            input?.updateLocalDesk(split.activeDesk)
+            injector?.setDisplayMapper(dispSnap.mapper)
+            input?.updateLocalDesk(split.activeDesk, mapper: dispSnap.mapper)
             net?.sendHelloAndState()
             Task { @MainActor [weak self] in
                 self?.localMonitors = split.activeDesk.monitors
+                self?.localDPIs = split.activeDpis
                 self?.localHiddenMonitors = split.hiddenMonitors
                 self?.localHiddenDPIs = split.hiddenDpis
             }
@@ -421,7 +428,7 @@ final class KMLinkController {
         displays.startObserving()
         injector.start()
         audio.start()
-        input.start(config: cfg, localDesk: desk)
+        input.start(config: cfg, localDesk: desk, displayMapper: initialDisplayMapper)
         clipboard.start()
         net.start()
     }
@@ -800,7 +807,9 @@ final class KMLinkController {
     }
 
     private func applyLocalMonitorHidden(key: String, hidden: Bool, restoreAll: Bool) -> String? {
-        let (allDesk, allDpis) = MacDisplayMonitor.currentDeskAndDPIs()
+        let dispSnap = MacDisplayMonitor.currentSnapshot()
+        let allDesk = dispSnap.desk
+        let allDpis = dispSnap.dpis
         var nextHidden = config.hiddenMonitors
         if restoreAll {
             if nextHidden.isEmpty { return nil }
@@ -833,10 +842,12 @@ final class KMLinkController {
         )
         box.setDeskAndDPIs(split.activeDesk, split.activeDpis, hidden: split.hiddenMonitors, hiddenDpis: split.hiddenDpis)
         localMonitors = split.activeDesk.monitors
+        localDPIs = split.activeDpis
         localHiddenMonitors = split.hiddenMonitors
         localHiddenDPIs = split.hiddenDpis
+        injector.setDisplayMapper(dispSnap.mapper)
         input.updateConfig(config)
-        input.updateLocalDesk(split.activeDesk)
+        input.updateLocalDesk(split.activeDesk, mapper: dispSnap.mapper)
         net.sendHelloAndState(cfg: config)
         kmlog("本机屏幕屏蔽已更新：活跃 \(split.activeDesk.monitors.count) 块，已屏蔽 \(split.hiddenMonitors.count) 块")
         return nil

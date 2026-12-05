@@ -22,11 +22,11 @@
 
 ### 运行环境
 - **macOS**：macOS 13.0 及以上（Apple Silicon M 系列提供预构建 `.dmg` 安装包；Intel Mac 可参考[第 6 节](#6-进阶用法开机自启源码打包与命令行)从源码一键打包）。**声音互通**需要 macOS 14.2 及以上（使用系统原生 CoreAudio Process Tap，无需虚拟声卡，无回声环路）。
-- **对端设备**：Windows 10/11 运行 `kmlink` `v0.2.4`，或其他运行 `KMLink.app` 的 Mac（完整支持多机网格与单屏屏蔽/恢复，向后兼容旧版 `v0.1.5` 双机端）。
+- **对端设备**：Windows 10/11 运行 `kmlink` `v0.2.5`，或其他运行 `KMLink.app` 的 Mac（完整支持多机网格与单屏屏蔽/恢复，向后兼容旧版 `v0.1.5` 双机端）。
 - **网络**：所有电脑处于**同一局域网**（同一个路由器下，Wi-Fi 或有线网线均可，互通 TCP/UDP `47900` 端口）。
 
 ### 下载与安装（推荐方式）
-1. 从 [GitHub Releases](https://github.com/drhhhao/kmlink/releases) 下载 **`kmlink-v0.2.4-macos-arm64.dmg`**。
+1. 从 [GitHub Releases](https://github.com/drhhhao/kmlink/releases) 下载 **`kmlink-v0.2.5-macos-arm64.dmg`**。
 2. 双击打开 `.dmg`，把 **`KMLink.app`** 拖入右侧的 **`Applications`（应用程序）** 文件夹。
 3. 在「应用程序」或聚焦搜索（`⌘ + 空格`）中打开 **`KMLink`**。
    - **首次提示「无法验证开发者」**：由于开源版本采用本地 ad-hoc 签名，首次打开若被拦截，请前往 **系统设置 → 隐私与安全性**，滑到底部在 `KMLink` 提示旁点击 **「仍要打开」**（或在访达中右键 `KMLink.app` → **「打开」**）。

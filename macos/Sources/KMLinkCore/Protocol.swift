@@ -3,7 +3,7 @@ import zlib
 
 public enum KMProto {
     public static let protoVersion: UInt32 = 2
-    public static let appVersion: String = "0.2.4-mac"
+    public static let appVersion: String = "0.2.5-mac"
 
     public static let capKbd: UInt32 = 1
     public static let capAudio: UInt32 = 2

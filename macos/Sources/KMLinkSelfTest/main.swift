@@ -201,7 +201,7 @@ runTest("multi_pc_protocol_rust_wire_compat") {
     }
 
     // Verify Swift encoder produces exact Rust serde keys
-    check(KMProto.appVersion == "0.2.4-mac", "appVersion bumped to 0.2.4-mac")
+    check(KMProto.appVersion == "0.2.5-mac", "appVersion bumped to 0.2.5-mac")
     let encodedHello = FrameCodec.encodeMsg(.hello(
         ver: 2, name: "Mac", monitors: [KMRect(l: 0, t: 0, r: 1512, b: 982)],
         udpPort: 47900, id: 7, dpis: [96], caps: KMProto.caps, num: 1, app: KMProto.appVersion,
@@ -932,6 +932,82 @@ runTest("file_manifest_framing_and_kmlf_loopback") {
         check(gotB == sampleBytes, "fileB 150KB binary contents exact match")
         try? fm.removeItem(at: root)
     }
+}
+
+runTest("display_mapper_hidpi_fractional_portrait_and_mixed_multi") {
+    // 1. 4K monitor at 2x HiDPI (XG27UCG: UI Looks like 1920x1080, physical 3840x2160)
+    let uhd2x = MacDisplayDescriptor(
+        quartz: QuartzRect(l: 0, t: 0, r: 1920, b: 1080),
+        curModeW: 1920, curModeH: 1080,
+        curPixelW: 3840, curPixelH: 2160,
+        nativePixels: [(3840, 2160)]
+    )
+    let m2x = DisplayLayoutMapper.build(displays: [uhd2x])
+    check(m2x.desk.monitors == [KMRect(l: 0, t: 0, r: 3840, b: 2160)], "4K 2x resolves to 3840x2160")
+    check(m2x.dpis == [192], "4K 2x dpi is 192 (200%)")
+    check(m2x.quartzToWire(x: 0.6, y: 540.0, dx: -5.0, dy: 0) == KMPoint(0, 1080), "left subpixel edge snaps to 0")
+    check(m2x.quartzToWire(x: 1919.0, y: 540.0, dx: 5.0, dy: 0) == KMPoint(3839, 1080), "right integer-pt edge snaps to 3839")
+    check(m2x.quartzToWire(x: 960.0, y: 540.0) == KMPoint(1920, 1080), "center maps 2x accurately")
+    let rtCenter = m2x.wireToQuartz(KMPoint(1920, 1080))
+    check(abs(rtCenter.x - 960.0) < 0.01 && abs(rtCenter.y - 540.0) < 0.01, "wireToQuartz center roundtrip")
+    let ds2x = m2x.deltaScale(atQuartzX: 100, y: 100)
+    check(abs(ds2x.sx - 2.0) < 0.001 && abs(ds2x.sy - 2.0) < 0.001, "4K 2x delta scale is 2.0")
+
+    // 2. 4K monitor at fractional supersampled HiDPI (Looks like 2560x1440 -> 5120x2880 framebuffer on 3840x2160 panel)
+    let uhd15x = MacDisplayDescriptor(
+        quartz: QuartzRect(l: 0, t: 0, r: 2560, b: 1440),
+        curModeW: 2560, curModeH: 1440,
+        curPixelW: 5120, curPixelH: 2880,
+        nativePixels: [(3840, 2160)]
+    )
+    let m15x = DisplayLayoutMapper.build(displays: [uhd15x])
+    check(m15x.desk.monitors == [KMRect(l: 0, t: 0, r: 3840, b: 2160)], "4K fractional HiDPI clamps to true 3840x2160")
+    check(m15x.dpis == [144], "4K 2560x1440 logical resolves to 150% (144 DPI)")
+    let ds15x = m15x.deltaScale(atQuartzX: 500, y: 500)
+    check(abs(ds15x.sx - 1.5) < 0.001 && abs(ds15x.sy - 1.5) < 0.001, "4K 1.5x delta scale is 1.5")
+
+    // 3. Portrait rotated 4K monitor
+    let portrait = MacDisplayDescriptor(
+        quartz: QuartzRect(l: 0, t: 0, r: 1080, b: 1920),
+        curModeW: 1080, curModeH: 1920,
+        curPixelW: 2160, curPixelH: 3840,
+        nativePixels: [(3840, 2160)]
+    )
+    let mPort = DisplayLayoutMapper.build(displays: [portrait])
+    check(mPort.desk.monitors == [KMRect(l: 0, t: 0, r: 2160, b: 3840)], "portrait 4K oriented to 2160x3840")
+    check(mPort.dpis == [192], "portrait 4K dpi is 192")
+
+    // 4. MacBook Pro 14" below-notch 16:10 mode does not stretch to full notch panel height
+    let mbpNoNotch = MacDisplayDescriptor(
+        quartz: QuartzRect(l: 0, t: 0, r: 1512, b: 945),
+        curModeW: 1512, curModeH: 945,
+        curPixelW: 3024, curPixelH: 1890,
+        nativePixels: [(3024, 1964)]
+    )
+    let mNoNotch = DisplayLayoutMapper.build(displays: [mbpNoNotch])
+    check(mNoNotch.desk.monitors == [KMRect(l: 0, t: 0, r: 3024, b: 1890)], "16:10 below-notch keeps 3024x1890")
+    check(mNoNotch.dpis == [192], "16:10 below-notch dpi is 192")
+
+    // 5. Mixed-DPI dual monitors (Retina 2x primary + 1080p 1x on left) stay seamless with zero overlap
+    let mbp = MacDisplayDescriptor(
+        quartz: QuartzRect(l: 0, t: 0, r: 1512, b: 982),
+        curModeW: 1512, curModeH: 982,
+        curPixelW: 3024, curPixelH: 1964,
+        nativePixels: [(3024, 1964)]
+    )
+    let ext1080 = MacDisplayDescriptor(
+        quartz: QuartzRect(l: -1920, t: 0, r: 0, b: 1080),
+        curModeW: 1920, curModeH: 1080,
+        curPixelW: 1920, curPixelH: 1080,
+        nativePixels: [(1920, 1080)]
+    )
+    let mMix = DisplayLayoutMapper.build(displays: [mbp, ext1080])
+    check(mMix.desk.monitors == [KMRect(l: -1920, t: 0, r: 0, b: 1080), KMRect(l: 0, t: 0, r: 3024, b: 1964)], "mixed DPI dual monitors flush at x=0")
+    check(mMix.dpis == [96, 192], "mixed DPI values preserved per monitor")
+    let qLeft = mMix.wireToQuartz(KMPoint(-960, 540))
+    let qRight = mMix.wireToQuartz(KMPoint(1512, 982))
+    check(abs(qLeft.x - (-960.0)) < 0.01 && abs(qLeft.y - 540.0) < 0.01, "1x left monitor wireToQuartz exact")
+    check(abs(qRight.x - 756.0) < 0.01 && abs(qRight.y - 491.0) < 0.01, "2x right monitor wireToQuartz exact")
 }
 
 print("Summary: \(passed) passed, \(failed) failed")

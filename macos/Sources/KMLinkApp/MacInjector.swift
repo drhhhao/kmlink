@@ -33,6 +33,7 @@ final class MacInjector: @unchecked Sendable {
 
     private var seq: UInt32 = 0
     private var cursorPos = CGPoint(x: 0, y: 0)
+    private var displayMapper = DisplayLayoutMapper.identity(desk: Desk(monitors: [KMRect(l: 0, t: 0, r: 1920, b: 1080)]))
 
     private var heldKeys: [UInt16] = []
     private var heldModifiers: Set<MacModifierKind> = []
@@ -53,6 +54,17 @@ final class MacInjector: @unchecked Sendable {
         // Issue #2 fix: prevent injected events from triggering macOS's 250ms local HID suppression window.
         src?.localEventsSuppressionInterval = 0.0
         self.eventSource = src
+    }
+
+    func setDisplayMapper(_ mapper: DisplayLayoutMapper) {
+        cond.lock()
+        displayMapper = mapper
+        cond.unlock()
+    }
+
+    private func wireToQuartzLocked(x: Int32, y: Int32) -> CGPoint {
+        let (qx, qy) = displayMapper.wireToQuartz(KMPoint(x, y))
+        return CGPoint(x: qx, y: qy)
     }
 
     func start() {
@@ -241,7 +253,7 @@ final class MacInjector: @unchecked Sendable {
         epoch = newEpoch
         active = true
         seq = 0
-        let pt = CGPoint(x: Double(x), y: Double(y))
+        let pt = wireToQuartzLocked(x: x, y: y)
         cursorPos = pt
         injectMoveLocked(to: pt, forceWarp: true)
         cond.unlock()
@@ -368,7 +380,7 @@ final class MacInjector: @unchecked Sendable {
         }
         if t == 0 {
             seq = newSeq
-            let pt = CGPoint(x: Double(x), y: Double(y))
+            let pt = wireToQuartzLocked(x: x, y: y)
             cursorPos = pt
             injectMoveLocked(to: pt, forceWarp: false)
             cond.unlock()
@@ -390,7 +402,7 @@ final class MacInjector: @unchecked Sendable {
             return
         }
         playout.flush()
-        let pt = CGPoint(x: Double(x), y: Double(y))
+        let pt = wireToQuartzLocked(x: x, y: y)
         cursorPos = pt
         injectMoveLocked(to: pt, forceWarp: false)
 
@@ -424,7 +436,7 @@ final class MacInjector: @unchecked Sendable {
             return
         }
         playout.flush()
-        let pt = CGPoint(x: Double(x), y: Double(y))
+        let pt = wireToQuartzLocked(x: x, y: y)
         cursorPos = pt
         injectMoveLocked(to: pt, forceWarp: false)
 
@@ -515,7 +527,7 @@ final class MacInjector: @unchecked Sendable {
         let (item, wake) = playout.poll(now: now)
         if let it = item, active, it.epoch == epoch, it.seq > seq {
             seq = it.seq
-            let pt = CGPoint(x: Double(it.x), y: Double(it.y))
+            let pt = wireToQuartzLocked(x: it.x, y: it.y)
             cursorPos = pt
             injectMoveLocked(to: pt, forceWarp: false)
         }

@@ -52,6 +52,7 @@ final class MacInputController: @unchecked Sendable {
     // Shared state
     private var config = KMConfig()
     private var localDesk = Desk()
+    private var displayMapper = DisplayLayoutMapper.identity(desk: Desk(monitors: [KMRect(l: 0, t: 0, r: 1920, b: 1080)]))
     private var peers: [String: ConnectedPeerState] = [:]
     private var canvasNodes: [String: NodePos] = [:]
     private var paused = false
@@ -71,6 +72,8 @@ final class MacInputController: @unchecked Sendable {
     private var vcursor = VirtualCursor(pos: KMPoint(0, 0))
     private var exitPoint = KMPoint(0, 0)
     private var exitSide: Side = .right
+    private var drivingScaleX: Double = 1.0
+    private var drivingScaleY: Double = 1.0
     private var peerButtonsHeld: Set<MouseButton> = []
     private var peerKeysHeld: Set<WinKey> = []
 
@@ -142,11 +145,14 @@ final class MacInputController: @unchecked Sendable {
         _ = setProp(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
     }
 
-    func start(config: KMConfig, localDesk: Desk) {
+    func start(config: KMConfig, localDesk: Desk, displayMapper: DisplayLayoutMapper? = nil) {
         lock.lock()
         self.config = config
         self.canvasNodes = config.canvas.nodes
         self.localDesk = localDesk
+        if let mapper = displayMapper {
+            self.displayMapper = mapper
+        }
         if running {
             lock.unlock()
             return
@@ -195,9 +201,12 @@ final class MacInputController: @unchecked Sendable {
         }
     }
 
-    func updateLocalDesk(_ desk: Desk) {
+    func updateLocalDesk(_ desk: Desk, mapper: DisplayLayoutMapper? = nil) {
         lock.lock()
         self.localDesk = desk
+        if let mapper {
+            self.displayMapper = mapper
+        }
         lock.unlock()
     }
 
@@ -639,9 +648,6 @@ final class MacInputController: @unchecked Sendable {
 
     private func checkAndEnterPeer(event: CGEvent) -> Bool {
         let loc = event.location
-        // Use floor() rather than rounded(): Apple trackpads emit fractional coordinates like (0.6, y)
-        // inside the leftmost pixel [0, 1); rounded() turned 0.6 into 1 and missed onOuterEdge(.left).
-        let pt = KMPoint(Int32(floor(loc.x)), Int32(floor(loc.y)))
         let now = ProcessInfo.processInfo.systemUptime
         var (dx, dy) = Self.eventMouseDelta(event)
 
@@ -669,6 +675,8 @@ final class MacInputController: @unchecked Sendable {
             dy = loc.y - prev.y
         }
 
+        // Map Quartz logical point location into physical-pixel wire space (edge-aware for HiDPI/trackpads).
+        let pt = displayMapper.quartzToWire(x: loc.x, y: loc.y, dx: dx, dy: dy)
         let clamped = localDesk.clamp(pt)
         if let ds = disarmedSide {
             if !localDesk.onOuterEdge(side: ds, point: clamped) || (now - returnedAt) >= Self.rearmDelaySec {
@@ -731,6 +739,9 @@ final class MacInputController: @unchecked Sendable {
         vcursor = VirtualCursor(pos: crossing.entryPoint)
         exitPoint = clamped
         exitSide = crossing.exitSide
+        let (sx, sy) = displayMapper.deltaScale(atQuartzX: loc.x, y: loc.y)
+        drivingScaleX = sx
+        drivingScaleY = sy
         peerButtonsHeld.removeAll()
         lastModifierFlags = event.flags.rawValue
         lock.unlock()
@@ -811,9 +822,11 @@ final class MacInputController: @unchecked Sendable {
                 return true
             }
             let allowCross = peerButtonsHeld.isEmpty
+            let scaledDx = dx * drivingScaleX
+            let scaledDy = dy * drivingScaleY
             let step = vcursor.stepMulti(
-                dx: dx,
-                dy: dy,
+                dx: scaledDx,
+                dy: scaledDy,
                 speed: cfg.input.speed,
                 current: curNode,
                 localId: cfg.nodeId,
@@ -829,7 +842,7 @@ final class MacInputController: @unchecked Sendable {
                 onSendMove?(curTargetId, curEpoch, seq, p.x, p.y)
 
             case let .returnHome(backPt, homeSide):
-                let nudged = nudgeInward(point: backPt, side: homeSide, desk: localDesk)
+                let nudged = nudgeInward(point: backPt, side: homeSide, desk: localDesk, mapper: displayMapper)
                 lock.unlock()
                 finishDriving(returnPoint: nudged, disarmed: homeSide)
 
@@ -1017,7 +1030,7 @@ final class MacInputController: @unchecked Sendable {
         lock.lock()
         guard drivingTargetId != nil else { lock.unlock(); return }
         let side = exitSide
-        let back = nudgeInward(point: exitPoint, side: side, desk: localDesk)
+        let back = nudgeInward(point: exitPoint, side: side, desk: localDesk, mapper: displayMapper)
         lock.unlock()
         kmlog("结束跨屏控制：\(reason)")
         finishDriving(returnPoint: back, disarmed: side)
@@ -1067,9 +1080,11 @@ final class MacInputController: @unchecked Sendable {
         defer { cursorLock.unlock() }
         lock.lock()
         let shouldShow = (drivingTargetId == nil)
+        let (qx, qy) = displayMapper.wireToQuartz(pt)
+        let qpt = CGPoint(x: qx, y: qy)
         if shouldShow {
             lastRestoreWarpAt = ProcessInfo.processInfo.systemUptime
-            lastHomeLoc = CGPoint(x: Double(pt.x), y: Double(pt.y))
+            lastHomeLoc = qpt
         }
         lock.unlock()
         guard shouldShow else { return }
@@ -1077,7 +1092,7 @@ final class MacInputController: @unchecked Sendable {
         if let src = CGEventSource(stateID: .hidSystemState) {
             src.localEventsSuppressionInterval = 0.0
         }
-        CGWarpMouseCursorPosition(CGPoint(x: Double(pt.x), y: Double(pt.y)))
+        CGWarpMouseCursorPosition(qpt)
         CGAssociateMouseAndMouseCursorPosition(1)
         if cursorHidden {
             CGDisplayShowCursor(CGMainDisplayID())
@@ -1085,13 +1100,15 @@ final class MacInputController: @unchecked Sendable {
         }
     }
 
-    private func nudgeInward(point p: KMPoint, side: Side, desk: Desk) -> KMPoint {
+    private func nudgeInward(point p: KMPoint, side: Side, desk: Desk, mapper: DisplayLayoutMapper) -> KMPoint {
+        // Step at least 2 Quartz logical points inward so HiDPI edge-snap ([0, 1) pt) does not re-trigger immediately.
+        let step = max(Int32(2), Int32(ceil(mapper.scaleAtWire(p) * 2.0)))
         let nudged: KMPoint
         switch side {
-        case .right: nudged = KMPoint(p.x - 2, p.y)
-        case .left: nudged = KMPoint(p.x + 2, p.y)
-        case .bottom: nudged = KMPoint(p.x, p.y - 2)
-        case .top: nudged = KMPoint(p.x, p.y + 2)
+        case .right: nudged = KMPoint(p.x - step, p.y)
+        case .left: nudged = KMPoint(p.x + step, p.y)
+        case .bottom: nudged = KMPoint(p.x, p.y - step)
+        case .top: nudged = KMPoint(p.x, p.y + step)
         }
         return desk.clamp(nudged)
     }

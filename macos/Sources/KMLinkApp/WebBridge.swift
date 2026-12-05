@@ -839,18 +839,20 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             : controller.localMonitors
         let localPrimaryIdx = rawLocalMons.firstIndex(where: { $0.l == 0 && $0.t == 0 }) ?? 0
         let localMons = rawLocalMons.enumerated().map { idx, m in
-            WireMonitorInfo(
+            let dpi: UInt32? = (idx < controller.localDPIs.count && controller.localDPIs[idx] > 0) ? controller.localDPIs[idx] : nil
+            return WireMonitorInfo(
                 l: m.l, t: m.t, r: m.r, b: m.b,
-                dpi: nil,
+                dpi: dpi,
                 primary: idx == localPrimaryIdx,
                 key: KMConfig.monitorKey(m),
                 hidden: false
             )
         }
-        let localHiddenMons = controller.localHiddenMonitors.enumerated().map { _, m in
-            WireMonitorInfo(
+        let localHiddenMons = controller.localHiddenMonitors.enumerated().map { idx, m in
+            let dpi: UInt32? = (idx < controller.localHiddenDPIs.count && controller.localHiddenDPIs[idx] > 0) ? controller.localHiddenDPIs[idx] : nil
+            return WireMonitorInfo(
                 l: m.l, t: m.t, r: m.r, b: m.b,
-                dpi: nil,
+                dpi: dpi,
                 primary: false,
                 key: KMConfig.monitorKey(m),
                 hidden: true

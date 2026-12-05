@@ -2,45 +2,84 @@ import CoreGraphics
 import Foundation
 import KMLinkCore
 
-/// Queries macOS active displays in Quartz global coordinates (points, top-left origin, +Y down)
-/// and observes display reconfiguration events.
+/// Snapshot of active macOS displays in KMLink physical-pixel wire coordinates paired with
+/// a bidirectional Quartz-point <-> wire-pixel coordinate mapper.
+struct MacDisplaySnapshot: Sendable {
+    let desk: Desk
+    let dpis: [UInt32]
+    let mapper: DisplayLayoutMapper
+}
+
+/// Queries macOS active displays (resolving native physical resolution & HiDPI scaling to match
+/// Windows Per-Monitor-DPI-Aware coordinates) and observes display reconfiguration events.
 final class MacDisplayMonitor: @unchecked Sendable {
+    private static let kDisplayModeNativeFlag: UInt32 = 0x0200_0000
+
     private let lock = NSLock()
     private var callbackRegistered = false
-    var onDisplaysChanged: (@Sendable (Desk, [UInt32]) -> Void)?
+    var onDisplaysChanged: (@Sendable (MacDisplaySnapshot) -> Void)?
 
-    /// Returns active displays in Quartz point coordinates and normalized 96 DPI per display
-    /// (since Quartz points are already DPI-normalized 1:1 with CGEvent/CGWarp coordinates).
-    static func currentDeskAndDPIs() -> (Desk, [UInt32]) {
+    /// Queries active displays and builds a physical-pixel `DisplayLayoutMapper`.
+    static func currentSnapshot() -> MacDisplaySnapshot {
         var displayCount: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
-            return (Desk(monitors: [KMRect(l: 0, t: 0, r: 1920, b: 1080)]), [96])
+            let fallback = DisplayLayoutMapper.identity(desk: Desk(monitors: [KMRect(l: 0, t: 0, r: 1920, b: 1080)]))
+            return MacDisplaySnapshot(desk: fallback.desk, dpis: fallback.dpis, mapper: fallback)
         }
         let maxCount = min(Int(displayCount), KMProto.maxMonitors)
         var displays = [CGDirectDisplayID](repeating: 0, count: maxCount)
         var actual: UInt32 = 0
         guard CGGetActiveDisplayList(UInt32(maxCount), &displays, &actual) == .success, actual > 0 else {
-            return (Desk(monitors: [KMRect(l: 0, t: 0, r: 1920, b: 1080)]), [96])
+            let fallback = DisplayLayoutMapper.identity(desk: Desk(monitors: [KMRect(l: 0, t: 0, r: 1920, b: 1080)]))
+            return MacDisplaySnapshot(desk: fallback.desk, dpis: fallback.dpis, mapper: fallback)
         }
 
-        var rects: [KMRect] = []
-        var dpis: [UInt32] = []
+        let modeOpts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        var descriptors: [MacDisplayDescriptor] = []
+        descriptors.reserveCapacity(Int(actual))
+
         for i in 0..<Int(actual) {
             let id = displays[i]
             let b = CGDisplayBounds(id)
-            let l = Int32(b.origin.x.rounded())
-            let t = Int32(b.origin.y.rounded())
-            let r = Int32((b.origin.x + b.size.width).rounded())
-            let bt = Int32((b.origin.y + b.size.height).rounded())
-            if r > l && bt > t {
-                rects.append(KMRect(l: l, t: t, r: r, b: bt))
-                dpis.append(96)
+            guard b.size.width > 0.5, b.size.height > 0.5 else { continue }
+            let qRect = QuartzRect(
+                l: Double(b.origin.x),
+                t: Double(b.origin.y),
+                r: Double(b.origin.x + b.size.width),
+                b: Double(b.origin.y + b.size.height)
+            )
+            let curMode = CGDisplayCopyDisplayMode(id)
+            let curModeW = curMode?.width ?? Int(b.size.width.rounded())
+            let curModeH = curMode?.height ?? Int(b.size.height.rounded())
+            let curPixelW = curMode?.pixelWidth ?? curModeW
+            let curPixelH = curMode?.pixelHeight ?? curModeH
+
+            var nativePixels: [(Int, Int)] = []
+            if let allModes = CGDisplayCopyAllDisplayModes(id, modeOpts) as? [CGDisplayMode] {
+                for m in allModes where (m.ioFlags & kDisplayModeNativeFlag) != 0 {
+                    if m.pixelWidth > 0 && m.pixelHeight > 0 {
+                        nativePixels.append((m.pixelWidth, m.pixelHeight))
+                    }
+                }
             }
+
+            descriptors.append(MacDisplayDescriptor(
+                quartz: qRect,
+                curModeW: curModeW,
+                curModeH: curModeH,
+                curPixelW: curPixelW,
+                curPixelH: curPixelH,
+                nativePixels: nativePixels
+            ))
         }
-        if rects.isEmpty {
-            return (Desk(monitors: [KMRect(l: 0, t: 0, r: 1920, b: 1080)]), [96])
-        }
-        return (Desk(monitors: rects), dpis)
+
+        let mapper = DisplayLayoutMapper.build(displays: descriptors)
+        return MacDisplaySnapshot(desk: mapper.desk, dpis: mapper.dpis, mapper: mapper)
+    }
+
+    static func currentDeskAndDPIs() -> (Desk, [UInt32]) {
+        let snap = currentSnapshot()
+        return (snap.desk, snap.dpis)
     }
 
     func startObserving() {
@@ -64,7 +103,7 @@ final class MacDisplayMonitor: @unchecked Sendable {
     private static let reconfigCallback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
         guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
         let monitor = Unmanaged<MacDisplayMonitor>.fromOpaque(userInfo).takeUnretainedValue()
-        let (desk, dpis) = MacDisplayMonitor.currentDeskAndDPIs()
-        monitor.onDisplaysChanged?(desk, dpis)
+        let snap = MacDisplayMonitor.currentSnapshot()
+        monitor.onDisplaysChanged?(snap)
     }
 }
