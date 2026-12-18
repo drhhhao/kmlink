@@ -487,7 +487,7 @@ final class KMLinkController {
                 to: peerId,
                 msg: .calibrate(sessionId: sid, action: "apply", axis: "", dual: false, side: "", peerA: 0, peerB: 0, peerTouched: false, activeLine: 0)
             )
-            self.updateCanvasNode(id: peerId, pos: res.peerPos)
+            _ = self.setCanvasNode(id: peerId, x: res.peerPos.x, y: res.peerPos.y, scale: res.peerPos.scale)
         }
         calibrateOverlay.onApplyLocalMonitors = { [weak self] newRects in
             guard let self else { return }
@@ -954,7 +954,7 @@ final class KMLinkController {
             peer: peerDesk,
             layout: config.layout.layout
         )
-        let curLayout = CanvasLayout.canvasToLayout(mine: localDesk, myPos: localPos, peer: peerDesk, peerPos: peerPos)
+        let curLayout = CanvasLayout.layoutFromCanvas(mePos: localPos, mine: localDesk, peerPos: peerPos, peer: peerDesk)
         let initAxis: CalibrationAxis = rawAxis.map(CalibrationAxis.parse) ?? (curLayout.side.isHorizontal ? .horizontal : .vertical)
         calibSeq &+= 1
         let sid = (KMConfig.nowMs() << 12) ^ calibSeq
