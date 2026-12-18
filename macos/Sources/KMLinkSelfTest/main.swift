@@ -86,7 +86,7 @@ runTest("protocol_rust_wire_format") {
     var frame = Data([KMProto.frameMsg])
     frame.append(Data(rustHello.utf8))
 
-    if case let .msg(.hello(ver, name, monitors, udpPort, id, dpis, caps, num, app, nodeId, listenPort, lanIps, hidMons, hidDpis)) = FrameCodec.decode(frame) {
+    if case let .msg(.hello(ver, name, monitors, udpPort, id, dpis, caps, num, app, nodeId, listenPort, lanIps, hidMons, hidDpis, _, _)) = FrameCodec.decode(frame) {
         check(ver == 2 && name == "工位电脑" && monitors == [KMRect(l: 0, t: 0, r: 2560, b: 1440)], "hello fields")
         check(udpPort == 47900 && id == 99 && dpis == [144] && caps == 31 && num == 2 && app == "0.1.5", "hello metadata")
         check(nodeId == "" && listenPort == 0 && lanIps.isEmpty && hidMons.isEmpty && hidDpis.isEmpty, "legacy hello multi defaults")
@@ -138,7 +138,7 @@ runTest("multi_pc_protocol_rust_wire_compat") {
     // Exact Rust multi-PC Hello JSON
     let rustHelloMulti = #"{"type":"Hello","ver":2,"name":"工位Win","monitors":[{"l":0,"t":0,"r":3840,"b":2160}],"udp_port":47900,"id":1234,"dpis":[144],"caps":63,"num":1,"app":"0.2.0","node_id":"0123456789abcdef","listen_port":47900,"lan_ips":["192.168.1.104","10.0.0.5"]}"#
     var fHello = Data([KMProto.frameMsg]); fHello.append(Data(rustHelloMulti.utf8))
-    if case let .msg(.hello(ver, name, _, _, _, _, caps, _, _, nodeId, listenPort, lanIps, _, _)) = FrameCodec.decode(fHello) {
+    if case let .msg(.hello(ver, name, _, _, _, _, caps, _, _, nodeId, listenPort, lanIps, _, _, _, _)) = FrameCodec.decode(fHello) {
         check(ver == 2 && name == "工位Win" && (caps & KMProto.capMulti) != 0, "multi hello base")
         check(nodeId == "0123456789abcdef" && listenPort == 47900 && lanIps == ["192.168.1.104", "10.0.0.5"], "multi hello extensions")
     } else {
@@ -194,7 +194,7 @@ runTest("multi_pc_protocol_rust_wire_compat") {
 
     let rustHelloHidden = #"{"type":"Hello","ver":2,"name":"GEJUNJIE","monitors":[{"l":0,"t":0,"r":2560,"b":1600}],"udp_port":47900,"id":9,"dpis":[192],"caps":255,"num":1,"app":"0.2.3","node_id":"7aba35abd76ab952","listen_port":47900,"lan_ips":[],"hidden_monitors":[{"l":-546,"t":-2160,"r":3294,"b":0}],"hidden_dpis":[144]}"#
     var fHelloHidden = Data([KMProto.frameMsg]); fHelloHidden.append(Data(rustHelloHidden.utf8))
-    if case let .msg(.hello(_, name, mons, _, _, dpis, _, _, _, _, _, _, hidMons, hidDpis)) = FrameCodec.decode(fHelloHidden) {
+    if case let .msg(.hello(_, name, mons, _, _, dpis, _, _, _, _, _, _, hidMons, hidDpis, _, _)) = FrameCodec.decode(fHelloHidden) {
         check(name == "GEJUNJIE" && mons.count == 1 && dpis == [192] && hidMons == [KMRect(l: -546, t: -2160, r: 3294, b: 0)] && hidDpis == [144], "decode Rust Hello with hidden_monitors")
     } else {
         check(false, "decode Rust Hello with hidden_monitors")

@@ -1524,7 +1524,7 @@ public final class NetEngine: @unchecked Sendable {
             return
         }
         guard case let .msg(firstMsg) = FrameCodec.decode(firstPlain),
-              case let .hello(ver, rawName, _, udpPort, peerId, _, peerCaps, _, _, rawNodeId, rawListenPort, rawLanIps, _, _) = firstMsg else {
+              case let .hello(ver, rawName, _, udpPort, peerId, _, peerCaps, _, _, rawNodeId, rawListenPort, rawLanIps, _, _, _, _) = firstMsg else {
             kmlog("首帧不是 Hello，断开")
             return
         }
