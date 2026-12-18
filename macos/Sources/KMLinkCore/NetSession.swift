@@ -12,8 +12,10 @@ public struct PeerInfo: Sendable {
     public let lanIps: [String]
     public let desk: Desk
     public let dpis: [UInt32]
+    public let orientations: [UInt16]
     public let hiddenMonitors: [KMRect]
     public let hiddenDpis: [UInt32]
+    public let hiddenOrientations: [UInt16]
     public let caps: UInt32
     public let app: String
     public let num: UInt8
@@ -34,8 +36,10 @@ public struct PeerInfo: Sendable {
         lanIps: [String],
         desk: Desk,
         dpis: [UInt32],
+        orientations: [UInt16] = [],
         hiddenMonitors: [KMRect] = [],
         hiddenDpis: [UInt32] = [],
+        hiddenOrientations: [UInt16] = [],
         caps: UInt32,
         app: String,
         num: UInt8,
@@ -55,8 +59,10 @@ public struct PeerInfo: Sendable {
         self.lanIps = lanIps
         self.desk = desk
         self.dpis = dpis
+        self.orientations = orientations
         self.hiddenMonitors = hiddenMonitors
         self.hiddenDpis = hiddenDpis
+        self.hiddenOrientations = hiddenOrientations
         self.caps = caps
         self.app = app
         self.num = num
@@ -102,6 +108,7 @@ public struct FileSummary: Equatable, Sendable {
 public protocol NetSessionDelegate: AnyObject, Sendable {
     func localDeskAndDPIs() -> (Desk, [UInt32])
     func localHiddenMonitorsAndDPIs() -> ([KMRect], [UInt32])
+    func localOrientations() -> ([UInt16], [UInt16])
     func currentConfig() -> KMConfig
     func netDidConnect(_ peer: PeerInfo)
     func netDidDisconnect(nodeId: String, sid: UInt64, reason: String)
@@ -137,10 +144,13 @@ public protocol NetSessionDelegate: AnyObject, Sendable {
     func netDidReceiveClipForget(fromNodeId: String)
     func netDidReceivePeerPause(fromNodeId: String, paused: Bool, rev: UInt64)
     func netDidReceiveSetMonitorHidden(fromNodeId: String, key: String, hidden: Bool, restoreAll: Bool)
+    func netDidReceiveCalibrate(fromNodeId: String, msg: Msg)
+    func netDidReceiveCalibrateLocal(fromNodeId: String, axis: String)
 }
 
 public extension NetSessionDelegate {
     func localHiddenMonitorsAndDPIs() -> ([KMRect], [UInt32]) { ([], []) }
+    func localOrientations() -> ([UInt16], [UInt16]) { ([], []) }
     func netDidError(addr: String, message: String) {}
     func netDidDetectDuplicateNodeId(peerIP: String) {}
     func netDidReceiveLayout(nodeId: String, layout: Layout, rev: UInt64) {}
@@ -173,6 +183,8 @@ public extension NetSessionDelegate {
     func netDidReceiveClipForget(fromNodeId: String) {}
     func netDidReceivePeerPause(fromNodeId: String, paused: Bool, rev: UInt64) {}
     func netDidReceiveSetMonitorHidden(fromNodeId: String, key: String, hidden: Bool, restoreAll: Bool) {}
+    func netDidReceiveCalibrate(fromNodeId: String, msg: Msg) {}
+    func netDidReceiveCalibrateLocal(fromNodeId: String, axis: String) {}
 }
 
 /// Full multi-session KML2 TCP + UDP encrypted mesh networking engine (up to 8 peers / 9 machines).
@@ -907,6 +919,7 @@ public final class NetEngine: @unchecked Sendable {
     private func makeHello(cfg: KMConfig) -> Msg {
         let (desk, dpis) = delegate?.localDeskAndDPIs() ?? (Desk(), [])
         let (hiddenMonitors, hiddenDpis) = delegate?.localHiddenMonitorsAndDPIs() ?? ([], [])
+        let (orientations, hiddenOrientations) = delegate?.localOrientations() ?? ([], [])
         lock.lock()
         let uport = udpBoundPort != 0 ? udpBoundPort : cfg.port
         lock.unlock()
@@ -924,7 +937,9 @@ public final class NetEngine: @unchecked Sendable {
             listenPort: cfg.port,
             lanIps: localIPv4Addresses(),
             hiddenMonitors: hiddenMonitors,
-            hiddenDpis: hiddenDpis
+            hiddenDpis: hiddenDpis,
+            orientations: orientations,
+            hiddenOrientations: hiddenOrientations
         )
     }
 
@@ -1759,10 +1774,10 @@ public final class NetEngine: @unchecked Sendable {
 
     private func handleMessage(sess: ActiveSession, msg: Msg, clipRx: inout IncomingClipState) {
         switch msg {
-        case let .hello(_, rawName, rawMonitors, udpPort, peerId, rawDpis, caps, num, app, _, rawListenPort, rawLanIps, rawHiddenMons, rawHiddenDpis):
+        case let .hello(_, rawName, rawMonitors, udpPort, peerId, rawDpis, caps, num, app, _, rawListenPort, rawLanIps, rawHiddenMons, rawHiddenDpis, rawOrients, rawHiddenOrients):
             let name = KMProto.sanitizeName(rawName)
-            let (monitors, dpis) = KMProto.sanitizeDesk(monitors: rawMonitors, dpis: rawDpis)
-            let (hiddenMonitors, hiddenDpis) = KMProto.sanitizeDesk(monitors: rawHiddenMons, dpis: rawHiddenDpis)
+            let (monitors, dpis, orientations) = KMProto.sanitizeDeskOrient(monitors: rawMonitors, dpis: rawDpis, orientations: rawOrients)
+            let (hiddenMonitors, hiddenDpis, hiddenOrientations) = KMProto.sanitizeDeskOrient(monitors: rawHiddenMons, dpis: rawHiddenDpis, orientations: rawHiddenOrients)
             let desk = Desk(monitors: monitors)
             let listenPort: UInt16 = rawListenPort > 0 ? rawListenPort : sess.listenPort
 
@@ -1802,8 +1817,10 @@ public final class NetEngine: @unchecked Sendable {
                 lanIps: rawLanIps,
                 desk: desk,
                 dpis: dpis,
+                orientations: orientations,
                 hiddenMonitors: hiddenMonitors,
                 hiddenDpis: hiddenDpis,
+                hiddenOrientations: hiddenOrientations,
                 caps: caps,
                 app: KMProto.sanitizeName(app),
                 num: num,
@@ -1967,6 +1984,10 @@ public final class NetEngine: @unchecked Sendable {
             }
         case let .setMonitorHidden(key, hidden, restoreAll):
             delegate?.netDidReceiveSetMonitorHidden(fromNodeId: sess.nodeId, key: key, hidden: hidden, restoreAll: restoreAll)
+        case .calibrate:
+            delegate?.netDidReceiveCalibrate(fromNodeId: sess.nodeId, msg: msg)
+        case let .calibrateLocal(axis):
+            delegate?.netDidReceiveCalibrateLocal(fromNodeId: sess.nodeId, axis: axis)
         default:
             break
         }

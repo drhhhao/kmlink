@@ -461,6 +461,8 @@ function makeMockSnapshot(): AppSnapshot {
       : isUpdDown
         ? { state: "down", version: "0.2.1", pct: 64, error: "" }
         : { state: "latest", version: "", pct: 0, error: "" },
+    supports_local_rotate: !isMac,
+    pending_rotation: null,
   };
 
   if (!isLegacy) {
@@ -971,6 +973,81 @@ function applyMockCmd(cmd: UiCmd): CmdReply {
       syncLegacyFieldsFromMulti(s);
       break;
     }
+    case "set_monitor_orientation": {
+      const localId = s.local_id || "local";
+      const targetId = cmd.node_id?.trim() || localId;
+      const deg = [0, 90, 180, 270].includes(cmd.orientation) ? cmd.orientation : 0;
+      const rotateList = (list: MonitorInfo[]) =>
+        list.map((m) => {
+          const mk = m.key || `${m.l},${m.t},${m.r},${m.b}`;
+          if (mk !== cmd.key) return m;
+          const prev = m.orientation ?? 0;
+          const swap = (prev % 180 !== 0) !== (deg % 180 !== 0);
+          const w = m.r - m.l;
+          const h = m.b - m.t;
+          const r = swap ? m.l + h : m.r;
+          const b = swap ? m.t + w : m.b;
+          return { ...m, r, b, key: `${m.l},${m.t},${r},${b}`, orientation: deg };
+        });
+      let prevDeg = 0;
+      let nodeNum = s.local_num;
+      let nodeName = s.local_name;
+      if (targetId === localId) {
+        if (s.supports_local_rotate === false) return { ok: false, error: "macOS 仅识别朝向" };
+        prevDeg = s.local_monitors.find((m) => (m.key || `${m.l},${m.t},${m.r},${m.b}`) === cmd.key)?.orientation ?? 0;
+        s.local_monitors = rotateList(s.local_monitors);
+      } else {
+        const p = (s.peers ?? []).find((x) => x.id === targetId);
+        if (!p || !p.connected) return { ok: false, error: "未连接对方" };
+        prevDeg = p.monitors.find((m) => (m.key || `${m.l},${m.t},${m.r},${m.b}`) === cmd.key)?.orientation ?? 0;
+        nodeNum = p.num;
+        nodeName = p.name;
+        p.monitors = rotateList(p.monitors);
+        syncLegacyFieldsFromMulti(s);
+      }
+      s.pending_rotation = {
+        node_id: targetId,
+        node_num: nodeNum,
+        node_name: nodeName,
+        role_label: cmd.key.startsWith("0,0,") ? "主屏" : "副屏",
+        orientation: deg,
+        prev_orientation: prevDeg,
+        expires_at_ms: Date.now() + 15_000,
+        total_ms: 15_000,
+      };
+      break;
+    }
+    case "confirm_monitor_orientation": {
+      if (!cmd.keep && s.pending_rotation) {
+        const pr = s.pending_rotation;
+        const localId = s.local_id || "local";
+        const revertList = (list: MonitorInfo[]) =>
+          list.map((m) => {
+            if ((m.orientation ?? 0) !== pr.orientation) return m;
+            const swap = (pr.orientation % 180 !== 0) !== (pr.prev_orientation % 180 !== 0);
+            const w = m.r - m.l;
+            const h = m.b - m.t;
+            const r = swap ? m.l + h : m.r;
+            const b = swap ? m.t + w : m.b;
+            return { ...m, r, b, key: `${m.l},${m.t},${r},${b}`, orientation: pr.prev_orientation };
+          });
+        if (pr.node_id === localId) {
+          s.local_monitors = revertList(s.local_monitors);
+        } else {
+          const p = (s.peers ?? []).find((x) => x.id === pr.node_id);
+          if (p) {
+            p.monitors = revertList(p.monitors);
+            syncLegacyFieldsFromMulti(s);
+          }
+        }
+      }
+      s.pending_rotation = null;
+      break;
+    }
+    case "start_calibration":
+    case "start_local_calibration":
+    case "cancel_calibration":
+      break;
     case "set_port": {
       if (!Number.isInteger(cmd.port) || cmd.port < 1 || cmd.port > 65535) {
         return { ok: false, error: "端口须为 1～65535" };

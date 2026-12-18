@@ -425,33 +425,59 @@ public struct KMConfig: Codable, Equatable, Sendable {
         "\(r.l),\(r.t),\(r.r),\(r.b)"
     }
 
+    /// Splits OS-reported monitors (with DPIs & orientations) into active & hidden sets, strictly keeping ≥ 1 active monitor.
+    public static func splitMonitorsFull(
+        monitors: [KMRect],
+        dpis: [UInt32],
+        orientations: [UInt16],
+        hiddenKeys: Set<String>
+    ) -> (
+        activeDesk: Desk,
+        activeDpis: [UInt32],
+        activeOrientations: [UInt16],
+        hiddenMonitors: [KMRect],
+        hiddenDpis: [UInt32],
+        hiddenOrientations: [UInt16]
+    ) {
+        let fullO: [UInt16] = monitors.indices.map { i in
+            KMProto.sanitizeOrientation(i < orientations.count ? orientations[i] : 0)
+        }
+        if hiddenKeys.isEmpty || monitors.count <= 1 {
+            return (Desk(monitors: monitors), dpis, fullO, [], [], [])
+        }
+        var actR: [KMRect] = []
+        var actD: [UInt32] = []
+        var actO: [UInt16] = []
+        var hidR: [KMRect] = []
+        var hidD: [UInt32] = []
+        var hidO: [UInt16] = []
+        for (i, r) in monitors.enumerated() {
+            let d: UInt32 = i < dpis.count ? dpis[i] : 96
+            let o: UInt16 = fullO[i]
+            if hiddenKeys.contains(monitorKey(r)) {
+                hidR.append(r)
+                hidD.append(d)
+                hidO.append(o)
+            } else {
+                actR.append(r)
+                actD.append(d)
+                actO.append(o)
+            }
+        }
+        if actR.isEmpty {
+            return (Desk(monitors: monitors), dpis, fullO, [], [], [])
+        }
+        return (Desk(monitors: actR), actD, actO, hidR, hidD, hidO)
+    }
+
     /// Splits OS-reported monitors into active & hidden sets, strictly keeping at least 1 active monitor.
     public static func splitMonitorsByHidden(
         monitors: [KMRect],
         dpis: [UInt32],
         hiddenKeys: Set<String>
     ) -> (activeDesk: Desk, activeDpis: [UInt32], hiddenMonitors: [KMRect], hiddenDpis: [UInt32]) {
-        if hiddenKeys.isEmpty || monitors.count <= 1 {
-            return (Desk(monitors: monitors), dpis, [], [])
-        }
-        var actR: [KMRect] = []
-        var actD: [UInt32] = []
-        var hidR: [KMRect] = []
-        var hidD: [UInt32] = []
-        for (i, r) in monitors.enumerated() {
-            let d: UInt32 = i < dpis.count ? dpis[i] : 96
-            if hiddenKeys.contains(monitorKey(r)) {
-                hidR.append(r)
-                hidD.append(d)
-            } else {
-                actR.append(r)
-                actD.append(d)
-            }
-        }
-        if actR.isEmpty {
-            return (Desk(monitors: monitors), dpis, [], [])
-        }
-        return (Desk(monitors: actR), actD, hidR, hidD)
+        let r = splitMonitorsFull(monitors: monitors, dpis: dpis, orientations: [], hiddenKeys: hiddenKeys)
+        return (r.activeDesk, r.activeDpis, r.hiddenMonitors, r.hiddenDpis)
     }
 
     public func isPeerPaused(_ id: String) -> Bool {
@@ -598,30 +624,37 @@ public struct CachedPeerInfo: Codable, Equatable, Sendable {
     public var name: String
     public var monitors: [KMRect]
     public var dpis: [UInt32]
+    public var orientations: [UInt16]
     public var hiddenMonitors: [KMRect]
     public var hiddenDpis: [UInt32]
+    public var hiddenOrientations: [UInt16]
     public var lastAddr: String
 
     public init(
         name: String = "",
         monitors: [KMRect] = [],
         dpis: [UInt32] = [],
+        orientations: [UInt16] = [],
         hiddenMonitors: [KMRect] = [],
         hiddenDpis: [UInt32] = [],
+        hiddenOrientations: [UInt16] = [],
         lastAddr: String = ""
     ) {
         self.name = name
         self.monitors = monitors
         self.dpis = dpis
+        self.orientations = orientations
         self.hiddenMonitors = hiddenMonitors
         self.hiddenDpis = hiddenDpis
+        self.hiddenOrientations = hiddenOrientations
         self.lastAddr = lastAddr
     }
 
     private enum CodingKeys: String, CodingKey {
-        case name, monitors, dpis
+        case name, monitors, dpis, orientations
         case hiddenMonitors = "hidden_monitors"
         case hiddenDpis = "hidden_dpis"
+        case hiddenOrientations = "hidden_orientations"
         case lastAddr = "last_addr"
     }
 
@@ -630,8 +663,10 @@ public struct CachedPeerInfo: Codable, Equatable, Sendable {
         self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         self.monitors = try c.decodeIfPresent([KMRect].self, forKey: .monitors) ?? []
         self.dpis = try c.decodeIfPresent([UInt32].self, forKey: .dpis) ?? []
+        self.orientations = try c.decodeIfPresent([UInt16].self, forKey: .orientations) ?? []
         self.hiddenMonitors = try c.decodeIfPresent([KMRect].self, forKey: .hiddenMonitors) ?? []
         self.hiddenDpis = try c.decodeIfPresent([UInt32].self, forKey: .hiddenDpis) ?? []
+        self.hiddenOrientations = try c.decodeIfPresent([UInt16].self, forKey: .hiddenOrientations) ?? []
         self.lastAddr = try c.decodeIfPresent(String.self, forKey: .lastAddr) ?? ""
     }
 }

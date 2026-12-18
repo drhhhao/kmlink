@@ -80,6 +80,9 @@ const TIMER_CLIP: usize = 1;
 const TIMER_DISPLAY: usize = 2;
 const TIMER_CONFIG: usize = 3;
 const TIMER_WRITE: usize = 4;
+const TIMER_ORIENT_REVERT: usize = 5;
+const TIMER_REMOTE_ROT_EXPIRE: usize = 6;
+const ORIENT_CONFIRM_MS: u32 = 15_000;
 
 /// 剪贴板变化防抖（毫秒）：合并同一应用连续多次 SetClipboardData，同时尽量短以便快速跨屏粘贴。
 const CLIP_DEBOUNCE_MS: u32 = 50;
@@ -756,11 +759,17 @@ struct State {
     cfg_seen: Option<SystemTime>,
     cfg_bad: Option<SystemTime>,
     desk: Desk,
-    /// 本机各活跃显示器的有效 DPI（和 desk.monitors 一一对应），随 Hello 发给对方。
+    /// 本机各活跃显示器的有效 DPI 与方向角（和 desk.monitors 一一对应），随 Hello 发给对方。
     dpis: Vec<u32>,
-    /// 本机已屏蔽（隐藏）的显示器矩形与对应 DPI，随 Hello 发给对端展示与远程恢复。
+    orientations: Vec<u16>,
+    /// 本机已屏蔽（隐藏）的显示器矩形、对应 DPI 与方向角，随 Hello 发给对端展示与远程恢复。
     hidden_monitors: Vec<crate::geom::Rect>,
     hidden_dpis: Vec<u32>,
+    hidden_orientations: Vec<u16>,
+    /// 本机待确认的系统旋转记录（15 秒内未确认自动还原）。
+    local_pending_rot: Option<sys::AppliedOrientation>,
+    /// 递增校准会话 ID。
+    calib_seq: u64,
     /// 上次写进 status.json 的内容（t = 0；变了才写）。
     status_file: Option<StatusFile>,
     /// 上次写 status.json 失败了（连续失败只记一次日志）。
@@ -1032,6 +1041,14 @@ impl State {
             ToDesktop::HideCursor => cursor::hide(),
             ToDesktop::ShowCursor => cursor::show(),
             ToDesktop::Status => {
+                // 若正在校准的目标对端断线或全局暂停，自动安全关闭校准覆盖层
+                if let Some(pid) = crate::calibrate::active_peer_id() {
+                    let st = self.hub.status();
+                    let still_up = !st.paused && st.peers.get(&pid).is_some_and(|p| p.connected);
+                    if !still_up {
+                        crate::calibrate::close();
+                    }
+                }
                 self.refresh_tray();
                 crate::panel::refresh(self.panel_view());
                 self.push_ipc_snapshot();
@@ -1051,6 +1068,33 @@ impl State {
                     log!("对端请求调整本机屏幕屏蔽被拒绝：{e}");
                 } else {
                     self.push_ipc_snapshot();
+                }
+            }
+            ToDesktop::SetMonitorOrientation { key, orientation, revert_after_ms } => {
+                let ms = if revert_after_ms == 0 { ORIENT_CONFIRM_MS } else { revert_after_ms.clamp(3_000, 60_000) };
+                if let Err(e) = self.apply_local_monitor_orientation(&key, orientation, ms, false) {
+                    log!("对端请求旋转本机屏幕失败：{e}");
+                } else {
+                    self.push_ipc_snapshot();
+                }
+            }
+            ToDesktop::ConfirmMonitorOrientation { keep } => {
+                self.confirm_local_monitor_orientation(keep);
+                self.push_ipc_snapshot();
+            }
+            ToDesktop::Calibrate { from_id, msg, .. } => {
+                let cfg = self.hub.cfg();
+                let st = self.hub.status();
+                let peer_ids: Vec<String> = st.peers.keys().cloned().collect();
+                let (local_num, _) =
+                    config::assign_display_nums(&cfg.node_id, cfg.num, cfg.layout.layout.side, &peer_ids);
+                crate::calibrate::handle_remote(&from_id, &cfg.name, local_num, &self.desk, msg);
+                self.drain_calib_events();
+            }
+            ToDesktop::CalibrateLocal { axis } => {
+                let ax = (!axis.trim().is_empty()).then(|| crate::geom::CalibrationAxis::parse(&axis));
+                if let Err(e) = crate::calibrate::start_local_multi(self.desk.monitors.clone(), ax) {
+                    log!("对端请求启动本机多屏校准失败：{e}");
                 }
             }
             ToDesktop::KbdTipGone => island::keyboard_gone(),
@@ -1919,8 +1963,10 @@ impl State {
                             &c,
                             self.desk.clone(),
                             self.dpis.clone(),
+                            self.orientations.clone(),
                             self.hidden_monitors.clone(),
                             self.hidden_dpis.clone(),
+                            self.hidden_orientations.clone(),
                         ));
                         self.persist_cfg(&c, "IPC 保存本机名失败", |d| d.name = clean);
                     }
@@ -1961,8 +2007,10 @@ impl State {
                                 &c,
                                 self.desk.clone(),
                                 self.dpis.clone(),
+                                self.orientations.clone(),
                                 self.hidden_monitors.clone(),
                                 self.hidden_dpis.clone(),
+                                self.hidden_orientations.clone(),
                             ));
                             self.persist_cfg(&c, "IPC 保存本机名失败", |d| d.name = clean);
                         }
@@ -2440,7 +2488,11 @@ impl State {
                                 });
                                 added_to_cfg = true;
                             }
-                        } else if !addr_trim.is_empty() && addr_trim != crate::net::CABLE_ADDR && g.peers.len() < proto::MAX_PEERS {
+                        } else if !addr_trim.is_empty()
+                            && addr_trim != crate::net::CABLE_ADDR
+                            && addr_trim != crate::net::BT_ADDR
+                            && g.peers.len() < proto::MAX_PEERS
+                        {
                             reconn_nid = if id_trim.starts_with("addr:") {
                                 String::new()
                             } else {
@@ -2470,8 +2522,10 @@ impl State {
                                 name: reconn_name,
                                 monitors: Vec::new(),
                                 dpis: Vec::new(),
+                                orientations: Vec::new(),
                                 hidden_monitors: Vec::new(),
                                 hidden_dpis: Vec::new(),
+                                hidden_orientations: Vec::new(),
                                 last_addr: reconn_dial.clone(),
                             },
                         );
@@ -2573,6 +2627,173 @@ impl State {
                     }
                     Ok(())
                 }
+            }
+            UiCmd::SetMonitorOrientation { node_id, key, orientation } => {
+                let target_id = node_id.trim();
+                let deg = crate::proto::sanitize_orientation(orientation);
+                let cur = self.hub.cfg();
+                if target_id.is_empty() || target_id == cur.node_id {
+                    self.apply_local_monitor_orientation(&key, deg, ORIENT_CONFIRM_MS, true)
+                } else {
+                    let st = self.hub.status();
+                    match st.peers.get(target_id) {
+                        Some(p) if p.connected => {
+                            if p.caps & crate::proto::CAP_DISPLAY_ROTATE == 0 {
+                                Err("该设备仅支持自动识别朝向，不支持远程旋转".into())
+                            } else {
+                                let role_label = if key.trim().starts_with("0,0,") {
+                                    "主屏".to_string()
+                                } else {
+                                    "副屏".to_string()
+                                };
+                                let prev_orientation = p
+                                    .monitors
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, r)| config::monitor_key(**r) == key.trim())
+                                    .and_then(|(i, _)| p.orientations.get(i).copied())
+                                    .unwrap_or(0);
+                                let peer_ids: Vec<String> = st.peers.keys().cloned().collect();
+                                let (_, num_map) = config::assign_display_nums(
+                                    &cur.node_id,
+                                    cur.num,
+                                    cur.layout.layout.side,
+                                    &peer_ids,
+                                );
+                                let peer_num = num_map.get(target_id).copied().unwrap_or(2);
+                                log!("IPC：请求对端 {target_id} 将屏幕 {key} 旋转至 {deg}°");
+                                self.hub.send_to(
+                                    target_id,
+                                    Msg::SetMonitorOrientation {
+                                        key: key.trim().to_string(),
+                                        orientation: deg,
+                                        revert_after_ms: ORIENT_CONFIRM_MS,
+                                    },
+                                );
+                                let expires = config::now_ms().saturating_add(ORIENT_CONFIRM_MS as u64);
+                                self.hub.set_status(|s| {
+                                    s.pending_rotation = Some(crate::hub::PendingRotationInfo {
+                                        node_id: target_id.to_string(),
+                                        node_num: peer_num,
+                                        node_name: p.name.clone(),
+                                        role_label,
+                                        orientation: deg,
+                                        prev_orientation,
+                                        expires_at_ms: expires,
+                                        total_ms: ORIENT_CONFIRM_MS,
+                                    });
+                                });
+                                unsafe {
+                                    SetTimer(Some(self.hwnd), TIMER_REMOTE_ROT_EXPIRE, ORIENT_CONFIRM_MS + 400, None);
+                                }
+                                Ok(())
+                            }
+                        }
+                        _ => Err("未连接对方".into()),
+                    }
+                }
+            }
+            UiCmd::ConfirmMonitorOrientation { node_id, keep } => {
+                let cur = self.hub.cfg();
+                let pending_id = self
+                    .hub
+                    .status()
+                    .pending_rotation
+                    .as_ref()
+                    .map(|p| p.node_id.clone())
+                    .unwrap_or_default();
+                let target_id = if !node_id.trim().is_empty() { node_id.trim() } else { pending_id.as_str() };
+                if target_id.is_empty() || target_id == cur.node_id {
+                    self.confirm_local_monitor_orientation(keep);
+                } else {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_REMOTE_ROT_EXPIRE);
+                    }
+                    self.hub.send_to(target_id, Msg::ConfirmMonitorOrientation { keep });
+                    self.hub.set_status(|s| {
+                        s.pending_rotation = None;
+                    });
+                }
+                Ok(())
+            }
+            UiCmd::StartCalibration { peer_id, axis, dual } => {
+                let pid = peer_id.trim();
+                let cur = self.hub.cfg();
+                let st = self.hub.status();
+                match st.peers.get(pid).filter(|p| p.connected) {
+                    None => Err("目标电脑未在线".into()),
+                    Some(peer) if peer.caps & crate::proto::CAP_CALIBRATE == 0 => {
+                        Err("对方版本较旧，请升级后再使用跨屏校准".into())
+                    }
+                    Some(peer) => {
+                        let local_pos = cur.canvas.nodes.get(&cur.node_id).copied().unwrap_or_default();
+                        let peer_desk = if peer.monitors.is_empty() {
+                            Desk::new(vec![crate::geom::Rect::new(0, 0, 1920, 1080)])
+                        } else {
+                            Desk::new(peer.monitors.clone())
+                        };
+                        let peer_pos = cur.canvas.nodes.get(pid).copied().unwrap_or_else(|| {
+                            crate::geom::layout_to_peer_pos(&self.desk, &peer_desk, &cur.layout.layout, local_pos)
+                        });
+                        let cur_layout = crate::geom::canvas_to_layout(&self.desk, local_pos, &peer_desk, peer_pos);
+                        let init_axis = match axis.as_deref() {
+                            Some(s) => crate::geom::CalibrationAxis::parse(s),
+                            None => {
+                                if cur_layout.side.horizontal() {
+                                    crate::geom::CalibrationAxis::Horizontal
+                                } else {
+                                    crate::geom::CalibrationAxis::Vertical
+                                }
+                            }
+                        };
+                        self.calib_seq = self.calib_seq.wrapping_add(1).max(1);
+                        let session_id = (config::now_ms() << 12) ^ self.calib_seq;
+                        let start_msg = crate::calibrate::start_host(crate::calibrate::HostInit {
+                            session_id,
+                            peer_id: pid.to_string(),
+                            peer_name: peer.name.clone(),
+                            local_desk: self.desk.clone(),
+                            local_pos,
+                            peer_desk,
+                            peer_pos,
+                            axis: init_axis,
+                            dual: dual.unwrap_or(false),
+                            side: cur_layout.side,
+                        });
+                        log!("IPC：发起与 {pid}（{}）的跨屏位置校准", peer.name);
+                        self.hub.send_to(pid, start_msg);
+                        Ok(())
+                    }
+                }
+            }
+            UiCmd::StartLocalCalibration { node_id, axis } => {
+                let target_id = node_id.trim();
+                let cur = self.hub.cfg();
+                if target_id.is_empty() || target_id == cur.node_id {
+                    let ax = axis.as_deref().map(crate::geom::CalibrationAxis::parse);
+                    crate::calibrate::start_local_multi(self.desk.monitors.clone(), ax)
+                } else {
+                    let st = self.hub.status();
+                    match st.peers.get(target_id).filter(|p| p.connected) {
+                        None => Err("目标电脑未在线".into()),
+                        Some(p) if p.caps & crate::proto::CAP_CALIBRATE == 0 => {
+                            Err("对方版本较旧，不支持多屏校准".into())
+                        }
+                        Some(p) if p.monitors.len() < 2 => Err("该电脑仅有 1 块活跃屏幕".into()),
+                        Some(_) => {
+                            self.hub.send_to(
+                                target_id,
+                                Msg::CalibrateLocal { axis: axis.unwrap_or_default() },
+                            );
+                            Ok(())
+                        }
+                    }
+                }
+            }
+            UiCmd::CancelCalibration => {
+                crate::calibrate::cancel_and_notify();
+                self.drain_calib_events();
+                Ok(())
             }
             UiCmd::SetKey { key } => {
                 let k: String = key.chars().filter(|c| !c.is_whitespace()).collect();
@@ -2871,6 +3092,23 @@ impl State {
                     self.try_write(p);
                 }
             }
+            TIMER_ORIENT_REVERT => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_ORIENT_REVERT);
+                }
+                log!("本机屏幕旋转 15 秒未确认，自动还原原朝向");
+                self.confirm_local_monitor_orientation(false);
+                self.push_ipc_snapshot();
+            }
+            TIMER_REMOTE_ROT_EXPIRE => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_REMOTE_ROT_EXPIRE);
+                }
+                self.hub.set_status(|s| {
+                    s.pending_rotation = None;
+                });
+                self.push_ipc_snapshot();
+            }
             _ => {}
         }
     }
@@ -2988,7 +3226,7 @@ impl State {
     }
 
     fn apply_local_monitor_hidden(&mut self, key: &str, hidden: bool, restore_all: bool) -> Result<(), String> {
-        let (all_desk, all_dpis) = sys::monitors_dpi();
+        let (all_desk, _all_dpis) = sys::monitors_dpi();
         let cur = self.hub.cfg();
         let mut next_hidden = cur.hidden_monitors.clone();
         if restore_all {
@@ -3033,15 +3271,17 @@ impl State {
         self.persist_cfg(&c, "保存屏幕屏蔽配置失败", move |d| {
             d.hidden_monitors = saved;
         });
-        let (act_desk, act_dpis, hid_mons, hid_dpis) =
-            config::split_monitors_by_hidden(&all_desk.monitors, &all_dpis, &c.hidden_monitors);
+        let (act_desk, act_dpis, act_orients, hid_mons, hid_dpis, hid_orients) =
+            sys::active_monitors_full(&c.hidden_monitors);
         self.desk = act_desk.clone();
         self.dpis = act_dpis.clone();
+        self.orientations = act_orients.clone();
         self.hidden_monitors = hid_mons.clone();
         self.hidden_dpis = hid_dpis.clone();
+        self.hidden_orientations = hid_orients.clone();
         self.hub.to_input(ToInput::Config(Box::new(c.clone())));
         self.hub.to_input(ToInput::LocalDesk(act_desk.clone()));
-        self.hub.send(hello(&c, act_desk, act_dpis, hid_mons, hid_dpis));
+        self.hub.send(hello(&c, act_desk, act_dpis, act_orients, hid_mons, hid_dpis, hid_orients));
         log!(
             "本机屏幕屏蔽已更新：活跃 {} 块，已屏蔽 {} 块",
             self.desk.monitors.len(),
@@ -3050,25 +3290,189 @@ impl State {
         Ok(())
     }
 
+    fn apply_local_monitor_orientation(
+        &mut self,
+        key: &str,
+        orientation: u16,
+        revert_after_ms: u32,
+        show_banner: bool,
+    ) -> Result<(), String> {
+        let key_trim = key.trim();
+        let deg = crate::proto::sanitize_orientation(orientation);
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_ORIENT_REVERT);
+        }
+        let applied = sys::set_monitor_orientation(key_trim, deg, false)?;
+        if applied.prev_orientation == applied.new_orientation {
+            return Ok(());
+        }
+        let role_label = if key_trim.starts_with("0,0,") { "主屏".to_string() } else { "副屏".to_string() };
+        let prev_deg = applied.prev_orientation;
+        self.local_pending_rot = Some(applied);
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_ORIENT_REVERT, revert_after_ms.max(3_000), None);
+        }
+        if show_banner {
+            let cur = self.hub.cfg();
+            let st = self.hub.status();
+            let peer_ids: Vec<String> = st.peers.keys().cloned().collect();
+            let (local_num, _) =
+                config::assign_display_nums(&cur.node_id, cur.num, cur.layout.layout.side, &peer_ids);
+            let expires = config::now_ms().saturating_add(revert_after_ms as u64);
+            self.hub.set_status(|s| {
+                s.pending_rotation = Some(crate::hub::PendingRotationInfo {
+                    node_id: cur.node_id.clone(),
+                    node_num: local_num,
+                    node_name: cur.name.clone(),
+                    role_label,
+                    orientation: deg,
+                    prev_orientation: prev_deg,
+                    expires_at_ms: expires,
+                    total_ms: revert_after_ms,
+                });
+            });
+        }
+        log!("本机屏幕 {key_trim} 已动态旋转至 {deg}°（{}s 内待确认）", revert_after_ms / 1000);
+        self.display_changed();
+        Ok(())
+    }
+
+    fn confirm_local_monitor_orientation(&mut self, keep: bool) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_ORIENT_REVERT);
+        }
+        if let Some(applied) = self.local_pending_rot.take() {
+            if keep {
+                if let Err(e) = sys::persist_monitor_orientation(&applied) {
+                    log!("持久化本机屏幕旋转失败：{e}");
+                } else {
+                    log!("本机屏幕方向 {}° 已确认保留", applied.new_orientation);
+                }
+            } else if let Err(e) = sys::revert_monitor_orientation(&applied) {
+                log!("还原本机屏幕方向失败：{e}");
+            } else {
+                log!("本机屏幕方向已还原至 {}°", applied.prev_orientation);
+            }
+            self.display_changed();
+        }
+        let local_id = self.hub.cfg().node_id;
+        self.hub.set_status(|s| {
+            if s.pending_rotation.as_ref().is_some_and(|p| p.node_id.is_empty() || p.node_id == local_id) {
+                s.pending_rotation = None;
+            }
+        });
+    }
+
+    fn drain_calib_events(&mut self) {
+        for ev in crate::calibrate::take_events() {
+            match ev {
+                crate::calibrate::CalibEvent::Sync { target_id, msg } => {
+                    self.hub.send_to(target_id, msg);
+                }
+                crate::calibrate::CalibEvent::Cancel { target_id, session_id } => {
+                    self.hub.send_to(
+                        target_id,
+                        Msg::Calibrate {
+                            session_id,
+                            action: "cancel".into(),
+                            axis: String::new(),
+                            dual: false,
+                            side: String::new(),
+                            peer_a: 0,
+                            peer_b: 0,
+                            peer_touched: false,
+                            active_line: 0,
+                        },
+                    );
+                }
+                crate::calibrate::CalibEvent::Apply { target_id, result, session_id } => {
+                    log!(
+                        "跨屏校准完成：对端 {target_id} → pos=({}, {}), scale={:.2}, side={:?}, offset={}",
+                        result.peer_pos.x,
+                        result.peer_pos.y,
+                        result.peer_pos.scale,
+                        result.layout.side,
+                        result.offset
+                    );
+                    self.hub.send_to(
+                        target_id.clone(),
+                        Msg::Calibrate {
+                            session_id,
+                            action: "apply".into(),
+                            axis: String::new(),
+                            dual: false,
+                            side: String::new(),
+                            peer_a: 0,
+                            peer_b: 0,
+                            peer_touched: false,
+                            active_line: 0,
+                        },
+                    );
+                    let rev;
+                    let nodes_saved;
+                    let layout_saved = result.layout;
+                    {
+                        let mut g = self.hub.cfg.write().unwrap();
+                        rev = config::next_rev(g.canvas.rev.max(g.layout.rev));
+                        let my_nid = g.node_id.clone();
+                        if !my_nid.is_empty() && !g.canvas.nodes.contains_key(&my_nid) {
+                            g.canvas.nodes.insert(my_nid, NodePos::default());
+                        }
+                        g.canvas.nodes.insert(target_id.clone(), result.peer_pos);
+                        g.canvas.rev = rev;
+                        g.layout.layout = layout_saved;
+                        g.layout.rev = rev;
+                        nodes_saved = g.canvas.nodes.clone();
+                    }
+                    let c = self.hub.cfg();
+                    self.persist_cfg(&c, "保存跨屏校准结果失败", move |d| {
+                        d.canvas.rev = rev;
+                        d.canvas.nodes = nodes_saved;
+                        d.layout.layout = layout_saved;
+                        d.layout.rev = rev;
+                    });
+                    self.hub.to_input(ToInput::Config(Box::new(c.clone())));
+                    self.hub.broadcast(crate::net::canvas_msg(&c));
+                    self.push_ipc_snapshot();
+                }
+                crate::calibrate::CalibEvent::ApplyLocalMonitors { updates } => {
+                    if let Err(e) = sys::set_monitors_positions(&updates) {
+                        log!("写入本机多屏校准排布失败：{e}");
+                    } else {
+                        log!("本机多屏相对位置校准已写入系统并持久化");
+                        self.display_changed();
+                    }
+                }
+            }
+        }
+    }
+
     fn display_changed(&mut self) {
         let c = self.hub.cfg();
-        let (d, dpis, hid_mons, hid_dpis) = sys::active_monitors_dpi(&c.hidden_monitors);
+        let (d, dpis, orients, hid_mons, hid_dpis, hid_orients) = sys::active_monitors_full(&c.hidden_monitors);
         if d.is_empty()
-            || (d == self.desk && dpis == self.dpis && hid_mons == self.hidden_monitors && hid_dpis == self.hidden_dpis)
+            || (d == self.desk
+                && dpis == self.dpis
+                && orients == self.orientations
+                && hid_mons == self.hidden_monitors
+                && hid_dpis == self.hidden_dpis
+                && hid_orients == self.hidden_orientations)
         {
             return;
         }
         if d != self.desk {
-            log!("显示器变化：{:?}（已屏蔽 {} 块）", d.monitors, hid_mons.len());
+            log!("显示器变化：{:?}（朝向 {orients:?}，已屏蔽 {} 块）", d.monitors, hid_mons.len());
             self.desk = d.clone();
             self.hub.to_input(ToInput::LocalDesk(d.clone()));
         } else {
-            log!("显示器缩放或屏蔽列表变化：{dpis:?}");
+            log!("显示器缩放或朝向变化：dpi={dpis:?}, orient={orients:?}");
         }
         self.dpis = dpis.clone();
+        self.orientations = orients.clone();
         self.hidden_monitors = hid_mons.clone();
         self.hidden_dpis = hid_dpis.clone();
-        self.hub.send(hello(&c, d, dpis, hid_mons, hid_dpis));
+        self.hidden_orientations = hid_orients.clone();
+        self.hub.send(hello(&c, d, dpis, orients, hid_mons, hid_dpis, hid_orients));
         self.push_ipc_snapshot();
     }
 
@@ -3136,22 +3540,26 @@ impl State {
             self.hub.to_net(Out::WakeDialer);
         }
         if c.hidden_monitors != old.hidden_monitors {
-            let (d, dpis, hid_mons, hid_dpis) = sys::active_monitors_dpi(&c.hidden_monitors);
+            let (d, dpis, orients, hid_mons, hid_dpis, hid_orients) = sys::active_monitors_full(&c.hidden_monitors);
             if !d.is_empty() {
                 self.desk = d.clone();
                 self.dpis = dpis.clone();
+                self.orientations = orients.clone();
                 self.hidden_monitors = hid_mons.clone();
                 self.hidden_dpis = hid_dpis.clone();
+                self.hidden_orientations = hid_orients.clone();
                 self.hub.to_input(ToInput::LocalDesk(d.clone()));
-                self.hub.send(hello(&c, d, dpis, hid_mons, hid_dpis));
+                self.hub.send(hello(&c, d, dpis, orients, hid_mons, hid_dpis, hid_orients));
             }
         } else if c.name != old.name || c.port != old.port || c.num != old.num {
             self.hub.send(hello(
                 &c,
                 self.desk.clone(),
                 self.dpis.clone(),
+                self.orientations.clone(),
                 self.hidden_monitors.clone(),
                 self.hidden_dpis.clone(),
+                self.hidden_orientations.clone(),
             ));
         }
         if c.input.kbd_follow != old.input.kbd_follow {
@@ -3169,8 +3577,10 @@ fn hello(
     c: &Config,
     d: Desk,
     dpis: Vec<u32>,
+    orientations: Vec<u16>,
     hidden_monitors: Vec<crate::geom::Rect>,
     hidden_dpis: Vec<u32>,
+    hidden_orientations: Vec<u16>,
 ) -> Msg {
     Msg::Hello {
         ver: PROTO_VERSION,
@@ -3187,6 +3597,8 @@ fn hello(
         lan_ips: crate::net::local_lan_ips(),
         hidden_monitors,
         hidden_dpis,
+        orientations,
+        hidden_orientations,
     }
 }
 
@@ -3438,7 +3850,8 @@ fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, show_settings: bool) {
     };
     let tray = build_tray(&items, &st);
 
-    let (desk, dpis, hidden_monitors, hidden_dpis) = sys::active_monitors_dpi(&cfg.hidden_monitors);
+    let (desk, dpis, orientations, hidden_monitors, hidden_dpis, hidden_orientations) =
+        sys::active_monitors_full(&cfg.hidden_monitors);
     let state = State {
         hub: hub.clone(),
         hwnd,
@@ -3458,8 +3871,12 @@ fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, show_settings: bool) {
         cfg_bad: None,
         desk,
         dpis,
+        orientations,
         hidden_monitors,
         hidden_dpis,
+        hidden_orientations,
+        local_pending_rot: None,
+        calib_seq: 0,
         status_file: None,
         status_failed: false,
         shown: Some((st.connected, tip_text(&st))),
@@ -3501,9 +3918,12 @@ fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, show_settings: bool) {
         unsafe {
             DispatchMessageW(&msg);
         }
+        let _ = with_state(|s| s.drain_calib_events());
     }
 
-    // 清理：之后的叫醒改回线程消息（没人收也无妨）
+    // 清理：关闭校准层、还原未确认旋转、之后的叫醒改回线程消息
+    crate::calibrate::close();
+    let _ = with_state(|s| s.confirm_local_monitor_orientation(false));
     hub.set_desktop_hwnd(0);
     MenuEvent::set_event_handler(None);
     unsafe {
@@ -3512,6 +3932,8 @@ fn run(hub: Arc<Hub>, rx: Receiver<ToDesktop>, show_settings: bool) {
         let _ = KillTimer(Some(hwnd), TIMER_CLIP);
         let _ = KillTimer(Some(hwnd), TIMER_DISPLAY);
         let _ = KillTimer(Some(hwnd), TIMER_WRITE);
+        let _ = KillTimer(Some(hwnd), TIMER_ORIENT_REVERT);
+        let _ = KillTimer(Some(hwnd), TIMER_REMOTE_ROT_EXPIRE);
     }
     let state = STATE.with(|s| s.borrow_mut().take());
     drop(state); // 托盘图标随之移除

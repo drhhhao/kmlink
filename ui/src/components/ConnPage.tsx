@@ -529,11 +529,11 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
                 />
                 <button
                   type="button"
-                  className="ed-btn sm primary"
+                  className="ed-btn primary"
                   disabled={atPeerLimit || adding || addText.trim() === ""}
                   onClick={() => void handleAddPeer()}
                 >
-                  <PlusIcon size={11} />
+                  <PlusIcon size={12} />
                   <span>添加</span>
                 </button>
                 {snap.supports_port_edit && (
@@ -623,7 +623,7 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
                               title="已开启全部暂停，请点右上角全部继续"
                               aria-label={`${peer.name} 已随全部暂停`}
                             >
-                              <PauseIcon size={10} />
+                              <PauseIcon size={12} />
                               <span>暂停</span>
                             </button>
                           ) : isPeerPaused ? (
@@ -634,7 +634,7 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
                               aria-label={`继续 ${peer.name}`}
                               onClick={() => void handleTogglePeerPause(peer, false)}
                             >
-                              <PlayIcon size={10} />
+                              <PlayIcon size={12} />
                               <span>继续</span>
                             </button>
                           ) : (
@@ -645,7 +645,7 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
                               aria-label={`暂停 ${peer.name}`}
                               onClick={() => void handleTogglePeerPause(peer, true)}
                             >
-                              <PauseIcon size={10} />
+                              <PauseIcon size={12} />
                               <span>暂停</span>
                             </button>
                           ))}
@@ -689,7 +689,7 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
                           aria-label={`重连 ${dp.name}`}
                           onClick={() => void handleReconnectPeer(dp)}
                         >
-                          <RefreshIcon size={11} />
+                          <RefreshIcon size={12} />
                           <span>重连</span>
                         </button>
                         <button
@@ -699,7 +699,7 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
                           aria-label={`清除 ${dp.name} 记录`}
                           onClick={() => void handleForgetDisconnectedPeer(dp)}
                         >
-                          <WinCloseIcon size={11} />
+                          <WinCloseIcon size={12} />
                         </button>
                       </div>
                     </div>
@@ -841,7 +841,7 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
                 <>
                   <div className="pop-backdrop" onClick={() => setPopover(false)} />
                   <div className="ed-popover" role="dialog" aria-label="确认更换密钥">
-                    <div className="pop-title">{supportsMulti ? "换新后所有电脑须重新粘贴" : "换新后两台须重新粘贴"}</div>
+                    <div className="pop-title">{supportsMulti ? "换新后各台须重贴" : "换新后两台须重贴"}</div>
                     <div className="pop-actions">
                       <button type="button" className="ed-btn sm" onClick={() => setPopover(false)}>
                         取消
@@ -863,7 +863,17 @@ export const ConnPage: React.FC<ConnPageProps> = ({ snap, resetSeq = 0, onCmd })
             <span className="row-s">局域网地址</span>
           </div>
           <div className="row-r">
-            <span className="mono-val" title={snap.local_ips.join(" / ")} style={{ marginRight: 6 }}>
+            <span
+              className="mono-val"
+              title={snap.local_ips.join(" / ")}
+              style={{
+                marginRight: 6,
+                maxWidth: 168,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
               {primaryIp}
             </span>
             <button

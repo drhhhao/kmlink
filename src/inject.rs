@@ -126,6 +126,8 @@ struct Inner {
     fail_yield: Option<u32>,
     /// 鼠标位置平滑播放
     play: Playout,
+    /// `play` 里保留的抖动分布所属会话（换会话时完整清零，同会话再次跨入时保留先验）
+    play_sid: Option<u64>,
     /// 正在只收键盘的会话号、对端 node_id 与轮次（键盘跟随）
     kbd_sid: Option<u64>,
     kbd_node_id: Option<String>,
@@ -307,8 +309,8 @@ impl Injector {
         wake
     }
 
-    /// 平滑播放整个重来（持锁）。有统计就记一行日志。
-    fn reset_play(&self, g: &mut Inner) {
+    /// 平滑播放重置（持锁）。`keep_prior` 为 true 时保留同会话已学到的网络抖动分布，减少闲置再跨入时的首秒卡顿。
+    fn reset_play(&self, g: &mut Inner, keep_prior: bool) {
         let st = g.play.stats;
         if st.pushed > 0 {
             crate::log!(
@@ -319,7 +321,12 @@ impl Injector {
                 st.max_delay as f64 / 1000.0
             );
         }
-        g.play.reset();
+        if keep_prior {
+            g.play.soft_reset();
+        } else {
+            g.play.reset();
+            g.play_sid = None;
+        }
         g.play.stats = Default::default();
     }
 
@@ -457,7 +464,7 @@ impl Injector {
         if g.active_node_id.as_deref() == Some(node_id) {
             let epoch = g.epoch;
             self.release(&mut g);
-            self.reset_play(&mut g);
+            self.reset_play(&mut g, false);
             g.active_sid = None;
             g.active_node_id = None;
             self.set_driven(&g, None);
@@ -506,7 +513,7 @@ impl Injector {
             let old_epoch = g.epoch;
             let old_target = g.active_node_id.clone();
             self.release(&mut g);
-            self.reset_play(&mut g);
+            self.reset_play(&mut g, false);
             g.active_sid = None;
             g.active_node_id = None;
             if let Some(t) = old_target {
@@ -537,7 +544,9 @@ impl Injector {
         if g.kbd.is_some() {
             self.set_kbd(&mut g, None, None, None);
         }
-        self.reset_play(&mut g);
+        let keep_prior = g.play_sid == Some(sid);
+        self.reset_play(&mut g, keep_prior);
+        g.play_sid = Some(sid);
         g.active_sid = Some(sid);
         g.active_node_id = Some(node_id.clone());
         g.epoch = epoch;
@@ -563,7 +572,7 @@ impl Injector {
         self.release(&mut g);
         g.active_sid = None;
         g.active_node_id = None;
-        self.reset_play(&mut g);
+        self.reset_play(&mut g, true);
         self.set_driven(&g, None);
     }
 
@@ -721,7 +730,7 @@ impl Injector {
                 self.release(&mut g);
                 g.active_sid = None;
                 g.active_node_id = None;
-                self.reset_play(&mut g);
+                self.reset_play(&mut g, false);
                 self.set_driven(&g, None);
             }
             if g.kbd_sid == Some(sid) {
@@ -757,7 +766,7 @@ impl Injector {
             }
             g.active_sid = None;
             g.active_node_id = None;
-            self.reset_play(&mut g);
+            self.reset_play(&mut g, true);
             self.set_driven(&g, None);
         }
         if !carry && g.holds_any() {
@@ -800,7 +809,7 @@ impl Injector {
             self.release(&mut g);
             g.active_sid = None;
             g.active_node_id = None;
-            self.reset_play(&mut g);
+            self.reset_play(&mut g, false);
             self.set_driven(&g, None);
         }
         if g.kbd_node_id.as_deref() == Some(node_id.as_str()) && g.kbd_sid != Some(sid) {
@@ -818,8 +827,10 @@ impl Injector {
             self.release(&mut g);
             g.active_sid = None;
             g.active_node_id = None;
-            self.reset_play(&mut g);
+            self.reset_play(&mut g, false);
             self.set_driven(&g, None);
+        } else if g.play_sid == Some(sid) {
+            self.reset_play(&mut g, false);
         }
         if g.kbd_sid == Some(sid) {
             self.release(&mut g);
@@ -834,7 +845,7 @@ impl Injector {
         g.active_sid = None;
         g.active_node_id = None;
         self.set_kbd(&mut g, None, None, None);
-        self.reset_play(&mut g);
+        self.reset_play(&mut g, false);
         self.set_driven(&g, None);
     }
 }

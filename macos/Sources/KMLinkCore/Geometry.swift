@@ -713,3 +713,183 @@ public struct VirtualCursor: Sendable {
         return .moved(clamped)
     }
 }
+
+// MARK: - Interactive Cross-Screen Calibration Math
+
+public enum CalibrationAxis: String, Codable, Equatable, Sendable {
+    case horizontal
+    case vertical
+
+    public static func parse(_ s: String) -> CalibrationAxis {
+        s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "vertical" ? .vertical : .horizontal
+    }
+
+    public func matchesSide(_ side: Side) -> Bool {
+        switch self {
+        case .horizontal: return side.isHorizontal
+        case .vertical: return !side.isHorizontal
+        }
+    }
+
+    public func normalizeSide(_ current: Side) -> Side {
+        if matchesSide(current) { return current }
+        return self == .horizontal ? .right : .bottom
+    }
+}
+
+public struct CalibrationResult: Equatable, Sendable {
+    public let peerPos: NodePos
+    public let layout: Layout
+    public let offset: Int32
+    public let relScale: Double
+    public let dualSolved: Bool
+}
+
+public enum CalibrationMath {
+    public static let minDualGap: Int32 = 64
+
+    public static func solve(
+        mine: Desk,
+        myPos: NodePos,
+        peer: Desk,
+        peerPos: NodePos,
+        axis: CalibrationAxis,
+        side rawSide: Side,
+        localA: Int32,
+        peerA: Int32,
+        dual: (localB: Int32, peerB: Int32)?
+    ) -> CalibrationResult {
+        let side = axis.normalizeSide(rawSide)
+        let mb = mine.bounds
+        let pb = peer.bounds
+        let ms = myPos.sanitized().scale
+        var ps = peerPos.sanitized().scale
+        var dualSolved = false
+
+        let ml = Double(myPos.x)
+        let mt = Double(myPos.y)
+        let mr = ml + Double(mb.w) * ms
+        let mBot = mt + Double(mb.h) * ms
+
+        let localAnchor: Double
+        let peerAnchor: Double
+        if let d = dual {
+            let dm = Double(Int64(d.localB) - Int64(localA))
+            let dp = Double(Int64(d.peerB) - Int64(peerA))
+            if abs(dm) >= Double(minDualGap) && abs(dp) >= Double(minDualGap) {
+                let ratio = abs(dm / dp)
+                if ratio.isFinite && ratio > 0.01 {
+                    ps = min(max(ms * ratio, 0.25), 4.0)
+                    dualSolved = true
+                }
+                localAnchor = (Double(localA) + Double(d.localB)) * 0.5
+                peerAnchor = (Double(peerA) + Double(d.peerB)) * 0.5
+            } else {
+                localAnchor = Double(localA)
+                peerAnchor = Double(peerA)
+            }
+        } else {
+            localAnchor = Double(localA)
+            peerAnchor = Double(peerA)
+        }
+
+        let relScale = (min(max(ps / ms, 0.25), 4.0) * 100.0).rounded() / 100.0
+        let psClean = min(max(ms * relScale, 0.25), 4.0)
+        let pw = Double(pb.w) * psClean
+        let ph = Double(pb.h) * psClean
+
+        let newX: Int32
+        let newY: Int32
+        let offset: Int32
+        switch axis {
+        case .horizontal:
+            let canvasAnchor = mt + (localAnchor - Double(mb.t)) * ms
+            let rawY = canvasAnchor - (peerAnchor - Double(pb.t)) * psClean
+            let x = (side == .left) ? (ml - pw) : mr
+            newX = Int32(x.rounded())
+            newY = Int32(rawY.rounded())
+            offset = Int32(((rawY - mt) / ms).rounded())
+        case .vertical:
+            let canvasAnchor = ml + (localAnchor - Double(mb.l)) * ms
+            let rawX = canvasAnchor - (peerAnchor - Double(pb.l)) * psClean
+            let y = (side == .top) ? (mt - ph) : mBot
+            newX = Int32(rawX.rounded())
+            newY = Int32(y.rounded())
+            offset = Int32(((rawX - ml) / ms).rounded())
+        }
+
+        let newPos = NodePos(x: newX, y: newY, scale: psClean)
+        let layout = Layout(side: side, offset: offset, scale: relScale)
+        return CalibrationResult(peerPos: newPos, layout: layout, offset: offset, relScale: relScale, dualSolved: dualSolved)
+    }
+
+    public static func facingMonitorIndex(desk: Desk, side: Side) -> Int {
+        guard desk.monitors.count > 1 else { return 0 }
+        let primaryIdx = desk.monitors.firstIndex(where: { $0.contains(KMPoint(0, 0)) }) ?? 0
+        let b = desk.bounds
+        var best: (area: Int64, idx: Int)?
+        for (i, m) in desk.monitors.enumerated() {
+            let touches: Bool
+            switch side {
+            case .right: touches = m.r == b.r
+            case .left: touches = m.l == b.l
+            case .bottom: touches = m.b == b.b
+            case .top: touches = m.t == b.t
+            }
+            guard touches else { continue }
+            let area = Int64(m.w) * Int64(m.h) + (i == primaryIdx ? 1 : 0)
+            if best == nil || area > best!.area {
+                best = (area, i)
+            }
+        }
+        return best?.idx ?? primaryIdx
+    }
+
+    public struct LocalMonitorsResult: Equatable, Sendable {
+        public let rects: [KMRect]
+        public let offset: Int32
+        public let side: Side
+    }
+
+    public static func solveLocalMonitors(
+        monitors: [KMRect],
+        idxA: Int,
+        idxB: Int,
+        axis: CalibrationAxis,
+        side rawSide: Side,
+        lineA: Int32,
+        lineB: Int32
+    ) -> LocalMonitorsResult? {
+        guard monitors.count >= 2, idxA >= 0, idxB >= 0, idxA < monitors.count, idxB < monitors.count, idxA != idxB else {
+            return nil
+        }
+        let side = axis.normalizeSide(rawSide)
+        let ma = monitors[idxA]
+        let mb = monitors[idxB]
+        let newBX: Int32
+        let newBY: Int32
+        let offset: Int32
+        switch axis {
+        case .horizontal:
+            let relB = lineB - mb.t
+            newBY = lineA - relB
+            newBX = (side == .left) ? (ma.l - mb.w) : ma.r
+            offset = newBY - ma.t
+        case .vertical:
+            let relB = lineB - mb.l
+            newBX = lineA - relB
+            newBY = (side == .top) ? (ma.t - mb.h) : ma.b
+            offset = newBX - ma.l
+        }
+        var rects = monitors
+        rects[idxB] = KMRect(l: newBX, t: newBY, r: newBX + mb.w, b: newBY + mb.h)
+        if let pIdx = monitors.firstIndex(where: { $0.l == 0 && $0.t == 0 }) {
+            let dx = rects[pIdx].l
+            let dy = rects[pIdx].t
+            if dx != 0 || dy != 0 {
+                rects = rects.map { KMRect(l: $0.l - dx, t: $0.t - dy, r: $0.r - dx, b: $0.b - dy) }
+            }
+        }
+        return LocalMonitorsResult(rects: rects, offset: offset, side: side)
+    }
+}

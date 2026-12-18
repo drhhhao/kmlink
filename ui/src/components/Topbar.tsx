@@ -9,12 +9,12 @@ import { isTauriEnv, startWindowDrag, winClose, winMinimize } from "../lib/api";
 const WinMaxIcon: React.FC = () => (
   <svg
     className="ico"
-    width={13}
-    height={13}
+    width={14}
+    height={14}
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
-    strokeWidth={1.35}
+    strokeWidth={1.45}
     strokeLinecap="round"
     strokeLinejoin="round"
     aria-hidden="true"
@@ -26,12 +26,12 @@ const WinMaxIcon: React.FC = () => (
 const WinRestoreIcon: React.FC = () => (
   <svg
     className="ico"
-    width={13}
-    height={13}
+    width={14}
+    height={14}
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
-    strokeWidth={1.35}
+    strokeWidth={1.45}
     strokeLinecap="round"
     strokeLinejoin="round"
     aria-hidden="true"
@@ -137,7 +137,7 @@ export const Topbar: React.FC<TopbarProps> = ({
       <div className="page-title">{PAGE_TITLES[page]}</div>
 
       <div className="top-right">
-        <div className="top-status">
+        <div className={`top-status ${!needsPerm && anyConnected ? "" : "solo"}`}>
           <span className={`top-status-pill ${pillCls}`}>
             {needsPerm ? (
               <>
@@ -200,12 +200,12 @@ export const Topbar: React.FC<TopbarProps> = ({
               <span>待命</span>
             ) : effectivePaused ? (
               <>
-                <PlayIcon size={11} />
+                <PlayIcon size={12} />
                 <span>{isMulti ? "全部继续" : "继续"}</span>
               </>
             ) : (
               <>
-                <PauseIcon size={11} />
+                <PauseIcon size={12} />
                 <span>{isMulti ? "全部暂停" : "暂停"}</span>
               </>
             )}
@@ -224,7 +224,7 @@ export const Topbar: React.FC<TopbarProps> = ({
                 title="最小化"
                 onClick={() => void winMinimize()}
               >
-                <WinMinIcon size={13} />
+                <WinMinIcon size={14} />
               </button>
               <button
                 type="button"
@@ -242,7 +242,7 @@ export const Topbar: React.FC<TopbarProps> = ({
                 title="关闭"
                 onClick={() => void winClose()}
               >
-                <WinCloseIcon size={13} />
+                <WinCloseIcon size={14} />
               </button>
             </div>
           </>

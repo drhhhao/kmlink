@@ -405,8 +405,8 @@ export const TrayApp: React.FC = () => {
               v{snap.app_version}
             </div>
           </div>
-          <span className="ed-btn icon-only subtle" style={{ height: 28, width: 28 }}>
-            <RefreshIcon size={12} className="spin" />
+          <span className="ed-btn icon-only subtle" style={{ height: 30, width: 30 }}>
+            <RefreshIcon size={13} className="spin" />
           </span>
         </div>
       );
@@ -433,8 +433,8 @@ export const TrayApp: React.FC = () => {
             {updSub}
           </div>
         </div>
-        <span className="ed-btn icon-only subtle" style={{ height: 28, width: 28 }}>
-          <RefreshIcon size={12} />
+        <span className="ed-btn icon-only subtle" style={{ height: 30, width: 30 }}>
+          <RefreshIcon size={13} />
         </span>
       </button>
     );
@@ -482,7 +482,7 @@ export const TrayApp: React.FC = () => {
               className="ed-btn sm lime"
               onClick={() => void handleToggleTrayPause()}
             >
-              <PlayIcon size={10} />
+              <PlayIcon size={12} />
               <span>{isMulti ? "全部继续" : "继续"}</span>
             </button>
           ) : (
@@ -491,7 +491,7 @@ export const TrayApp: React.FC = () => {
               className="ed-btn sm"
               onClick={() => void handleToggleTrayPause()}
             >
-              <PauseIcon size={10} />
+              <PauseIcon size={12} />
               <span>{isMulti ? "全部暂停" : "暂停"}</span>
             </button>
           )}
@@ -512,7 +512,7 @@ export const TrayApp: React.FC = () => {
                   <span className={`pastel-badge sm ${c.on ? c.badgeCls : "off"}`}>{c.icon}</span>
                   <span className={`dot ${cellDot}`} />
                 </div>
-                <div style={{ minWidth: 0 }}>
+                <div style={{ minWidth: 0, width: "100%" }}>
                   <div className="tray-t">{c.title}</div>
                   <div className="tray-s">{c.sub}</div>
                 </div>

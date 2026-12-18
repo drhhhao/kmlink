@@ -12,7 +12,7 @@
 
 use crate::config::{self, Config};
 use crate::geom::{Desk, Layout, NodePos, Rect, Side};
-use crate::hub::{Hub, Status, ToDesktop};
+use crate::hub::{Hub, PendingRotationInfo, Status, ToDesktop};
 use crate::log;
 use crossbeam_channel::{Sender, unbounded};
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,6 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
     INVALID_HANDLE_VALUE, LocalFree, RECT, WIN32_ERROR,
 };
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -42,7 +41,6 @@ use windows::Win32::System::Pipes::{
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -64,6 +62,9 @@ pub struct MonitorInfo {
     pub key: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// 系统屏幕方向（0 / 90 / 180 / 270 度）。
+    #[serde(default)]
+    pub orientation: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -111,6 +112,10 @@ pub struct PeerSnapshot {
     pub monitors_known: bool,
     #[serde(default)]
     pub supports_monitor_shield: bool,
+    #[serde(default)]
+    pub supports_rotate: bool,
+    #[serde(default)]
+    pub supports_calibrate: bool,
     pub pos: NodePos,
     pub driving: bool,
     pub driven_by: bool,
@@ -200,6 +205,10 @@ pub struct AppSnapshot {
     pub audio_last_target: String,
     #[serde(default)]
     pub disconnected_peers: Vec<DisconnectedPeer>,
+    #[serde(default)]
+    pub supports_local_rotate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_rotation: Option<PendingRotationInfo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +277,31 @@ pub enum UiCmd {
         hidden: bool,
     },
     RestoreAllMonitors,
+    SetMonitorOrientation {
+        #[serde(default)]
+        node_id: String,
+        key: String,
+        orientation: u16,
+    },
+    ConfirmMonitorOrientation {
+        #[serde(default)]
+        node_id: String,
+        keep: bool,
+    },
+    StartCalibration {
+        peer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dual: Option<bool>,
+    },
+    StartLocalCalibration {
+        #[serde(default)]
+        node_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis: Option<String>,
+    },
+    CancelCalibration,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -524,34 +558,21 @@ fn fix_primary(ms: &mut [MonitorInfo]) {
 }
 
 pub fn local_monitors_info() -> Vec<MonitorInfo> {
-    unsafe extern "system" fn cb(h: HMONITOR, _: HDC, _: *mut RECT, data: windows::Win32::Foundation::LPARAM) -> BOOL {
-        unsafe {
-            let v = &mut *(data.0 as *mut Vec<MonitorInfo>);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if GetMonitorInfoW(h, &mut mi).as_bool() {
-                let r = mi.rcMonitor;
-                let (mut dx, mut dy) = (0u32, 0u32);
-                let dpi = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).ok().map(|_| dx).filter(|d| *d > 0);
-                v.push(MonitorInfo {
-                    l: r.left,
-                    t: r.top,
-                    r: r.right,
-                    b: r.bottom,
-                    dpi,
-                    primary: mi.dwFlags & 1 != 0,
-                    key: config::monitor_key(Rect::new(r.left, r.top, r.right, r.bottom)),
-                    hidden: false,
-                });
-            }
-        }
-        BOOL(1)
-    }
-    let mut v: Vec<MonitorInfo> = Vec::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(cb), windows::Win32::Foundation::LPARAM(&mut v as *mut _ as isize));
-    }
-    v.retain(|m| m.r > m.l && m.b > m.t);
-    v.sort_by_key(|m| (m.l, m.t));
+    let mut v: Vec<MonitorInfo> = crate::sys::displays_full()
+        .into_iter()
+        .filter(|d| d.rect.w() > 0 && d.rect.h() > 0)
+        .map(|d| MonitorInfo {
+            l: d.rect.l,
+            t: d.rect.t,
+            r: d.rect.r,
+            b: d.rect.b,
+            dpi: (d.dpi > 0).then_some(d.dpi),
+            primary: d.primary,
+            key: config::monitor_key(d.rect),
+            hidden: false,
+            orientation: d.orientation,
+        })
+        .collect();
     if v.is_empty() {
         v.push(MonitorInfo {
             l: 0,
@@ -562,13 +583,14 @@ pub fn local_monitors_info() -> Vec<MonitorInfo> {
             primary: true,
             key: "0,0,1920,1080".into(),
             hidden: false,
+            orientation: 0,
         });
     }
     fix_primary(&mut v);
     v
 }
 
-pub fn rects_to_monitors(rects: &[Rect], dpis: &[u32]) -> Vec<MonitorInfo> {
+pub fn rects_to_monitors_orient(rects: &[Rect], dpis: &[u32], orientations: &[u16]) -> Vec<MonitorInfo> {
     let mut ms: Vec<MonitorInfo> = rects
         .iter()
         .enumerate()
@@ -582,6 +604,7 @@ pub fn rects_to_monitors(rects: &[Rect], dpis: &[u32]) -> Vec<MonitorInfo> {
             primary: false,
             key: config::monitor_key(*r),
             hidden: false,
+            orientation: crate::proto::sanitize_orientation(orientations.get(i).copied().unwrap_or(0)),
         })
         .collect();
     if !ms.is_empty() {
@@ -590,7 +613,11 @@ pub fn rects_to_monitors(rects: &[Rect], dpis: &[u32]) -> Vec<MonitorInfo> {
     ms
 }
 
-pub fn rects_to_hidden_monitors(rects: &[Rect], dpis: &[u32]) -> Vec<MonitorInfo> {
+pub fn rects_to_monitors(rects: &[Rect], dpis: &[u32]) -> Vec<MonitorInfo> {
+    rects_to_monitors_orient(rects, dpis, &[])
+}
+
+pub fn rects_to_hidden_monitors_orient(rects: &[Rect], dpis: &[u32], orientations: &[u16]) -> Vec<MonitorInfo> {
     rects
         .iter()
         .enumerate()
@@ -604,8 +631,14 @@ pub fn rects_to_hidden_monitors(rects: &[Rect], dpis: &[u32]) -> Vec<MonitorInfo
             primary: false,
             key: config::monitor_key(*r),
             hidden: true,
+            orientation: crate::proto::sanitize_orientation(orientations.get(i).copied().unwrap_or(0)),
         })
         .collect()
+}
+
+#[allow(dead_code)]
+pub fn rects_to_hidden_monitors(rects: &[Rect], dpis: &[u32]) -> Vec<MonitorInfo> {
+    rects_to_hidden_monitors_orient(rects, dpis, &[])
 }
 
 pub fn split_local_monitor_infos(
@@ -666,6 +699,7 @@ pub fn placeholder_peer_monitors() -> Vec<MonitorInfo> {
         primary: true,
         key: "0,0,1920,1080".into(),
         hidden: false,
+        orientation: 0,
     }]
 }
 
@@ -703,6 +737,8 @@ pub fn build_snapshot_with(
         supports_multi: bool,
         supports_upd: bool,
         supports_monitor_shield: bool,
+        supports_rotate: bool,
+        supports_calibrate: bool,
         monitors: Vec<MonitorInfo>,
         hidden_monitors: Vec<MonitorInfo>,
         monitors_known: bool,
@@ -777,10 +813,10 @@ pub fn build_snapshot_with(
         }
 
         let cache_monitors = matched_cache
-            .map(|(_, e)| rects_to_monitors(&e.monitors, &e.dpis))
+            .map(|(_, e)| rects_to_monitors_orient(&e.monitors, &e.dpis, &e.orientations))
             .filter(|ms| !ms.is_empty());
         let cache_hidden = matched_cache
-            .map(|(_, e)| rects_to_hidden_monitors(&e.hidden_monitors, &e.hidden_dpis))
+            .map(|(_, e)| rects_to_hidden_monitors_orient(&e.hidden_monitors, &e.hidden_dpis, &e.hidden_orientations))
             .unwrap_or_default();
         let cache_name = matched_cache.map(|(_, e)| e.name.trim().to_string()).unwrap_or_default();
         let cache_addr = matched_cache.map(|(_, e)| e.last_addr.trim().to_string()).unwrap_or_default();
@@ -794,19 +830,25 @@ pub fn build_snapshot_with(
             supports_multi,
             supports_upd,
             supports_monitor_shield,
+            supports_rotate,
+            supports_calibrate,
             last_error,
             live_name,
             live_ms,
             live_hidden,
         ) = if let Some(rt) = matched_live {
             let ms = if rt.monitors_known {
-                let v = rects_to_monitors(&rt.monitors, &rt.dpis);
+                let v = rects_to_monitors_orient(&rt.monitors, &rt.dpis, &rt.orientations);
                 if v.is_empty() { None } else { Some(v) }
             } else {
                 None
             };
             let hm = if rt.monitors_known {
-                Some(rects_to_hidden_monitors(&rt.hidden_monitors, &rt.hidden_dpis))
+                Some(rects_to_hidden_monitors_orient(
+                    &rt.hidden_monitors,
+                    &rt.hidden_dpis,
+                    &rt.hidden_orientations,
+                ))
             } else {
                 None
             };
@@ -819,13 +861,30 @@ pub fn build_snapshot_with(
                 rt.caps & crate::proto::CAP_MULTI != 0,
                 rt.connected && (rt.caps & crate::proto::CAP_UPDATE != 0),
                 rt.connected && (rt.caps & crate::proto::CAP_MONITOR_SHIELD != 0),
+                rt.connected && (rt.caps & crate::proto::CAP_DISPLAY_ROTATE != 0),
+                rt.connected && (rt.caps & crate::proto::CAP_CALIBRATE != 0),
                 rt.last_error.clone(),
                 rt.name.trim().to_string(),
                 ms,
                 hm,
             )
         } else {
-            (false, false, cache_addr, String::new(), 0, false, false, false, String::new(), String::new(), None, None)
+            (
+                false,
+                false,
+                cache_addr,
+                String::new(),
+                0,
+                false,
+                false,
+                false,
+                false,
+                false,
+                String::new(),
+                String::new(),
+                None,
+                None,
+            )
         };
 
         let hidden_monitors = live_hidden.unwrap_or(cache_hidden);
@@ -868,6 +927,8 @@ pub fn build_snapshot_with(
             supports_multi,
             supports_upd,
             supports_monitor_shield,
+            supports_rotate,
+            supports_calibrate,
             monitors,
             hidden_monitors,
             monitors_known,
@@ -891,19 +952,23 @@ pub fn build_snapshot_with(
             used_cache.insert(rid.clone());
         }
         let live_ms = if rt.monitors_known {
-            let v = rects_to_monitors(&rt.monitors, &rt.dpis);
+            let v = rects_to_monitors_orient(&rt.monitors, &rt.dpis, &rt.orientations);
             if v.is_empty() { None } else { Some(v) }
         } else {
             None
         };
         let hidden_monitors = if rt.monitors_known {
-            rects_to_hidden_monitors(&rt.hidden_monitors, &rt.hidden_dpis)
+            rects_to_hidden_monitors_orient(&rt.hidden_monitors, &rt.hidden_dpis, &rt.hidden_orientations)
         } else {
             cached
-                .map(|e| rects_to_hidden_monitors(&e.hidden_monitors, &e.hidden_dpis))
+                .map(|e| {
+                    rects_to_hidden_monitors_orient(&e.hidden_monitors, &e.hidden_dpis, &e.hidden_orientations)
+                })
                 .unwrap_or_default()
         };
-        let cache_ms = cached.map(|e| rects_to_monitors(&e.monitors, &e.dpis)).filter(|v| !v.is_empty());
+        let cache_ms = cached
+            .map(|e| rects_to_monitors_orient(&e.monitors, &e.dpis, &e.orientations))
+            .filter(|v| !v.is_empty());
         let (monitors, monitors_known) = if let Some(ms) = live_ms {
             (ms, true)
         } else if let Some(ms) = cache_ms {
@@ -939,6 +1004,8 @@ pub fn build_snapshot_with(
             supports_multi: rt.caps & crate::proto::CAP_MULTI != 0,
             supports_upd: rt.connected && (rt.caps & crate::proto::CAP_UPDATE != 0),
             supports_monitor_shield: rt.connected && (rt.caps & crate::proto::CAP_MONITOR_SHIELD != 0),
+            supports_rotate: rt.connected && (rt.caps & crate::proto::CAP_DISPLAY_ROTATE != 0),
+            supports_calibrate: rt.connected && (rt.caps & crate::proto::CAP_CALIBRATE != 0),
             monitors,
             hidden_monitors,
             monitors_known,
@@ -959,7 +1026,7 @@ pub fn build_snapshot_with(
         {
             continue;
         }
-        let ms = rects_to_monitors(&entry.monitors, &entry.dpis);
+        let ms = rects_to_monitors_orient(&entry.monitors, &entry.dpis, &entry.orientations);
         let known = !ms.is_empty();
         raw.push(RawPeer {
             id: cid.clone(),
@@ -975,8 +1042,14 @@ pub fn build_snapshot_with(
             supports_multi: false,
             supports_upd: false,
             supports_monitor_shield: false,
+            supports_rotate: false,
+            supports_calibrate: false,
             monitors: if known { ms } else { placeholder_peer_monitors() },
-            hidden_monitors: rects_to_hidden_monitors(&entry.hidden_monitors, &entry.hidden_dpis),
+            hidden_monitors: rects_to_hidden_monitors_orient(
+                &entry.hidden_monitors,
+                &entry.hidden_dpis,
+                &entry.hidden_orientations,
+            ),
             monitors_known: known,
             pos: NodePos::default(),
             last_error: String::new(),
@@ -1067,6 +1140,8 @@ pub fn build_snapshot_with(
                 supports_multi: r.supports_multi,
                 supports_upd: r.supports_upd,
                 supports_monitor_shield: r.supports_monitor_shield,
+                supports_rotate: r.supports_rotate,
+                supports_calibrate: r.supports_calibrate,
                 monitors: r.monitors,
                 hidden_monitors: r.hidden_monitors,
                 monitors_known: r.monitors_known,
@@ -1179,7 +1254,7 @@ pub fn build_snapshot_with(
             };
             let name = if !bp.name.trim().is_empty() {
                 bp.name.trim().to_string()
-            } else if !addr.is_empty() && addr != crate::net::CABLE_ADDR {
+            } else if !addr.is_empty() && addr != crate::net::CABLE_ADDR && addr != crate::net::BT_ADDR {
                 addr.rsplit_once(':').map_or(addr.as_str(), |(h, _)| h).to_string()
             } else {
                 "对方电脑".into()
@@ -1254,6 +1329,8 @@ pub fn build_snapshot_with(
         audio_target,
         audio_last_target,
         disconnected_peers,
+        supports_local_rotate: true,
+        pending_rotation: st.pending_rotation.clone(),
     }
 }
 
@@ -1925,6 +2002,7 @@ mod tests {
                 primary: true,
                 key: "0,0,3840,2160".into(),
                 hidden: false,
+                orientation: 0,
             }],
             local_hidden_monitors: Vec::new(),
             peer_monitors: vec![MonitorInfo {
@@ -1936,6 +2014,7 @@ mod tests {
                 primary: true,
                 key: "0,0,2560,1600".into(),
                 hidden: false,
+                orientation: 0,
             }],
             peer_known: true,
             layout: LayoutState { side: "left".into(), offset: 416, scale: 1.0 },
@@ -1974,6 +2053,8 @@ mod tests {
                 supports_multi: true,
                 supports_upd: true,
                 supports_monitor_shield: true,
+                supports_rotate: true,
+                supports_calibrate: true,
                 monitors: vec![MonitorInfo {
                     l: 0,
                     t: 0,
@@ -1983,6 +2064,7 @@ mod tests {
                     primary: true,
                     key: "0,0,2560,1600".into(),
                     hidden: false,
+                    orientation: 0,
                 }],
                 hidden_monitors: Vec::new(),
                 monitors_known: true,
@@ -1996,6 +2078,8 @@ mod tests {
             audio_target: "0123456789abcdef".into(),
             audio_last_target: "0123456789abcdef".into(),
             disconnected_peers: Vec::new(),
+            supports_local_rotate: true,
+            pending_rotation: None,
         }
     }
 
@@ -2157,6 +2241,8 @@ mod tests {
             "supports_multi",
             "supports_upd",
             "supports_monitor_shield",
+            "supports_rotate",
+            "supports_calibrate",
             "monitors",
             "monitors_known",
             "pos",
@@ -2259,8 +2345,10 @@ mod tests {
                 caps: crate::proto::CAPS,
                 monitors: vec![Rect::new(0, 0, 1920, 1080)],
                 dpis: vec![96],
+                orientations: Vec::new(),
                 hidden_monitors: Vec::new(),
                 hidden_dpis: Vec::new(),
+                hidden_orientations: Vec::new(),
                 monitors_known: true,
                 last_error: String::new(),
             },
@@ -2281,8 +2369,10 @@ mod tests {
                 caps: crate::proto::CAPS,
                 monitors: vec![Rect::new(0, 0, 2560, 1440)],
                 dpis: vec![144],
+                orientations: Vec::new(),
                 hidden_monitors: Vec::new(),
                 hidden_dpis: Vec::new(),
+                hidden_orientations: Vec::new(),
                 monitors_known: true,
                 last_error: String::new(),
             },
@@ -2304,6 +2394,7 @@ mod tests {
                 primary: true,
                 key: "0,0,1920,1080".into(),
                 hidden: false,
+                orientation: 0,
             }],
             false,
             &BTreeMap::new(),
@@ -2384,8 +2475,10 @@ mod tests {
                 caps: crate::proto::CAPS,
                 monitors: vec![Rect::new(0, 0, 1920, 1080)],
                 dpis: vec![96],
+                orientations: vec![90],
                 hidden_monitors: vec![Rect::new(1920, 0, 3840, 1080)],
                 hidden_dpis: vec![96],
+                hidden_orientations: vec![180],
                 monitors_known: true,
                 last_error: String::new(),
             },
@@ -2406,6 +2499,7 @@ mod tests {
                     primary: true,
                     key: "0,0,3840,2160".into(),
                     hidden: false,
+                    orientation: 0,
                 },
                 MonitorInfo {
                     l: 0,
@@ -2416,6 +2510,7 @@ mod tests {
                     primary: false,
                     key: "0,2160,2560,3760".into(),
                     hidden: false,
+                    orientation: 180,
                 },
             ],
             false,

@@ -16,9 +16,8 @@ use crate::geom::{Desk, Layout, NodePos};
 use crate::hub::{Hub, Out, PeerRuntime, Piece, StreamRx, ToDesktop, ToInput};
 use crate::inject::Injector;
 use crate::proto::{
-    self, CAP_FILES, CAP_KBD, CAP_MONITOR_SHIELD, CAP_MULTI, CAP_PEER_PAUSE, CAP_SHARE, CAP_UPDATE, Frame, MAGIC,
-    MAGIC_V1, MAX_PEERS, Msg,
-    PeerGossip, PROTO_VERSION, UdpMsg,
+    self, CAP_CALIBRATE, CAP_DISPLAY_ROTATE, CAP_FILES, CAP_KBD, CAP_MONITOR_SHIELD, CAP_MULTI, CAP_PEER_PAUSE,
+    CAP_SHARE, CAP_UPDATE, Frame, MAGIC, MAGIC_V1, MAX_PEERS, Msg, PeerGossip, PROTO_VERSION, UdpMsg,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -80,11 +79,29 @@ const REPAIR_AFTER: Duration = Duration::from_millis(100);
 const REPAIR_FOR: Duration = Duration::from_secs(3);
 /// 两次发鼠标位置的最小间隔。
 const MOVE_GAP: Duration = Duration::from_millis(2);
+/// 蓝牙兜底模式下的鼠标发包最小间隔（~125Hz，配合覆盖合并避免 RFCOMM 队列堆积）。
+const MOVE_GAP_BT: Duration = Duration::from_millis(8);
+/// 蓝牙 RFCOMM 拨号超时（需大于 5.12s 蓝牙基带 Page Timeout，给 SDP 查询留余量）。
+const BT_DIAL_TIMEOUT: Duration = Duration::from_secs(8);
+/// 当前走蓝牙兜底时，探测局域网恢复的最大退避间隔（秒）。
+const BT_LAN_RETRY_MAX_SECS: u64 = 10;
+/// UDP 保活 Hi 间隔：比 1s 更密，减少 Wi-Fi 省电/NAT 闲置时丢包导致的误回落 TCP。
+const UDP_HI_EVERY: Duration = Duration::from_millis(500);
 /// 会话建立后这么久还没收到对方 UDP 包：报 UDP 不通。
 const UDP_GRACE: Duration = Duration::from_secs(3);
 const UDP_RETRY: Duration = Duration::from_secs(5);
-/// 这么久没收到认证通过的 UDP 包（对方每秒发 Hi）：鼠标位置回落到 TCP。
-const UDP_STALE: Duration = Duration::from_millis(2500);
+/// 这么久没收到认证通过的 UDP 包（对方每 500ms 发 Hi）：鼠标位置回落到 TCP。
+const UDP_STALE: Duration = Duration::from_millis(4500);
+/// 边缘靠近 / 刚跨屏时补发 UDP Hi 预热的间隔（快速叫醒对端 802.11 PSM）。
+const WARM_GAPS: [Duration; 3] = [
+    Duration::from_millis(20),
+    Duration::from_millis(30),
+    Duration::from_millis(40),
+];
+/// 同一对端两次预热脉冲的最小间隔。
+const WARM_MIN_GAP: Duration = Duration::from_millis(300);
+/// 收到对方 Ping 时顺手回发 UDP Hi 的最小间隔（毫秒）。
+const PING_HI_MIN_GAP_MS: u64 = 200;
 /// 合法 UDP 包长度：8 字节计数器 + 明文（Hi 1 字节 / Move 21 字节，旧版 17）+ 16 字节 tag。
 const UDP_MIN_PKT: usize = 8 + 1 + 16;
 const UDP_MAX_PKT: usize = 64;
@@ -119,6 +136,8 @@ pub const ERR_OLD: &str = "对方版本太旧，请两台都更新";
 pub const ERR_UDP_DOWN: &str = "UDP 不可用，已改走 TCP";
 /// 经线连着时状态里的“对方地址”。
 pub const CABLE_ADDR: &str = "USB 线";
+/// 经蓝牙兜底连着时状态里的“对方地址”。
+pub const BT_ADDR: &str = "蓝牙";
 
 pub fn spawn(hub: Arc<Hub>, rx: Receiver<Out>, injector: Arc<Injector>, audio: Arc<crate::audio::Port>) {
     let opts = Opts {
@@ -129,6 +148,7 @@ pub fn spawn(hub: Arc<Hub>, rx: Receiver<Out>, injector: Arc<Injector>, audio: A
         id: proto::instance_id(),
         audio: Some(audio),
         cable: crate::cable::start(hub.clone()),
+        bt: crate::bt::start(hub.clone()),
     };
     crate::files::start(hub.clone(), opts.cable.clone());
     start(hub, rx, injector, opts);
@@ -146,6 +166,8 @@ struct Opts {
     audio: Option<Arc<crate::audio::Port>>,
     /// USB 键鼠线（测试里没有；KMLINK_CABLE=off 时也没有）。
     cable: Option<Arc<crate::cable::Cable>>,
+    /// 蓝牙 RFCOMM 兜底链路（测试里没有；KMLINK_BT=off 时也没有）。
+    bt: Option<Arc<crate::bt::Bt>>,
 }
 
 type SessionHandle = Arc<Session>;
@@ -238,6 +260,8 @@ struct Session {
     peer_id: u64,
     /// 经 USB 线。
     cable: bool,
+    /// 经蓝牙 RFCOMM 兜底。
+    bt: bool,
     sig: CfgSig,
     /// 对端能力位（Hello 更新）。
     caps: AtomicU32,
@@ -251,6 +275,8 @@ struct Session {
     peer_lan_ips: Mutex<Vec<String>>,
     /// 最近一次收到帧的时间。
     last_rx: Mutex<RxClock>,
+    /// 最近一次因收到对方 Ping 顺手回发 UDP Hi 的时间（mono_ms）。
+    last_ping_hi_ms: AtomicU64,
     /// 本会话已记过“UDP 不通”的日志。
     udp_warned: AtomicBool,
     /// 只用来 shutdown。
@@ -701,6 +727,17 @@ fn move_route(udp_bound: bool, udp_live: bool) -> (bool, bool) {
     (udp_bound, !(udp_bound && udp_live))
 }
 
+/// 链路优先级：USB 线（2）> 局域网（1）> 蓝牙兜底（0）。
+fn transport_tier(cable: bool, bt: bool) -> u8 {
+    if cable {
+        2
+    } else if bt {
+        0
+    } else {
+        1
+    }
+}
+
 fn clip_limit(c: &ClipCfg, format: u32) -> Option<usize> {
     if !c.enabled {
         None
@@ -821,16 +858,25 @@ struct Mover {
     pending: Option<UdpMsg>,
     sent: Option<Instant>,
     last: Option<LastMove>,
+    gap: Option<Duration>,
 }
 
 impl Mover {
+    fn gap(&self) -> Duration {
+        self.gap.unwrap_or(MOVE_GAP)
+    }
+
+    fn set_gap(&mut self, gap: Duration) {
+        self.gap = Some(gap);
+    }
+
     fn push(&mut self, m: UdpMsg) {
         self.pending = Some(m);
     }
 
     fn wake(&self) -> Option<Instant> {
         if self.pending.is_some() {
-            return Some(self.sent.map_or_else(Instant::now, |t| t + MOVE_GAP));
+            return Some(self.sent.map_or_else(Instant::now, |t| t + self.gap()));
         }
         self.last.as_ref().filter(|l| !l.repaired).map(|l| l.at + REPAIR_AFTER)
     }
@@ -840,7 +886,7 @@ impl Mover {
             self.last = None;
         }
         if let Some(m) = self.pending {
-            if self.sent.is_some_and(|t| now < t + MOVE_GAP) {
+            if self.sent.is_some_and(|t| now < t + self.gap()) {
                 return None;
             }
             self.pending = None;
@@ -855,6 +901,46 @@ impl Mover {
             return Some(l.mv);
         }
         None
+    }
+}
+
+/// 鼠标靠近边界或刚跨屏时的短脉冲 UDP 预热器（把对端无线网卡从省电模式提前叫醒）。
+struct WarmPulse {
+    last_start: Instant,
+    next: Option<Instant>,
+    step: usize,
+}
+
+impl WarmPulse {
+    fn trigger(map: &mut HashMap<String, WarmPulse>, target: &str, now: Instant) -> bool {
+        if let Some(w) = map.get_mut(target) {
+            if now.saturating_duration_since(w.last_start) < WARM_MIN_GAP {
+                return false;
+            }
+            w.last_start = now;
+            w.next = Some(now + WARM_GAPS[0]);
+            w.step = 0;
+            return true;
+        }
+        map.insert(
+            target.to_string(),
+            WarmPulse { last_start: now, next: Some(now + WARM_GAPS[0]), step: 0 },
+        );
+        true
+    }
+
+    fn wake(&self) -> Option<Instant> {
+        self.next
+    }
+
+    fn poll(&mut self, now: Instant) -> bool {
+        let Some(t) = self.next else { return false };
+        if now < t {
+            return false;
+        }
+        self.step += 1;
+        self.next = WARM_GAPS.get(self.step).map(|&g| now + g);
+        true
     }
 }
 
@@ -935,7 +1021,7 @@ impl Session {
             return Vec::new();
         }
         let mut out = Vec::new();
-        if !self.cable && self.peer.ip().is_ipv4() {
+        if !self.cable && !self.bt && self.peer.ip().is_ipv4() {
             let a = SocketAddr::new(self.peer.ip(), port).to_string();
             out.push(a);
         }
@@ -953,6 +1039,7 @@ impl Session {
 
     /// 每会话独立 TCP 写线程：阻塞写 TCP，绝不拖慢其它对端。
     fn run_tcp(self: Arc<Self>, net: Arc<Net>) {
+        crate::sys::boost_thread(false);
         let mut img_id = u32::from_le_bytes([crypto::random32()[0], 0, 0, 0]);
         let mut next_chunk = Instant::now();
         loop {
@@ -1022,11 +1109,23 @@ fn adopt_share(cur: &config::ShareCfg, mouse: bool, kbd: bool, rev: u64, my_id: 
     rev > cur.rev || (rev == cur.rev && (cur.mouse, cur.keyboard) != (mouse, kbd) && peer_id != 0 && my_id < peer_id)
 }
 
+struct RxDeskCache {
+    node_id: String,
+    name: String,
+    desk: Desk,
+    dpis: Vec<u32>,
+    orientations: Vec<u16>,
+    hidden_monitors: Vec<crate::geom::Rect>,
+    hidden_dpis: Vec<u32>,
+    hidden_orientations: Vec<u16>,
+    addr: String,
+}
+
 #[derive(Default)]
 struct RxState {
     clip: ClipRx,
     clip_seen: u64,
-    desk: Option<(String, String, Desk, Vec<u32>, Vec<crate::geom::Rect>, Vec<u32>, String)>,
+    desk: Option<RxDeskCache>,
     desk_at: Option<Instant>,
     layout: Option<(Layout, u64)>,
     layout_at: Option<Instant>,
@@ -1158,7 +1257,8 @@ impl Net {
 
     fn hello(&self, cfg: &Config) -> Msg {
         let udp_port = self.udp.get().and_then(|u| u.local_addr().ok()).map(|a| a.port()).unwrap_or(cfg.port);
-        let (desk, dpis, hidden_monitors, hidden_dpis) = crate::sys::active_monitors_dpi(&cfg.hidden_monitors);
+        let (desk, dpis, orientations, hidden_monitors, hidden_dpis, hidden_orientations) =
+            crate::sys::active_monitors_full(&cfg.hidden_monitors);
         Msg::Hello {
             ver: PROTO_VERSION,
             name: cfg.name.clone(),
@@ -1174,6 +1274,8 @@ impl Net {
             lan_ips: self.advertised_lan_ips(),
             hidden_monitors,
             hidden_dpis,
+            orientations,
+            hidden_orientations,
         }
     }
 
@@ -1288,6 +1390,7 @@ impl Net {
         let peer = stream.peer_addr().ok()?;
         let ip = peer.ip();
         let via_cable = self.opts.cable.as_ref().is_some_and(|c| c.owns(peer));
+        let via_bt = !via_cable && self.opts.bt.as_ref().is_some_and(|b| b.owns(peer));
         let _ = stream.set_nodelay(true);
         set_sndbuf(&stream, TCP_SNDBUF);
 
@@ -1391,8 +1494,8 @@ impl Net {
         let ctl = stream.try_clone().ok()?;
         let wstream = stream.try_clone().ok()?;
         let is_configured = dial_source == "configured"
-            || cfg.peers.iter().any(|p| p.node_id == node_id || peer_literal_ip(&p.addr) == Some(ip))
-            || peer_literal_ip(&cfg.peer) == Some(ip);
+            || cfg.peers.iter().any(|p| p.node_id == node_id || (!via_cable && !via_bt && peer_literal_ip(&p.addr) == Some(ip)))
+            || (!via_cable && !via_bt && peer_literal_ip(&cfg.peer) == Some(ip));
         if is_configured {
             // 用户显式在配置中添加了该地址：若此前曾被加入静音名单，自动解封
             let unblocked = {
@@ -1409,7 +1512,7 @@ impl Net {
                     d.unblock_peer(&nid2, &d_addr, p);
                 });
             }
-        } else if cfg.is_peer_blocked(&node_id, Some(ip), cfg.port) {
+        } else if cfg.is_peer_blocked(&node_id, if via_cable || via_bt { None } else { Some(ip) }, cfg.port) {
             self.log_ip(ip, "blocked", format!("已拦截手动断开设备 {ip}({node_id}) 的自动重连"), false);
             return None;
         }
@@ -1431,6 +1534,7 @@ impl Net {
             peer,
             peer_id: *peer_id,
             cable: via_cable,
+            bt: via_bt,
             sig: CfgSig::of(&cfg),
             caps: AtomicU32::new(*peer_caps),
             listen_port: AtomicU16::new(effective_listen),
@@ -1438,6 +1542,7 @@ impl Net {
             peer_desk: Mutex::new(Desk::default()),
             peer_lan_ips: Mutex::new(peer_lan_ips.clone()),
             last_rx: Mutex::new(RxClock { at: Instant::now(), staled: false, homed: false }),
+            last_ping_hi_ms: AtomicU64::new(0),
             udp_warned: AtomicBool::new(false),
             ctl,
             tx: Mutex::new(TcpTx { stream: wstream, sealer: tx }),
@@ -1456,26 +1561,40 @@ impl Net {
             sess.close();
             return None;
         }
+        if via_bt
+            && let Some(bt) = &self.opts.bt
+            && let Some(mac) = bt.peer_bt_addr(peer)
+        {
+            bt.remember_node(mac, &node_id);
+        }
         self.clear_err();
-        let via = if via_cable { "，经 USB 线" } else { "" };
+        let via = if via_cable { "，经 USB 线" } else if via_bt { "，经蓝牙兜底" } else { "" };
         crate::log!("已连接 {peer}（node_id={node_id}，{}{via}）", if client { "主动" } else { "被动" });
         Some((sess, stream, rx, hello))
     }
 
     fn install(self: &Arc<Self>, new: &SessionHandle) -> Result<(), String> {
+        let mut upgraded_from_bt = false;
         {
             let mut sessions = lock(&self.sessions);
             let mut sid_index = lock(&self.sid_index);
             if let Some(old) = sessions.get(&new.node_id) {
-                let cable_wins = new.cable && !old.cable;
-                if old.peer.ip() != new.peer.ip()
+                let new_tier = transport_tier(new.cable, new.bt);
+                let old_tier = transport_tier(old.cable, old.bt);
+                if new_tier < old_tier {
+                    return Err("已有更优链路（局域网/USB 线）".into());
+                }
+                let upgrade_wins = new_tier > old_tier;
+                if !upgrade_wins
+                    && old.peer.ip() != new.peer.ip()
                     && other_peer_busy(old.peer_id, new.peer_id, lock(&old.last_rx).at.elapsed())
                 {
                     return Err(format!("同 node_id 已在 {} 上活跃", old.peer.ip()));
                 }
-                if !cable_wins && keep_old(old.started.elapsed(), &old.nonce_c, &new.nonce_c) {
+                if !upgrade_wins && keep_old(old.started.elapsed(), &old.nonce_c, &new.nonce_c) {
                     return Err("让位给已有连接".into());
                 }
+                upgraded_from_bt = old.bt && !new.bt;
                 if let Some(a) = &self.opts.audio {
                     a.session_down(old.id);
                 }
@@ -1488,17 +1607,23 @@ impl Net {
             sid_index.insert(new.id, new.node_id.clone());
             self.hub.to_desktop(ToDesktop::ClipForget);
             self.injector.begin_session(new.id, new.node_id.clone());
-            crate::files::session_up(crate::files::SessInfo {
-                sid: new.id,
-                node_id: new.node_id.clone(),
-                client: new.client,
-                peer: new.peer,
-                cable: new.cable,
-                peer_id: new.peer_id,
-                ticket: new.file_ticket,
-            });
+            if !new.bt {
+                crate::files::session_up(crate::files::SessInfo {
+                    sid: new.id,
+                    node_id: new.node_id.clone(),
+                    client: new.client,
+                    peer: new.peer,
+                    cable: new.cable,
+                    peer_id: new.peer_id,
+                    ticket: new.file_ticket,
+                });
+            }
             if replaced {
-                crate::log!("对端 {} 新连接替换旧连接", new.node_id);
+                if upgraded_from_bt {
+                    crate::log!("对端 {} 局域网/有线已恢复，从蓝牙兜底切回", new.node_id);
+                } else {
+                    crate::log!("对端 {} 新连接替换旧连接", new.node_id);
+                }
                 self.hub.to_input(ToInput::PeerDown { node_id: new.node_id.clone() });
             }
         }
@@ -1644,6 +1769,8 @@ impl Net {
                 lan_ips,
                 hidden_monitors,
                 hidden_dpis,
+                orientations,
+                hidden_orientations,
                 ..
             } => {
                 if ver != PROTO_VERSION {
@@ -1659,17 +1786,26 @@ impl Net {
                 let name = proto::sanitize_name(name);
                 *lock(&sess.peer_name) = name.clone();
                 let n_in = monitors.len();
-                let (monitors, dpis) = proto::sanitize_desk(monitors, dpis);
-                let (hidden_monitors, hidden_dpis) = proto::sanitize_desk(hidden_monitors, hidden_dpis);
+                let (monitors, dpis, orientations) = proto::sanitize_desk_orient(monitors, dpis, orientations);
+                let (hidden_monitors, hidden_dpis, hidden_orientations) =
+                    proto::sanitize_desk_orient(hidden_monitors, hidden_dpis, hidden_orientations);
                 if monitors.len() != n_in {
                     crate::log!("对方报来 {n_in} 块显示器，有效的 {} 块", monitors.len());
                 }
                 let desk = Desk::new(monitors.clone());
                 *lock(&sess.peer_desk) = desk.clone();
-                let addr_str = if sess.cable { CABLE_ADDR.to_string() } else { sess.peer.to_string() };
+                let addr_str = if sess.cable {
+                    CABLE_ADDR.to_string()
+                } else if sess.bt {
+                    BT_ADDR.to_string()
+                } else {
+                    sess.peer.to_string()
+                };
                 let eff_listen = sess.listen_port.load(Ordering::Acquire);
                 let dial_addr = if sess.cable {
                     CABLE_ADDR.to_string()
+                } else if sess.bt {
+                    BT_ADDR.to_string()
                 } else if eff_listen > 0 {
                     SocketAddr::new(sess.peer.ip(), eff_listen).to_string()
                 } else {
@@ -1679,15 +1815,17 @@ impl Net {
                     if caps & CAP_MULTI == 0 && lock(&self.sessions).len() <= 1 {
                         self.settle_num(num, sess.peer_id);
                     }
-                    st.desk = Some((
-                        sess.node_id.clone(),
-                        name.clone(),
-                        desk.clone(),
-                        dpis.clone(),
-                        hidden_monitors.clone(),
-                        hidden_dpis.clone(),
-                        dial_addr.clone(),
-                    ));
+                    st.desk = Some(RxDeskCache {
+                        node_id: sess.node_id.clone(),
+                        name: name.clone(),
+                        desk: desk.clone(),
+                        dpis: dpis.clone(),
+                        orientations: orientations.clone(),
+                        hidden_monitors: hidden_monitors.clone(),
+                        hidden_dpis: hidden_dpis.clone(),
+                        hidden_orientations: hidden_orientations.clone(),
+                        addr: dial_addr.clone(),
+                    });
                 }
                 {
                     let mut u = lock(&sess.udp_peer);
@@ -1695,7 +1833,7 @@ impl Net {
                         u.addr = Some(SocketAddr::new(sess.peer.ip(), udp_port));
                     }
                 }
-                let udp_down = !sess.cable && self.udp.get().is_none();
+                let udp_down = !sess.cable && !sess.bt && self.udp.get().is_none();
                 let app = proto::sanitize_name(app);
                 // 确保本机画布包含本机和该对端的默认落位（不自增 rev，允许远端更高 rev 覆盖）
                 self.ensure_canvas_entry(sess, &desk);
@@ -1714,8 +1852,10 @@ impl Net {
                     app_version: app,
                     monitors,
                     dpis,
+                    orientations,
                     hidden_monitors,
                     hidden_dpis,
+                    hidden_orientations,
                     monitors_known: !desk.is_empty(),
                     client: sess.client,
                     last_error: if udp_down { ERR_UDP_DOWN.into() } else { String::new() },
@@ -1831,7 +1971,17 @@ impl Net {
                     }
                 }
             }
-            Msg::Ping { t } => sess.enqueue_msg(Msg::Pong { t }),
+            Msg::Ping { t } => {
+                sess.enqueue_msg(Msg::Pong { t });
+                if !sess.cable && !sess.bt {
+                    let now = mono_ms();
+                    let prev = sess.last_ping_hi_ms.load(Ordering::Relaxed);
+                    if prev == 0 || now.saturating_sub(prev) >= PING_HI_MIN_GAP_MS {
+                        sess.last_ping_hi_ms.store(now, Ordering::Relaxed);
+                        self.send_udp(sess, &UdpMsg::Hi);
+                    }
+                }
+            }
             Msg::Rename { name } => self.hub.to_desktop(ToDesktop::Rename(name)),
             Msg::KbdTip => self.hub.to_desktop(ToDesktop::KbdTipGone),
             Msg::Update { version } => crate::update::peer_asks(version),
@@ -1875,6 +2025,22 @@ impl Net {
             Msg::PeerPause { paused, rev } => self.apply_peer_pause(sess, paused, rev),
             Msg::SetMonitorHidden { key, hidden, restore_all } => {
                 self.hub.to_desktop(ToDesktop::SetMonitorHidden { key, hidden, restore_all });
+            }
+            Msg::SetMonitorOrientation { key, orientation, revert_after_ms } => {
+                self.hub.to_desktop(ToDesktop::SetMonitorOrientation { key, orientation, revert_after_ms });
+            }
+            Msg::ConfirmMonitorOrientation { keep } => {
+                self.hub.to_desktop(ToDesktop::ConfirmMonitorOrientation { keep });
+            }
+            m @ Msg::Calibrate { .. } => {
+                self.hub.to_desktop(ToDesktop::Calibrate {
+                    from_id: sess.node_id.clone(),
+                    from_name: sess.name(),
+                    msg: m,
+                });
+            }
+            Msg::CalibrateLocal { axis } => {
+                self.hub.to_desktop(ToDesktop::CalibrateLocal { axis });
             }
         }
     }
@@ -2248,20 +2414,22 @@ impl Net {
         let now = Instant::now();
         let due = |at: Option<Instant>| force || at.is_none_or(|t| now.saturating_duration_since(t) >= PERSIST_EVERY);
         if st.desk.is_some() && due(st.desk_at) {
-            if let Some((node_id, name, desk, dpis, hidden_monitors, hidden_dpis, addr)) = st.desk.take() {
+            if let Some(d) = st.desk.take() {
                 config::save_peer_cache_entry(
-                    &node_id,
+                    &d.node_id,
                     config::CachedPeer {
-                        name: name.clone(),
-                        monitors: desk.monitors.clone(),
-                        dpis: dpis.clone(),
-                        hidden_monitors,
-                        hidden_dpis,
-                        last_addr: addr,
+                        name: d.name.clone(),
+                        monitors: d.desk.monitors.clone(),
+                        dpis: d.dpis.clone(),
+                        orientations: d.orientations,
+                        hidden_monitors: d.hidden_monitors,
+                        hidden_dpis: d.hidden_dpis,
+                        hidden_orientations: d.hidden_orientations,
+                        last_addr: d.addr,
                     },
                 );
                 // 保持旧版 peer.json 更新（兼容设置页/离线回退）
-                config::save_peer_desk(&name, &desk, &dpis);
+                config::save_peer_desk(&d.name, &d.desk, &d.dpis);
                 st.desk_at = Some(now);
             }
         }
@@ -2382,11 +2550,11 @@ impl Net {
         !(self.mouse_active() || st.driving || st.driven)
     }
 
-    fn record_backoff(&self, key: &str) {
+    fn record_backoff_capped(&self, key: &str, max_secs: u64) {
         let mut m = lock(&self.dial_backoff);
         let entry = m.entry(key.to_string()).or_insert((0, Instant::now()));
         entry.0 = entry.0.saturating_add(1);
-        let secs = (2u64 << (entry.0 - 1).min(4)).min(30);
+        let secs = (2u64 << (entry.0 - 1).min(4)).min(max_secs);
         let delay = if self.opts.dial_every < Duration::from_secs(1) {
             self.opts.dial_every
         } else {
@@ -2395,8 +2563,56 @@ impl Net {
         entry.1 = Instant::now() + delay;
     }
 
+    fn record_backoff(&self, key: &str) {
+        self.record_backoff_capped(key, 30);
+    }
+
     fn in_backoff(&self, key: &str, now: Instant) -> bool {
         lock(&self.dial_backoff).get(key).is_some_and(|(_, until)| now < *until)
+    }
+
+    fn has_backoff(&self, key: &str) -> bool {
+        lock(&self.dial_backoff).contains_key(key)
+    }
+
+    fn spawn_bt_dial(self: &Arc<Self>, bt: Arc<crate::bt::Bt>, peer: crate::bt::PeerBt) {
+        let key = format!("bt:{}", crate::bt::format_mac(peer.addr));
+        {
+            let mut d = lock(&self.dialing);
+            if !d.insert(key.clone()) {
+                return;
+            }
+        }
+        let me = self.clone();
+        let key2 = key.clone();
+        let ok = spawn_named("net-bt-dial", move || {
+            let mut connected = false;
+            match bt.connect(peer.addr, BT_DIAL_TIMEOUT) {
+                Ok(s) => {
+                    if let Some((sess, s, opener, first)) = me.establish(s, Some(BT_ADDR), "bt", None) {
+                        let me2 = me.clone();
+                        let sess2 = sess.clone();
+                        if !spawn_named("net-conn", move || me2.run_reader(sess, s, opener, first)) {
+                            me.end_session(&sess2, "创建线程失败");
+                        } else {
+                            connected = true;
+                        }
+                    }
+                }
+                Err(e) => {
+                    crate::log!("蓝牙兜底：连接 {}（{}）失败：{e}", peer.name, crate::bt::format_mac(peer.addr));
+                }
+            }
+            if !connected {
+                me.record_backoff(&key);
+            } else {
+                lock(&me.dial_backoff).remove(&key);
+            }
+            lock(&me.dialing).remove(&key);
+        });
+        if !ok {
+            lock(&self.dialing).remove(&key2);
+        }
     }
 
     fn spawn_dial_target(self: &Arc<Self>, key: String, addrs: Vec<String>, port: u16, source: &'static str) {
@@ -2452,7 +2668,11 @@ impl Net {
                 }
             }
             if !connected {
-                me.record_backoff(&key);
+                let on_bt = me.all_sessions().iter().any(|s| s.bt);
+                me.record_backoff_capped(&key, if on_bt { BT_LAN_RETRY_MAX_SECS } else { 30 });
+                if me.opts.bt.is_some() && !on_bt {
+                    me.wake_dialer();
+                }
             }
             lock(&me.dialing).remove(&key);
         });
@@ -2504,22 +2724,30 @@ impl Net {
                 continue;
             }
             // 2) 配置的对端（cfg.peers + 兼容 cfg.peer）
+            //    已走蓝牙兜底的对端仍持续探测局域网恢复；局域网已失败且仍未连上的对端触发蓝牙兜底。
             let mut cfg_targets: Vec<(String, String)> = Vec::new(); // (key, addr)
+            let mut need_bt_fallback = false;
             for p in &cfg.peers {
                 let addr = p.addr.trim();
                 if addr.is_empty() {
                     continue;
                 }
-                let already = sessions.iter().any(|s| {
+                let matches_sess = |s: &SessionHandle| {
                     (!p.node_id.is_empty() && s.node_id == p.node_id)
                         || s.dialed_addr == addr
-                        || (peer_literal_ip(addr) == Some(s.peer.ip())
+                        || (!s.bt
+                            && peer_literal_ip(addr) == Some(s.peer.ip())
                             && (resolve_peer(addr, cfg.port).ok().is_some_and(|v| {
                                 v.iter().any(|sa| sa.port() == s.listen_port.load(Ordering::Acquire))
                             })))
-                });
-                if already {
+                };
+                let already_lan = sessions.iter().any(|s| !s.bt && matches_sess(s));
+                if already_lan {
                     continue;
+                }
+                let already_any = sessions.iter().any(matches_sess);
+                if !already_any && self.has_backoff(addr) {
+                    need_bt_fallback = true;
                 }
                 if !self.in_backoff(addr, now) {
                     cfg_targets.push((addr.to_string(), addr.to_string()));
@@ -2527,15 +2755,21 @@ impl Net {
             }
             let legacy_peer = cfg.peer.trim();
             if !legacy_peer.is_empty() && !cfg.peers.iter().any(|p| p.addr.trim() == legacy_peer) {
-                let already = sessions.iter().any(|s| {
-                    s.dialed_addr == legacy_peer
-                        || (peer_literal_ip(legacy_peer) == Some(s.peer.ip())
-                            && resolve_peer(legacy_peer, cfg.port).ok().is_some_and(|v| {
-                                v.iter().any(|sa| sa.port() == s.listen_port.load(Ordering::Acquire))
-                            }))
+                let already_lan = sessions.iter().any(|s| {
+                    !s.bt
+                        && (s.dialed_addr == legacy_peer
+                            || (peer_literal_ip(legacy_peer) == Some(s.peer.ip())
+                                && resolve_peer(legacy_peer, cfg.port).ok().is_some_and(|v| {
+                                    v.iter().any(|sa| sa.port() == s.listen_port.load(Ordering::Acquire))
+                                })))
                 });
-                if !already && !self.in_backoff(legacy_peer, now) {
-                    cfg_targets.push((legacy_peer.to_string(), legacy_peer.to_string()));
+                if !already_lan {
+                    if sessions.is_empty() && self.has_backoff(legacy_peer) {
+                        need_bt_fallback = true;
+                    }
+                    if !self.in_backoff(legacy_peer, now) {
+                        cfg_targets.push((legacy_peer.to_string(), legacy_peer.to_string()));
+                    }
                 }
             }
             for (key, addr) in cfg_targets {
@@ -2548,7 +2782,7 @@ impl Net {
                 let mut out = Vec::new();
                 for (nid, d) in disc.iter() {
                     if nid == &cfg.node_id
-                        || sessions.iter().any(|s| &s.node_id == nid)
+                        || sessions.iter().any(|s| !s.bt && &s.node_id == nid)
                         || cfg.is_peer_blocked(nid, None, cfg.port)
                     {
                         continue;
@@ -2565,6 +2799,16 @@ impl Net {
             };
             for (nid, addrs) in disc_targets {
                 self.spawn_dial_target(nid, addrs, cfg.port, "discovered");
+            }
+            // 4) 蓝牙兜底：仅当配置的对端局域网连不上且当前未经蓝牙连上时，向已配对电脑发起 RFCOMM 兜底连接
+            if need_bt_fallback && let Some(bt) = &self.opts.bt {
+                let connected_nodes: HashSet<&str> = sessions.iter().map(|s| s.node_id.as_str()).collect();
+                for cand in bt.candidates(&connected_nodes) {
+                    let key = format!("bt:{}", crate::bt::format_mac(cand.addr));
+                    if !self.in_backoff(&key, now) {
+                        self.spawn_bt_dial(bt.clone(), cand);
+                    }
+                }
             }
         }
     }
@@ -2681,12 +2925,18 @@ impl Net {
     }
 
     fn dgram_bound(&self, s: &Session) -> bool {
-        if s.cable { self.opts.cable.as_ref().is_some_and(|c| c.ready()) } else { self.udp.get().is_some() }
+        if s.bt {
+            false
+        } else if s.cable {
+            self.opts.cable.as_ref().is_some_and(|c| c.ready())
+        } else {
+            self.udp.get().is_some()
+        }
     }
 
     fn send_audio(&self, sid: u64, plain: &[u8]) -> bool {
         let Some(sess) = self.session_by_sid(sid) else { return false };
-        if !sess.udp_live() {
+        if sess.bt || !sess.udp_live() {
             return false;
         }
         if sess.cable {
@@ -2701,6 +2951,9 @@ impl Net {
     }
 
     fn send_udp(&self, s: &Session, m: &UdpMsg) {
+        if s.bt {
+            return;
+        }
         if s.cable {
             if let Some(c) = &self.opts.cable {
                 if let Some(pkt) = lock(&s.udp_tx).seal(&m.encode()) {
@@ -2741,6 +2994,9 @@ impl Net {
     }
 
     fn check_udp(&self, s: &Session) {
+        if s.bt {
+            return;
+        }
         let bound = self.dgram_bound(s);
         let live = s.udp_live();
         if !bound || (!live && s.started.elapsed() >= UDP_GRACE) {
@@ -2793,7 +3049,6 @@ impl Net {
             return;
         }
         s.enqueue_msg(Msg::Ping { t: config::now_ms() });
-        self.send_udp(s, &UdpMsg::Hi);
         self.check_udp(s);
     }
 
@@ -2860,23 +3115,48 @@ impl Net {
                     sess.enqueue_msg(m.clone());
                 }
             }
+            Msg::SetMonitorOrientation { .. } | Msg::ConfirmMonitorOrientation { .. } => {
+                if caps & CAP_DISPLAY_ROTATE != 0 {
+                    sess.enqueue_msg(m.clone());
+                }
+            }
+            Msg::Calibrate { .. } | Msg::CalibrateLocal { .. } => {
+                if caps & CAP_CALIBRATE != 0 {
+                    sess.enqueue_msg(m.clone());
+                }
+            }
             _ => sess.enqueue_msg(m.clone()),
         }
     }
 
-    fn route(&self, o: Out, movers: &mut HashMap<String, Mover>) {
+    fn route(&self, o: Out, movers: &mut HashMap<String, Mover>, warms: &mut HashMap<String, WarmPulse>) {
         match o {
             Out::Move { target, epoch, seq, x, y } => {
                 self.mark_mouse();
                 movers.entry(target).or_default().push(UdpMsg::Move { epoch, seq, x, y, t: crate::smooth::stamp() });
             }
+            Out::WarmPeer { target } => {
+                if let Some(sess) = self.session_by_id(&target)
+                    && !sess.cable
+                    && !sess.bt
+                    && WarmPulse::trigger(warms, &target, Instant::now())
+                {
+                    sess.enqueue_msg(Msg::Ping { t: config::now_ms() });
+                    self.send_udp(&sess, &UdpMsg::Hi);
+                }
+            }
             Out::To { target, msg } => {
                 if matches!(msg, Msg::Key { .. }) {
                     INPUT_AT.store(mono_ms(), Ordering::Relaxed);
                 }
+                let is_enter = matches!(msg, Msg::Enter { .. });
                 if let Some(sess) = self.session_by_id(&target) {
                     let cfg = self.hub.cfg();
                     self.send_filtered(&sess, &msg, &cfg);
+                    if is_enter && !sess.cable && !sess.bt {
+                        self.send_udp(&sess, &UdpMsg::Hi);
+                        WarmPulse::trigger(warms, &target, Instant::now());
+                    }
                 }
             }
             Out::Broadcast(msg) => {
@@ -2905,7 +3185,7 @@ impl Net {
                 let sessions: Vec<SessionHandle> = self
                     .all_sessions()
                     .into_iter()
-                    .filter(|s| !cfg.is_peer_paused(&s.node_id, &s.dialed_addr))
+                    .filter(|s| !s.bt && !cfg.is_peer_paused(&s.node_id, &s.dialed_addr))
                     .collect();
                 if sessions.is_empty() {
                     drop(data);
@@ -2941,6 +3221,7 @@ impl Net {
                     let mut b = lock(&self.dial_backoff);
                     b.remove(&node_id);
                     b.remove(CABLE_ADDR);
+                    b.retain(|k, _| !k.starts_with("bt:"));
                     for a in &addrs {
                         b.remove(a);
                     }
@@ -2949,7 +3230,7 @@ impl Net {
                     let port = self.hub.cfg().port;
                     let mut dial_addrs = Vec::new();
                     for raw in &addrs {
-                        if raw == CABLE_ADDR {
+                        if raw == CABLE_ADDR || raw == BT_ADDR {
                             continue;
                         }
                         if let Ok(list) = resolve_peer(raw, port) {
@@ -2990,7 +3271,10 @@ impl Net {
                 }
             }
             Out::WakeDialer => {
-                lock(&self.dial_backoff).remove(CABLE_ADDR);
+                let mut b = lock(&self.dial_backoff);
+                b.remove(CABLE_ADDR);
+                b.retain(|k, _| !k.starts_with("bt:"));
+                drop(b);
                 self.wake_dialer();
             }
         }
@@ -2998,12 +3282,21 @@ impl Net {
 
     fn run_out(self: Arc<Self>, rx: Receiver<Out>) {
         crate::sys::boost_thread(true);
-        let mut next_tick = Instant::now() + PING_EVERY;
+        let now0 = Instant::now();
+        let mut next_tick = now0 + PING_EVERY;
+        let mut next_hi = now0 + UDP_HI_EVERY;
         let mut movers: HashMap<String, Mover> = HashMap::new();
+        let mut warms: HashMap<String, WarmPulse> = HashMap::new();
+        let mut wifi = crate::sys::WifiLowLatency::default();
         loop {
-            let mut wake = next_tick;
+            let mut wake = next_tick.min(next_hi);
             for mv in movers.values() {
                 if let Some(t) = mv.wake() {
+                    wake = wake.min(t);
+                }
+            }
+            for w in warms.values() {
+                if let Some(t) = w.wake() {
                     wake = wake.min(t);
                 }
             }
@@ -3018,9 +3311,9 @@ impl Net {
             }
             match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
                 Ok(o) => {
-                    self.route(o, &mut movers);
+                    self.route(o, &mut movers, &mut warms);
                     while let Ok(o) = rx.try_recv() {
-                        self.route(o, &mut movers);
+                        self.route(o, &mut movers, &mut warms);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -3034,19 +3327,37 @@ impl Net {
 
             let now = Instant::now();
             let tick = now >= next_tick;
+            let hi_tick = now >= next_hi;
             let sessions = self.all_sessions();
             let active_ids: HashSet<&str> = sessions.iter().map(|s| s.node_id.as_str()).collect();
             movers.retain(|k, _| active_ids.contains(k.as_str()));
+            warms.retain(|k, _| active_ids.contains(k.as_str()));
             for s in &sessions {
                 if let Some(mv) = movers.get_mut(&s.node_id) {
+                    mv.set_gap(if s.bt { MOVE_GAP_BT } else { MOVE_GAP });
                     if let Some(m) = mv.poll(now, tick, s.id) {
                         self.send_move(s, &m);
                     }
                 }
+                if let Some(w) = warms.get_mut(&s.node_id) {
+                    if w.poll(now) {
+                        self.send_udp(s, &UdpMsg::Hi);
+                    }
+                }
                 self.check_stale(s, now);
+            }
+            if hi_tick {
+                next_hi = now + UDP_HI_EVERY;
+                for s in &sessions {
+                    self.send_udp(s, &UdpMsg::Hi);
+                }
             }
             if tick {
                 next_tick = now + PING_EVERY;
+                if self.opts.persist {
+                    let want_wifi = !self.hub.status().paused && sessions.iter().any(|s| !s.cable && !s.bt);
+                    wifi.sync(want_wifi);
+                }
                 let global_sig = CfgSig::of(&self.hub.cfg());
                 for s in &sessions {
                     self.on_tick(s, &global_sig);
@@ -3637,6 +3948,35 @@ mod tests {
     }
 
     #[test]
+    fn transport_tier_priority() {
+        assert!(transport_tier(true, false) > transport_tier(false, false));
+        assert!(transport_tier(false, false) > transport_tier(false, true));
+        assert!(transport_tier(true, false) > transport_tier(false, true));
+    }
+
+    #[test]
+    fn warm_pulse_schedules_burst_and_dedups() {
+        let mut warms = HashMap::new();
+        let t0 = Instant::now();
+        assert!(WarmPulse::trigger(&mut warms, "peer-a", t0));
+        // 冷却期内重复触发被忽略
+        assert!(!WarmPulse::trigger(&mut warms, "peer-a", t0 + Duration::from_millis(100)));
+        let w = warms.get_mut("peer-a").unwrap();
+        assert_eq!(w.wake(), Some(t0 + WARM_GAPS[0]));
+        assert!(!w.poll(t0 + Duration::from_millis(10)));
+        let t1 = t0 + WARM_GAPS[0];
+        assert!(w.poll(t1));
+        let t2 = t1 + WARM_GAPS[1];
+        assert!(w.poll(t2));
+        let t3 = t2 + WARM_GAPS[2];
+        assert!(w.poll(t3));
+        assert_eq!(w.wake(), None);
+        assert!(!w.poll(t3 + Duration::from_secs(1)));
+        // 超过 WARM_MIN_GAP 后允许重新触发
+        assert!(WarmPulse::trigger(&mut warms, "peer-a", t0 + WARM_MIN_GAP + Duration::from_millis(1)));
+    }
+
+    #[test]
     fn queue_drops_image_on_session_change() {
         let mut q = OutQueue::default();
         let mut id = 0u32;
@@ -3694,14 +4034,14 @@ mod tests {
         assert!(!u.live(t0));
         u.heard(src, t0);
         let at = |ms: u64| t0 + Duration::from_millis(ms);
-        assert!(u.live(at(2000)));
-        assert_eq!(move_route(true, u.live(at(2000))), (true, false));
-        assert!(!u.live(at(2600)));
+        assert!(u.live(at(4400)));
+        assert_eq!(move_route(true, u.live(at(4400))), (true, false));
+        assert!(!u.live(at(4600)));
         assert!(!u.learned);
-        assert_eq!(move_route(true, u.live(at(2600))), (true, true));
+        assert_eq!(move_route(true, u.live(at(4600))), (true, true));
         assert_eq!(u.addr, Some(src));
-        u.heard(src, at(3000));
-        assert_eq!(move_route(true, u.live(at(3000))), (true, false));
+        u.heard(src, at(5000));
+        assert_eq!(move_route(true, u.live(at(5000))), (true, false));
     }
 
     #[test]
@@ -3939,6 +4279,7 @@ mod tests {
             id,
             audio: None,
             cable: None,
+            bt: None,
         };
         let net = start(hub.clone(), net, injector, opts);
         Node { id_str: node_id_str, net, hub, input, desktop }
@@ -4490,6 +4831,8 @@ mod tests {
             lan_ips: Vec::new(),
             hidden_monitors: Vec::new(),
             hidden_dpis: Vec::new(),
+            orientations: Vec::new(),
+            hidden_orientations: Vec::new(),
         };
         write_frame(&mut s, &mut ch.tx, &proto::encode_msg(&legacy_hello)).unwrap();
 

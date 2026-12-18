@@ -80,9 +80,13 @@ pub struct CachedPeer {
     pub monitors: Vec<Rect>,
     pub dpis: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orientations: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_monitors: Vec<Rect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_dpis: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_orientations: Vec<u16>,
     pub last_addr: String,
 }
 
@@ -91,34 +95,55 @@ pub fn monitor_key(r: Rect) -> String {
     format!("{},{},{},{}", r.l, r.t, r.r, r.b)
 }
 
+/// 按本机 `hidden_monitors` 几何键集合将系统上报的全部显示器（含 DPI 与方向角）拆分为「活跃屏」与「已屏蔽屏」。
+/// 强制保底至少保留 1 块活跃屏：若所有物理显示器都命中屏蔽集，自动全部按活跃处理。
+pub fn split_monitors_full(
+    monitors: &[Rect],
+    dpis: &[u32],
+    orientations: &[u16],
+    hidden_keys: &BTreeSet<String>,
+) -> (Desk, Vec<u32>, Vec<u16>, Vec<Rect>, Vec<u32>, Vec<u16>) {
+    let full_orients: Vec<u16> = (0..monitors.len())
+        .map(|i| crate::proto::sanitize_orientation(orientations.get(i).copied().unwrap_or(0)))
+        .collect();
+    if hidden_keys.is_empty() || monitors.len() <= 1 {
+        return (Desk::new(monitors.to_vec()), dpis.to_vec(), full_orients, Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut act_r = Vec::with_capacity(monitors.len());
+    let mut act_d = Vec::with_capacity(dpis.len());
+    let mut act_o = Vec::with_capacity(monitors.len());
+    let mut hid_r = Vec::new();
+    let mut hid_d = Vec::new();
+    let mut hid_o = Vec::new();
+    for (i, &r) in monitors.iter().enumerate() {
+        let d = dpis.get(i).copied().unwrap_or(96);
+        let o = full_orients[i];
+        if hidden_keys.contains(&monitor_key(r)) {
+            hid_r.push(r);
+            hid_d.push(d);
+            hid_o.push(o);
+        } else {
+            act_r.push(r);
+            act_d.push(d);
+            act_o.push(o);
+        }
+    }
+    if act_r.is_empty() {
+        return (Desk::new(monitors.to_vec()), dpis.to_vec(), full_orients, Vec::new(), Vec::new(), Vec::new());
+    }
+    (Desk::new(act_r), act_d, act_o, hid_r, hid_d, hid_o)
+}
+
 /// 按本机 `hidden_monitors` 几何键集合将系统上报的全部显示器拆分为「活跃屏」与「已屏蔽屏」。
 /// 强制保底至少保留 1 块活跃屏：若所有物理显示器都命中屏蔽集（例如拔掉了唯一未屏蔽屏），自动全部按活跃处理。
+#[allow(dead_code)]
 pub fn split_monitors_by_hidden(
     monitors: &[Rect],
     dpis: &[u32],
     hidden_keys: &BTreeSet<String>,
 ) -> (Desk, Vec<u32>, Vec<Rect>, Vec<u32>) {
-    if hidden_keys.is_empty() || monitors.len() <= 1 {
-        return (Desk::new(monitors.to_vec()), dpis.to_vec(), Vec::new(), Vec::new());
-    }
-    let mut act_r = Vec::with_capacity(monitors.len());
-    let mut act_d = Vec::with_capacity(dpis.len());
-    let mut hid_r = Vec::new();
-    let mut hid_d = Vec::new();
-    for (i, &r) in monitors.iter().enumerate() {
-        let d = dpis.get(i).copied().unwrap_or(96);
-        if hidden_keys.contains(&monitor_key(r)) {
-            hid_r.push(r);
-            hid_d.push(d);
-        } else {
-            act_r.push(r);
-            act_d.push(d);
-        }
-    }
-    if act_r.is_empty() {
-        return (Desk::new(monitors.to_vec()), dpis.to_vec(), Vec::new(), Vec::new());
-    }
-    (Desk::new(act_r), act_d, hid_r, hid_d)
+    let (d, ad, _, hr, hd, _) = split_monitors_full(monitors, dpis, &[], hidden_keys);
+    (d, ad, hr, hd)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

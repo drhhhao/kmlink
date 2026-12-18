@@ -39,9 +39,24 @@ pub const CAP_MULTI: u32 = 32;
 pub const CAP_PEER_PAUSE: u32 = 64;
 /// Hello.caps：支持单块显示器屏蔽 / 恢复（Hello.hidden_monitors + SetMonitorHidden）。
 pub const CAP_MONITOR_SHIELD: u32 = 128;
+/// Hello.caps：支持上报每块显示器系统旋转方向（Hello.orientations / hidden_orientations）。
+pub const CAP_DISPLAY_ORIENT: u32 = 256;
+/// Hello.caps：支持远程设置显示器系统旋转方向（SetMonitorOrientation / ConfirmMonitorOrientation，Windows 支持）。
+pub const CAP_DISPLAY_ROTATE: u32 = 512;
+/// Hello.caps：支持双屏互动式位置校准覆盖层（Calibrate）。
+pub const CAP_CALIBRATE: u32 = 1024;
 /// 本机支持的能力。
-pub const CAPS: u32 =
-    CAP_KBD | CAP_AUDIO | CAP_UPDATE | CAP_SHARE | CAP_FILES | CAP_MULTI | CAP_PEER_PAUSE | CAP_MONITOR_SHIELD;
+pub const CAPS: u32 = CAP_KBD
+    | CAP_AUDIO
+    | CAP_UPDATE
+    | CAP_SHARE
+    | CAP_FILES
+    | CAP_MULTI
+    | CAP_PEER_PAUSE
+    | CAP_MONITOR_SHIELD
+    | CAP_DISPLAY_ORIENT
+    | CAP_DISPLAY_ROTATE
+    | CAP_CALIBRATE;
 /// 同时活跃的对端上限（共 9 台电脑）。
 pub const MAX_PEERS: usize = 8;
 /// TCP 握手魔数（KML2：握手带 X25519 临时公钥）。
@@ -120,6 +135,12 @@ pub enum Msg {
         /// 与 `hidden_monitors` 一一对应的有效 DPI；旧版本不带 = 空。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         hidden_dpis: Vec<u32>,
+        /// 与 `monitors` 一一对应的系统屏幕方向（0 / 90 / 180 / 270 度）；旧版本不带 = 空（按 0 处理）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        orientations: Vec<u16>,
+        /// 与 `hidden_monitors` 一一对应的系统屏幕方向（0 / 90 / 180 / 270 度）；旧版本不带 = 空。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hidden_orientations: Vec<u16>,
     },
     /// 排布（从发送方的角度）。接收方若 rev 更新，则镜像后保存。
     Layout { side: Side, offset: i32, scale: f64, rev: u64 },
@@ -222,6 +243,56 @@ pub enum Msg {
         hidden: bool,
         #[serde(default)]
         restore_all: bool,
+    },
+    /// 远程请求对方将某块显示器旋转至目标角度（0/90/180/270），并开启本地安全自动还原定时器（默认 15s）。
+    /// 只发给带 CAP_DISPLAY_ROTATE 的对端（Windows）。
+    SetMonitorOrientation {
+        #[serde(default)]
+        key: String,
+        #[serde(default)]
+        orientation: u16,
+        /// 多少毫秒内未收到 ConfirmMonitorOrientation(keep=true) 则自动还原；0 按 15000ms 处理。
+        #[serde(default)]
+        revert_after_ms: u32,
+    },
+    /// 确认或立即还原最近一次待确认的屏幕旋转。只发给带 CAP_DISPLAY_ROTATE 的对端。
+    ConfirmMonitorOrientation {
+        #[serde(default)]
+        keep: bool,
+    },
+    /// 跨屏位置校准会话同步（只发给带 CAP_CALIBRATE 的目标对端）。
+    /// action: "start" | "update" | "apply" | "cancel"
+    Calibrate {
+        #[serde(default)]
+        session_id: u64,
+        #[serde(default)]
+        action: String,
+        /// "horizontal" | "vertical"
+        #[serde(default)]
+        axis: String,
+        /// false = 单线快速对齐, true = 双线精校
+        #[serde(default)]
+        dual: bool,
+        /// 目标对端相对主控方的方位："left" | "right" | "top" | "bottom"
+        #[serde(default)]
+        side: String,
+        /// 对端标尺线 A 坐标（horizontal 为 Y，vertical 为 X；对端物理像素）
+        #[serde(default)]
+        peer_a: i32,
+        /// 对端标尺线 B 坐标（dual=true 时有效）
+        #[serde(default)]
+        peer_b: i32,
+        /// 对端用户是否已手动点击/拖动对齐
+        #[serde(default)]
+        peer_touched: bool,
+        /// 当前活跃线：0 = A, 1 = B
+        #[serde(default)]
+        active_line: u8,
+    },
+    /// 远程请求对方启动它自己多块显示器之间的「同机多屏位置校准」（只发给带 CAP_CALIBRATE 且有 ≥2 块屏的对端）。
+    CalibrateLocal {
+        #[serde(default)]
+        axis: String,
     },
 }
 
@@ -434,15 +505,24 @@ impl Inflater {
 pub const MIN_DPI: u32 = 48;
 pub const MAX_DPI: u32 = 960;
 
-/// 清洗对方 Hello 里的显示器和对应的 DPI：
-/// - 显示器：坐标限制在 ±MAX_COORD 内，丢掉空/反向矩形，最多 MAX_MONITORS 块。
-///   （下游 geom 里有 clamp(min, max)，min > max 会 panic；release 是 panic=abort。）结果可能为空 = 当没有显示器。
-/// - DPI：跟着各自的显示器留或丢（保持一一对应），限制在 MIN_DPI..=MAX_DPI；
-///   比显示器少（旧版本 / 不完整）= 后面那些不知道，多出来的丢掉。
-pub fn sanitize_desk(monitors: Vec<Rect>, dpis: Vec<u32>) -> (Vec<Rect>, Vec<u32>) {
+/// 规范化屏幕旋转角度：仅接受 0 / 90 / 180 / 270，其它值回落 0。
+pub fn sanitize_orientation(deg: u16) -> u16 {
+    match deg {
+        90 | 180 | 270 => deg,
+        _ => 0,
+    }
+}
+
+/// 清洗对方 Hello 里的显示器、DPI 与屏幕旋转方向（保持一一对应，无错位）。
+pub fn sanitize_desk_orient(
+    monitors: Vec<Rect>,
+    dpis: Vec<u32>,
+    orientations: Vec<u16>,
+) -> (Vec<Rect>, Vec<u32>, Vec<u16>) {
     let c = |x: i32| x.clamp(-MAX_COORD, MAX_COORD);
     let mut ms = Vec::new();
     let mut ds = Vec::new();
+    let mut os = Vec::new();
     for (i, r) in monitors.into_iter().enumerate() {
         let r = Rect::new(c(r.l), c(r.t), c(r.r), c(r.b));
         if r.r <= r.l || r.b <= r.t {
@@ -452,13 +532,28 @@ pub fn sanitize_desk(monitors: Vec<Rect>, dpis: Vec<u32>) -> (Vec<Rect>, Vec<u32
             break;
         }
         ms.push(r);
-        // 前面有显示器缺 DPI 时后面的也不要（只允许“截短”，不能错位）
         if let Some(&d) = dpis.get(i)
             && ds.len() + 1 == ms.len()
         {
             ds.push(d.clamp(MIN_DPI, MAX_DPI));
         }
+        if let Some(&o) = orientations.get(i)
+            && os.len() + 1 == ms.len()
+        {
+            os.push(sanitize_orientation(o));
+        }
     }
+    (ms, ds, os)
+}
+
+/// 清洗对方 Hello 里的显示器和对应的 DPI：
+/// - 显示器：坐标限制在 ±MAX_COORD 内，丢掉空/反向矩形，最多 MAX_MONITORS 块。
+///   （下游 geom 里有 clamp(min, max)，min > max 会 panic；release 是 panic=abort。）结果可能为空 = 当没有显示器。
+/// - DPI：跟着各自的显示器留或丢（保持一一对应），限制在 MIN_DPI..=MAX_DPI；
+///   比显示器少（旧版本 / 不完整）= 后面那些不知道，多出来的丢掉。
+#[allow(dead_code)]
+pub fn sanitize_desk(monitors: Vec<Rect>, dpis: Vec<u32>) -> (Vec<Rect>, Vec<u32>) {
+    let (ms, ds, _) = sanitize_desk_orient(monitors, dpis, Vec::new());
     (ms, ds)
 }
 
@@ -697,10 +792,28 @@ pub(crate) mod tests {
             lan_ips: vec!["192.168.1.10".into()],
             hidden_monitors: vec![Rect::new(-546, -2160, 3294, 0)],
             hidden_dpis: vec![144],
+            orientations: vec![90],
+            hidden_orientations: vec![180],
         };
         assert_eq!(rt(&h), h);
         let mh = Msg::SetMonitorHidden { key: "-546,-2160,3294,0".into(), hidden: true, restore_all: false };
         assert_eq!(rt(&mh), mh);
+        let mo = Msg::SetMonitorOrientation { key: "0,0,1920,1080".into(), orientation: 180, revert_after_ms: 15_000 };
+        assert_eq!(rt(&mo), mo);
+        let mc = Msg::ConfirmMonitorOrientation { keep: true };
+        assert_eq!(rt(&mc), mc);
+        let cal = Msg::Calibrate {
+            session_id: 99,
+            action: "start".into(),
+            axis: "horizontal".into(),
+            dual: true,
+            side: "right".into(),
+            peer_a: 178,
+            peer_b: 703,
+            peer_touched: false,
+            active_line: 0,
+        };
+        assert_eq!(rt(&cal), cal);
         let u = Msg::Update { version: "0.1.1".into() };
         assert_eq!(rt(&u), u);
         // 多机协议消息往返与标签校验

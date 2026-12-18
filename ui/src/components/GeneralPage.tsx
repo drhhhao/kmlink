@@ -134,7 +134,7 @@ export const GeneralPage: React.FC<GeneralPageProps> = ({ snap, resetSeq = 0, on
           <div className="flat-row gen-top">
             <div className="row-stack">
               <span className="row-t">辅助功能</span>
-              <span className="row-s">全局捕获与注入键鼠</span>
+              <span className="row-s">用于跨屏控制键鼠</span>
             </div>
             <div className="row-r">
               {snap.accessibility_granted ? (
@@ -233,9 +233,9 @@ export const GeneralPage: React.FC<GeneralPageProps> = ({ snap, resetSeq = 0, on
                     void onCmd({ cmd: "set_max_file_auto_fetch_mb", mb: Math.max(20, maxAutoMB - 20) })
                   }
                 >
-                  <MinusIcon size={11} />
+                  <MinusIcon size={12} />
                 </button>
-                <span className="step-val" style={{ minWidth: 56 }}>
+                <span className="step-val readonly" style={{ minWidth: 60 }}>
                   {maxAutoMB} MB
                 </span>
                 <button
@@ -247,7 +247,7 @@ export const GeneralPage: React.FC<GeneralPageProps> = ({ snap, resetSeq = 0, on
                     void onCmd({ cmd: "set_max_file_auto_fetch_mb", mb: Math.min(1000, maxAutoMB + 20) })
                   }
                 >
-                  <PlusIcon size={11} />
+                  <PlusIcon size={12} />
                 </button>
               </div>
             </div>

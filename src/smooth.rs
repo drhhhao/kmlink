@@ -271,14 +271,19 @@ impl Playout {
         }
     }
 
-    /// 新的接管 / 会话：全部重来。
-    pub fn reset(&mut self) {
+    /// 同一会话再次跨入：清空队列、时钟与基准偏移（防长时间闲置时钟漂移），保留已学到的网络抖动分布。
+    pub fn soft_reset(&mut self) {
         self.q.clear();
         self.last_raw = None;
         self.base = MinWindow::default();
-        self.late.clear();
         self.newest = 0;
         self.v = None;
+    }
+
+    /// 新的接管 / 会话：全部重来。
+    pub fn reset(&mut self) {
+        self.soft_reset();
+        self.late.clear();
     }
 
     pub fn pending(&self) -> bool {
@@ -410,6 +415,34 @@ mod tests {
         p.flush();
         assert!(!p.pending());
         assert_eq!(p.poll(40_000).0, None);
+    }
+
+    #[test]
+    fn soft_reset_preserves_jitter_prior_and_resets_clock() {
+        let mut p = Playout::default();
+        for i in 0..200i64 {
+            let extra = if i % 10 == 5 { 6_000 } else { 0 };
+            p.push(i * 2000 + 2000 + extra, (i * 2000) as u32, it(i as u32 + 1));
+            p.poll(i * 2000 + 2000 + extra);
+        }
+        let learned = p.delay();
+        assert!(learned >= 5_000, "应学到抖动延迟，实际 {learned}");
+        // 模拟长时间闲置后再次跨入（发送端时钟已大幅前进并漂移）
+        p.soft_reset();
+        assert_eq!(p.delay(), learned);
+        assert!(!p.pending());
+        // 首包到来时应按保留的延迟等待平滑播放，而不是延迟归零硬吐
+        let now = 3_600_000_000i64;
+        let raw = 900_000_000u32;
+        p.push(now, raw, it(1));
+        let (out0, wake0) = p.poll(now);
+        assert_eq!(out0, None);
+        assert!(wake0.is_some());
+        let (out1, _) = p.poll(now + learned + 1_000);
+        assert_eq!(out1.map(|x| x.seq), Some(1));
+        // 完整 reset 会清空抖动先验
+        p.reset();
+        assert_eq!(p.delay(), 0);
     }
 
     #[test]

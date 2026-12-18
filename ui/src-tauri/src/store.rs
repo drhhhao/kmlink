@@ -20,7 +20,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    DEVMODEW, DMDO_90, DMDO_180, DMDO_270, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW,
+    GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::DataExchange::{
@@ -1021,30 +1022,65 @@ fn fix_primary(ms: &mut [MonitorInfo]) {
     }
 }
 
+fn sanitize_orientation(deg: u16) -> u16 {
+    match deg {
+        90 | 180 | 270 => deg,
+        _ => 0,
+    }
+}
+
+fn query_device_orientation(device_w: &[u16]) -> u16 {
+    unsafe {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if EnumDisplaySettingsW(PCWSTR(device_w.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+            let o = dm.Anonymous1.Anonymous2.dmDisplayOrientation;
+            if o == DMDO_90 {
+                90
+            } else if o == DMDO_180 {
+                180
+            } else if o == DMDO_270 {
+                270
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    }
+}
+
 fn local_monitors() -> Vec<MonitorInfo> {
     unsafe extern "system" fn cb(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
         unsafe {
             let v = &mut *(data.0 as *mut Vec<MonitorInfo>);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            let mut mi = MONITORINFOEXW {
+                monitorInfo: MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
-            if GetMonitorInfoW(h, &mut mi).as_bool() {
-                let r = mi.rcMonitor;
+            if GetMonitorInfoW(h, &mut mi.monitorInfo as *mut MONITORINFO).as_bool() {
+                let r = mi.monitorInfo.rcMonitor;
                 let (mut dx, mut dy) = (0u32, 0u32);
                 let dpi = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy)
                     .ok()
                     .map(|_| dx)
                     .filter(|d| *d > 0);
+                let orientation = query_device_orientation(&mi.szDevice);
                 v.push(MonitorInfo {
                     l: r.left,
                     t: r.top,
                     r: r.right,
                     b: r.bottom,
                     dpi,
-                    primary: mi.dwFlags & 1 != 0,
+                    primary: mi.monitorInfo.dwFlags & 1 != 0,
                     key: monitor_key(r.left, r.top, r.right, r.bottom),
                     hidden: false,
+                    orientation,
                 });
             }
         }
@@ -1066,6 +1102,7 @@ fn local_monitors() -> Vec<MonitorInfo> {
             primary: true,
             key: "0,0,1920,1080".into(),
             hidden: false,
+            orientation: 0,
         });
     }
     fix_primary(&mut v);
@@ -1088,9 +1125,13 @@ struct CachedPeerEntry {
     monitors: Vec<PeerRect>,
     dpis: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    orientations: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hidden_monitors: Vec<PeerRect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hidden_dpis: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hidden_orientations: Vec<u16>,
     last_addr: String,
 }
 
@@ -1104,10 +1145,11 @@ fn placeholder_monitors() -> Vec<MonitorInfo> {
         primary: true,
         key: "0,0,1920,1080".into(),
         hidden: false,
+        orientation: 0,
     }]
 }
 
-fn rects_to_monitors(rects: &[PeerRect], dpis: &[u32]) -> Vec<MonitorInfo> {
+fn rects_to_monitors_orient(rects: &[PeerRect], dpis: &[u32], orientations: &[u16]) -> Vec<MonitorInfo> {
     let mut ms: Vec<MonitorInfo> = rects
         .iter()
         .enumerate()
@@ -1121,6 +1163,7 @@ fn rects_to_monitors(rects: &[PeerRect], dpis: &[u32]) -> Vec<MonitorInfo> {
             primary: false,
             key: monitor_key(r.l, r.t, r.r, r.b),
             hidden: false,
+            orientation: sanitize_orientation(orientations.get(i).copied().unwrap_or(0)),
         })
         .collect();
     if !ms.is_empty() {
@@ -1129,7 +1172,11 @@ fn rects_to_monitors(rects: &[PeerRect], dpis: &[u32]) -> Vec<MonitorInfo> {
     ms
 }
 
-fn rects_to_hidden_monitors(rects: &[PeerRect], dpis: &[u32]) -> Vec<MonitorInfo> {
+fn rects_to_monitors(rects: &[PeerRect], dpis: &[u32]) -> Vec<MonitorInfo> {
+    rects_to_monitors_orient(rects, dpis, &[])
+}
+
+fn rects_to_hidden_monitors_orient(rects: &[PeerRect], dpis: &[u32], orientations: &[u16]) -> Vec<MonitorInfo> {
     rects
         .iter()
         .enumerate()
@@ -1143,8 +1190,14 @@ fn rects_to_hidden_monitors(rects: &[PeerRect], dpis: &[u32]) -> Vec<MonitorInfo
             primary: false,
             key: monitor_key(r.l, r.t, r.r, r.b),
             hidden: true,
+            orientation: sanitize_orientation(orientations.get(i).copied().unwrap_or(0)),
         })
         .collect()
+}
+
+#[allow(dead_code)]
+fn rects_to_hidden_monitors(rects: &[PeerRect], dpis: &[u32]) -> Vec<MonitorInfo> {
+    rects_to_hidden_monitors_orient(rects, dpis, &[])
 }
 
 fn split_local_monitor_infos(
@@ -1483,8 +1536,12 @@ fn resolve_offline_peers(
 
         let (monitors, hidden_monitors, monitors_known, cached_name, last_addr) =
             if let Some((_, entry)) = matched {
-                let ms = rects_to_monitors(&entry.monitors, &entry.dpis);
-                let hms = rects_to_hidden_monitors(&entry.hidden_monitors, &entry.hidden_dpis);
+                let ms = rects_to_monitors_orient(&entry.monitors, &entry.dpis, &entry.orientations);
+                let hms = rects_to_hidden_monitors_orient(
+                    &entry.hidden_monitors,
+                    &entry.hidden_dpis,
+                    &entry.hidden_orientations,
+                );
                 let known = !ms.is_empty();
                 (
                     if known { ms } else { placeholder_monitors() },
@@ -1526,8 +1583,12 @@ fn resolve_offline_peers(
         if cid == local_id || used_cache_ids.contains(cid.as_str()) || raw.iter().any(|r| r.id == *cid) {
             continue;
         }
-        let ms = rects_to_monitors(&entry.monitors, &entry.dpis);
-        let hms = rects_to_hidden_monitors(&entry.hidden_monitors, &entry.hidden_dpis);
+        let ms = rects_to_monitors_orient(&entry.monitors, &entry.dpis, &entry.orientations);
+        let hms = rects_to_hidden_monitors_orient(
+            &entry.hidden_monitors,
+            &entry.hidden_dpis,
+            &entry.hidden_orientations,
+        );
         let known = !ms.is_empty();
         raw.push(RawPeer {
             id: cid.clone(),
@@ -1642,6 +1703,8 @@ fn resolve_offline_peers(
                 hidden_monitors: r.hidden_monitors,
                 monitors_known: r.monitors_known,
                 supports_monitor_shield: false,
+                supports_rotate: false,
+                supports_calibrate: false,
                 pos: r.pos,
                 driving: false,
                 driven_by: false,
@@ -1847,6 +1910,8 @@ fn build_offline_snapshot_with_cfg(
         audio_target,
         audio_last_target,
         disconnected_peers,
+        supports_local_rotate: false,
+        pending_rotation: None,
     }
 }
 
@@ -2479,6 +2544,12 @@ fn handle_offline_cmd_in(
             });
             CmdReply::ok(snap_from(cfg))
         }
+        UiCmd::SetMonitorOrientation { .. } | UiCmd::ConfirmMonitorOrientation { .. } => {
+            CmdReply::err("请先启动 KM Link 后台后再调整屏幕朝向")
+        }
+        UiCmd::StartCalibration { .. } | UiCmd::StartLocalCalibration { .. } | UiCmd::CancelCalibration => {
+            CmdReply::err("请先启动 KM Link 后台后再执行位置校准")
+        }
         UiCmd::SetKey { key } => {
             let k: String = key.chars().filter(|c| !c.is_whitespace()).collect();
             if !parse_key_ok(&k) {
@@ -2587,6 +2658,7 @@ mod tests {
                 primary: false,
                 key: "-1920,0,0,1080".into(),
                 hidden: false,
+                orientation: 0,
             },
             MonitorInfo {
                 l: 0,
@@ -2597,6 +2669,7 @@ mod tests {
                 primary: true,
                 key: "0,0,2560,1440".into(),
                 hidden: false,
+                orientation: 0,
             },
         ]);
         assert_eq!(me, (-1920, 0, 2560, 1440));
@@ -2638,6 +2711,7 @@ mod tests {
             primary: true,
             key: "0,0,2560,1440".into(),
             hidden: false,
+            orientation: 0,
         }]
     }
 
@@ -2770,8 +2844,10 @@ key = "{key}"
                 name: "LeftMac".into(),
                 monitors: vec![PeerRect { l: 0, t: 0, r: 1920, b: 1080 }],
                 dpis: vec![192],
+                orientations: vec![90],
                 hidden_monitors: Vec::new(),
                 hidden_dpis: Vec::new(),
+                hidden_orientations: Vec::new(),
                 last_addr: "192.168.1.20:47900".into(),
             },
         );
@@ -2781,8 +2857,10 @@ key = "{key}"
                 name: "RightWin".into(),
                 monitors: vec![PeerRect { l: 0, t: 0, r: 3840, b: 2160 }],
                 dpis: vec![144],
+                orientations: vec![180],
                 hidden_monitors: Vec::new(),
                 hidden_dpis: Vec::new(),
+                hidden_orientations: Vec::new(),
                 last_addr: "192.168.1.30:47900".into(),
             },
         );
@@ -2959,6 +3037,7 @@ key = "{key}"
                 primary: false,
                 key: "-546,-2160,3294,0".into(),
                 hidden: false,
+                orientation: 0,
             },
             MonitorInfo {
                 l: 0,
@@ -2969,6 +3048,7 @@ key = "{key}"
                 primary: true,
                 key: "0,0,2560,1600".into(),
                 hidden: false,
+                orientation: 0,
             },
         ];
         let run = |cmd: UiCmd| {

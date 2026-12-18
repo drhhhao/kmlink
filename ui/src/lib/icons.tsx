@@ -345,3 +345,60 @@ export const WinCloseIcon: React.FC<IconProps> = ({ size = 12, strokeWidth = 1.5
     <line x1="17" y1="7" x2="7" y2="17" />
   </svg>
 );
+
+export const RotateIcon: React.FC<IconProps> = ({ size = 11, strokeWidth = 1.9, className }) => (
+  <svg {...base(size, strokeWidth, className)}>
+    <path d="M20 7.5A8.5 8.5 0 1 0 18.6 16.5" />
+    <polyline points="20 3.5 20 8 15.5 8" />
+  </svg>
+);
+
+export const CalibrateIcon: React.FC<IconProps> = ({ size = 13, strokeWidth = 1.8, className }) => (
+  <svg {...base(size, strokeWidth, className)}>
+    <rect x="2.5" y="5.5" width="7.5" height="13" rx="1.6" />
+    <rect x="14" y="7" width="7.5" height="11.5" rx="1.6" />
+    <line x1="1.5" y1="12" x2="22.5" y2="12" strokeDasharray="2.2 2" />
+  </svg>
+);
+
+export const LockIcon: React.FC<IconProps> = ({ size = 10, strokeWidth = 1.9, className }) => (
+  <svg {...base(size, strokeWidth, className)}>
+    <rect x="5" y="11" width="14" height="9.5" rx="2" />
+    <path d="M8.5 11V7.8a3.5 3.5 0 0 1 7 0V11" />
+  </svg>
+);
+
+export const UndoIcon: React.FC<IconProps> = ({ size = 11, strokeWidth = 1.9, className }) => (
+  <svg {...base(size, strokeWidth, className)}>
+    <polyline points="8.5 6.5 4 10.5 8.5 14.5" />
+    <path d="M4.5 10.5H15a4.5 4.5 0 0 1 0 9H11" />
+  </svg>
+);
+
+export const OrientRectIcon: React.FC<{ deg: number; size?: number }> = ({ deg, size = 13 }) => {
+  const portrait = deg === 90 || deg === 270;
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="ico"
+      aria-hidden="true"
+    >
+      {portrait ? (
+        <rect x="6.5" y="3" width="11" height="18" rx="2" />
+      ) : (
+        <rect x="3" y="6.5" width="18" height="11" rx="2" />
+      )}
+      {deg === 0 && <line x1="7" y1="9.2" x2="17" y2="9.2" strokeWidth={2.2} />}
+      {deg === 180 && <line x1="7" y1="14.8" x2="17" y2="14.8" strokeWidth={2.2} />}
+      {deg === 90 && <line x1="14.8" y1="7" x2="14.8" y2="17" strokeWidth={2.2} />}
+      {deg === 270 && <line x1="9.2" y1="7" x2="9.2" y2="17" strokeWidth={2.2} />}
+    </svg>
+  );
+};

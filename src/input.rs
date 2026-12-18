@@ -119,6 +119,8 @@ pub enum Action {
     SendTo { target: String, msg: Msg },
     /// hub.to_net(Out::Move)
     Move { target: String, epoch: u32, seq: u32, x: i32, y: i32 },
+    /// hub.to_net(Out::WarmPeer)：靠近跨屏边界提前预热对端链路
+    WarmPeer { target: String },
     /// SetCursorPos
     SetCursor(Point),
     /// cursor::request_hide(本线程, token)：隐藏完成后消息循环收到 WM_APP_HIDDEN(token) → Kvm::hidden
@@ -212,10 +214,15 @@ const VK_LMENU: u32 = 0xA4;
 const VK_RMENU: u32 = 0xA5;
 const VK_BROWSER_BACK: u32 = 0xA6;
 const VK_LAUNCH_APP2: u32 = 0xB7;
-/// 在钩子回调外停放后这段时间内，可能还有停放前算好坐标的事件。
-const STALE_MS: i32 = 50;
-/// 回调外停放后只对头几个移动事件做旧坐标过滤。
-const STALE_EVENTS: u8 = 3;
+/// 停放 SetCursorPos 后的旧坐标/分裂坐标过滤窗口（覆盖高回报率鼠标队列）。
+const STALE_MS: i32 = 80;
+/// 停放/回位点与原位置距离超过此阈值才启用旧坐标保护（避开短距微移误判）。
+const WARP_GUARD_DIST: i64 = 100;
+/// 回到本机后，若残留事件把光标从落点瞬间扯向旧停放点（屏幕中心），直接吞掉。
+/// 要求真实光标 `cur` 已在落点侧且 `ev.pt` 更接近停放点（既拦住慢速残留在中心，也拦住快速甩动下的中心偏移）。
+const HOME_STALE_MS: i32 = 80;
+/// 重新停放的最小间隔（ClipCursor 挡住时避免每个移动都重复 SetCursorPos）。
+const REPARK_COOLDOWN_MS: i32 = 50;
 /// 光标离停放点超过这个距离就重新停放（看门狗也用它）。
 const REPARK_DIST: i64 = 50;
 /// 跨屏后等光标线程隐藏完再停放；等这么久还没回就直接停放。
@@ -244,6 +251,10 @@ const KBD_STOP_WAIT_MS: i32 = 500;
 const KBD_COOL_MS: i32 = 1500;
 /// 接受对方 Yield 回到本机后，这么久之内不跨屏。
 const YIELD_COOLDOWN_MS: i32 = 1500;
+/// 鼠标距离外边缘这么近且正朝外移动时，提前触发对端链路预热（叫醒闲置 Wi-Fi/UDP）。
+const PREWARM_PX: i32 = 240;
+/// 两次边缘预热的最小间隔（毫秒），避免在边缘附近办公时频繁发包。
+const PREWARM_COOLDOWN_MS: i32 = 1500;
 /// 软件注入（SendInput）的鼠标累计位移超过这么多像素，视为远控操作（避开 0~1px 防休眠抖动）。
 const REMOTE_MOVE_PX: i64 = 4;
 /// 软件注入鼠标位移累计的停顿清零窗口。
@@ -391,21 +402,30 @@ struct Drive {
     park_time: u32,
     /// 最近一次停放前光标所在的位置（判断旧坐标）
     before: Point,
-    /// 还要做旧坐标过滤的事件数
-    fresh: u8,
+    /// 停放刚触发：过滤 pt 与 cur 分属 before/park 两侧的分裂旧事件，首帧真正切到 park 侧后自动解除
+    park_guard: bool,
     /// 按键记录（跨屏时本机按着的键、已转发没抬起的键）
     keys: KbdFwd,
     /// 已转发给对方、还没抬起的按钮
     remote_buttons: [bool; 5],
 }
 
+/// 刚从驱动回到本机：吞掉队列里残留的停放点（屏幕中心）旧移动事件，防止可见光标瞬间跳回屏幕正中。
+#[derive(Clone, Copy, Debug)]
+struct HomeGuard {
+    park: Point,
+    land: Point,
+    at: u32,
+}
+
 impl Drive {
-    /// 停放。outside = 在钩子回调外停放：之后排队中的事件可能还是停放前的坐标，要做旧坐标过滤。
-    fn park_now(&mut self, before: Point, time: u32, outside: bool, out: &mut Vec<Action>) {
+    /// 停放：无论钩子内外，只要确实做了跨距离 SetCursorPos，就启用分裂旧坐标过滤，
+    /// 防止高回报率鼠标在停放切换瞬间把 ±半屏位移当成真实移动。
+    fn park_now(&mut self, before: Point, time: u32, _outside: bool, out: &mut Vec<Action>) {
         self.parked = true;
         self.park_time = time;
         self.before = before;
-        self.fresh = if outside { STALE_EVENTS } else { 0 };
+        self.park_guard = dist2(before, self.park) > WARP_GUARD_DIST * WARP_GUARD_DIST;
         out.push(Action::SetCursor(self.park));
     }
 }
@@ -503,6 +523,12 @@ pub struct Kvm {
     phys_claim_at: Option<u32>,
     /// 本机是否屏蔽了至少一块物理显示器（用于防回弹/拖动时阻止光标漏入虚空屏）
     has_shielded_monitors: bool,
+    /// 最近一次触发边缘预热的时间（GetTickCount）
+    prewarm_at: Option<u32>,
+    /// 状态机最近见到的事件时间戳（供 go_home_on 构造 HomeGuard）
+    last_time: u32,
+    /// 回到本机后的短暂保护：拦截残留的屏幕中心停放点事件
+    home_guard: Option<HomeGuard>,
 }
 
 impl Kvm {
@@ -571,6 +597,9 @@ impl Kvm {
             phys_claim_acc: 0,
             phys_claim_at: None,
             has_shielded_monitors: !cfg.hidden_monitors.is_empty(),
+            prewarm_at: None,
+            last_time: 0,
+            home_guard: None,
         };
         k.apply_config(cfg);
         k
@@ -778,6 +807,7 @@ impl Kvm {
     // ── 鼠标 ──
 
     pub fn mouse(&mut self, ev: MouseEv, out: &mut Vec<Action>) -> Verdict {
+        self.last_time = ev.time;
         if ev.injected {
             return self.injected_mouse(ev, out);
         }
@@ -802,6 +832,23 @@ impl Kvm {
         }
         if self.drive.is_some() {
             return self.drive_mouse(ev, out);
+        }
+        if let Some(g) = self.home_guard {
+            if ev.kind == MouseKind::Move {
+                let dt = since(ev.time, g.at);
+                if !(0..HOME_STALE_MS).contains(&dt) {
+                    self.home_guard = None;
+                } else {
+                    let cur_near_land = ev.cur.is_some_and(|c| dist2(c, g.land) < dist2(c, g.park));
+                    let pt_near_park = dist2(ev.pt, g.park) < dist2(ev.pt, g.land);
+                    if cur_near_land && pt_near_park {
+                        return Verdict::Swallow;
+                    }
+                    self.home_guard = None;
+                }
+            } else {
+                self.home_guard = None;
+            }
         }
         // Issue #2：被控期间（self.driven）本机物理鼠标直接放行，绝不发 Yield/Active 踢回控制端；
         // 且 try_cross 内 self.driven 阻止反向跨屏，避免互踢。
@@ -1107,6 +1154,7 @@ impl Kvm {
             .collect();
         if sides.is_empty() {
             self.refused = "";
+            self.try_prewarm(c, pt, p, time, out);
             return false;
         }
         sides.sort_by(|a, b| b.1.cmp(&a.1));
@@ -1132,6 +1180,54 @@ impl Kvm {
             return true;
         }
         false
+    }
+
+    /// 光标尚未贴边，但在外边缘 PREWARM_PX 以内且正朝外移动：若该方向有在线对端，提前发一次预热通知。
+    fn try_prewarm(&mut self, c: Point, pt: Point, p: Point, time: u32, out: &mut Vec<Action>) {
+        if !self.mouse_on
+            || self.paused
+            || self.driven
+            || self.disarm != Disarm::Armed
+            || self.remote_blocked()
+            || self.peers.is_empty()
+            || self.mine.is_empty()
+            || recent(self.prewarm_at, time, PREWARM_COOLDOWN_MS)
+        {
+            return;
+        }
+        let Some(m) = self.mine.monitors.iter().find(|m| m.contains(p)) else {
+            return;
+        };
+        let mut best: Option<(Side, i64, Point)> = None;
+        let checks = [
+            (Side::Left, p.x - m.l, Point::new(m.l, p.y), Point::new(m.l.saturating_sub(1), p.y)),
+            (Side::Right, m.r.saturating_sub(1) - p.x, Point::new(m.r.saturating_sub(1), p.y), Point::new(m.r, p.y)),
+            (Side::Top, p.y - m.t, Point::new(p.x, m.t), Point::new(p.x, m.t.saturating_sub(1))),
+            (Side::Bottom, m.b.saturating_sub(1) - p.y, Point::new(p.x, m.b.saturating_sub(1)), Point::new(p.x, m.b)),
+        ];
+        for (side, dist, edge, beyond) in checks {
+            if dist <= 0 || dist > PREWARM_PX {
+                continue;
+            }
+            let outward = Self::outward_px(side, c, pt);
+            if outward <= 0 || self.mine.contains(beyond) {
+                continue;
+            }
+            if best.is_none_or(|(_, bo, _)| outward > bo) {
+                best = Some((side, outward, edge));
+            }
+        }
+        let Some((side, _, edge)) = best else {
+            return;
+        };
+        let crossing = {
+            let (local_node, all_nodes) = self.canvas_nodes();
+            crate::geom::find_crossing(&local_node, side, edge, &all_nodes)
+        };
+        if let Some((target_id, _)) = crossing {
+            self.prewarm_at = Some(time);
+            out.push(Action::WarmPeer { target: target_id });
+        }
     }
 
     fn try_cross_side(&mut self, p: Point, side: Side, outward: i64, time: u32, out: &mut Vec<Action>) -> bool {
@@ -1243,10 +1339,12 @@ impl Kvm {
             parked: false,
             park_time: time,
             before: p,
-            fresh: 0,
+            park_guard: false,
             keys,
             remote_buttons: [false; 5],
         });
+        self.home_guard = None;
+        self.prewarm_at = Some(time);
         out.push(Action::SendTo {
             target: target_id.clone(),
             msg: Msg::Enter { epoch: self.epoch, x: entry.x, y: entry.y, prev },
@@ -1259,6 +1357,7 @@ impl Kvm {
 
     /// 光标线程隐藏完成（消息循环里调用；cur = 此刻真实光标位置）：停放到屏幕中间。
     pub fn hidden(&mut self, token: u32, cur: Option<Point>, now: u32, out: &mut Vec<Action>) {
+        self.last_time = now;
         if token != self.epoch {
             return;
         }
@@ -1281,17 +1380,25 @@ impl Kvm {
             MouseKind::Move => {
                 let cur = ev.cur.unwrap_or(if d.parked { d.park } else { d.exit });
                 let since_park = since(ev.time, d.park_time);
-                if d.fresh > 0 {
-                    d.fresh -= 1;
-                    if since_park < STALE_MS && dist2(ev.pt, d.before) < dist2(ev.pt, d.park) {
-                        return Verdict::Swallow;
+                if d.park_guard {
+                    if !(0..STALE_MS).contains(&since_park) {
+                        d.park_guard = false;
+                    } else {
+                        let pt_near_before = dist2(ev.pt, d.before) < dist2(ev.pt, d.park);
+                        let cur_near_before = dist2(cur, d.before) < dist2(cur, d.park);
+                        if pt_near_before != cur_near_before {
+                            return Verdict::Swallow;
+                        }
+                        if !pt_near_before {
+                            d.park_guard = false;
+                        }
                     }
                 }
                 if !d.parked {
                     if since_park >= PARK_WAIT_MS {
                         d.park_now(cur, ev.time, false, out);
                     }
-                } else if dist2(cur, d.park) > REPARK_DIST * REPARK_DIST && since_park >= STALE_MS {
+                } else if dist2(cur, d.park) > REPARK_DIST * REPARK_DIST && since_park >= REPARK_COOLDOWN_MS {
                     d.park_now(cur, ev.time, false, out);
                 }
                 let dx = ev.pt.x.saturating_sub(cur.x);
@@ -1387,6 +1494,7 @@ impl Kvm {
     // ── 键盘 ──
 
     pub fn key(&mut self, ev: KeyEv, out: &mut Vec<Action>) -> Verdict {
+        self.last_time = ev.time;
         if ev.fake {
             let vk = (ev.vk & 0xFF) as usize;
             return if self.drive.as_ref().is_some_and(|d| self.kbd_on || d.keys.remote_keys[vk])
@@ -1595,6 +1703,11 @@ impl Kvm {
         }
         self.disarm_side(local_side);
         let land = self.inward(land, local_side);
+        self.home_guard = if d.parked && dist2(d.park, land) > WARP_GUARD_DIST * WARP_GUARD_DIST {
+            Some(HomeGuard { park: d.park, land, at: self.last_time })
+        } else {
+            None
+        };
         out.push(Action::SendTo { target: d.target_id, msg: Msg::Leave { epoch: self.epoch } });
         out.push(Action::SetCursor(land));
         out.push(Action::ShowCursor);
@@ -1608,6 +1721,7 @@ impl Kvm {
         let Some(d) = self.drive.take() else {
             return;
         };
+        self.home_guard = None;
         self.home_note = Some((std::panic::Location::caller(), d.vc.pos));
         for (s, r) in self.swallow_keys.iter_mut().zip(d.keys.remote_keys.iter()) {
             *s |= *r;
@@ -1666,6 +1780,7 @@ impl Kvm {
     // ── 来自其他线程的消息 ──
 
     pub fn msg(&mut self, m: ToInput, now: u32, out: &mut Vec<Action>) {
+        self.last_time = now;
         match m {
             ToInput::PeerUp { node_id, name: _, desk, caps } => {
                 if desk.is_empty() {
@@ -1798,6 +1913,7 @@ impl Kvm {
                 self.last_yield = None;
                 if active {
                     self.go_home_exit(out);
+                    self.home_guard = None;
                     self.kbd_stop(true, out);
                     self.peer_req = None;
                 } else {
@@ -1865,6 +1981,7 @@ impl Kvm {
     /// 定时器（250ms）：fg_blocked = 前台是管理员窗口；desk_ok = 输入桌面是 Default。
     /// 驱动中任一不满足就立刻回到本机（Leave 让对方抬起所有键）。
     pub fn poll(&mut self, fg_blocked: bool, desk_ok: bool, now: u32, out: &mut Vec<Action>) {
+        self.last_time = now;
         let prev_fg = self.fg_blocked;
         self.fg_blocked = fg_blocked;
         if (!desk_ok && self.desk_ok) || (fg_blocked && !prev_fg) {
@@ -2223,6 +2340,7 @@ fn execute(actions: &mut Vec<Action>) {
             match a {
                 Action::SendTo { target, msg } => hub.send_to(target, msg),
                 Action::Move { target, epoch, seq, x, y } => hub.to_net(Out::Move { target, epoch, seq, x, y }),
+                Action::WarmPeer { target } => hub.to_net(Out::WarmPeer { target }),
                 Action::SetCursor(p) => unsafe {
                     let _ = SetCursorPos(p.x, p.y);
                 },
@@ -5173,5 +5291,86 @@ mod tests {
         assert_eq!(v2, Verdict::Swallow);
         assert!(!t.k.driving());
         assert_eq!(out2, vec![Action::SetCursor(Point::new(1280, 0))]);
+    }
+
+    #[test]
+    fn edge_approach_prewarms_peer_once_per_cooldown() {
+        let mut t = setup(); // PEER_B 在右侧 (x=1919)
+        // 远离边界：不触发预热
+        assert_eq!(t.mouse_cur(MouseKind::Move, Point::new(1500, 500), Point::new(1400, 500), false), (Verdict::Pass, vec![]));
+        // 在边界 240px 内但往左（远离边界）移动：不触发预热
+        assert_eq!(t.mouse_cur(MouseKind::Move, Point::new(1750, 500), Point::new(1800, 500), false), (Verdict::Pass, vec![]));
+        // 靠左边界且往左移动，但左侧没有对端：不触发预热
+        assert_eq!(t.mouse_cur(MouseKind::Move, Point::new(100, 500), Point::new(150, 500), false), (Verdict::Pass, vec![]));
+        // 靠右边界 240px 内且向右（朝对端）移动：触发一次 WarmPeer
+        assert_eq!(
+            t.mouse_cur(MouseKind::Move, Point::new(1800, 500), Point::new(1750, 500), false),
+            (Verdict::Pass, vec![Action::WarmPeer { target: PEER_B.into() }])
+        );
+        // 冷却期内继续靠右移动：不重复触发
+        t.t += 200;
+        assert_eq!(t.mouse_cur(MouseKind::Move, Point::new(1850, 500), Point::new(1800, 500), false), (Verdict::Pass, vec![]));
+        // 过冷却期后再次朝边界移动：再次触发
+        t.t += PREWARM_COOLDOWN_MS as u32 + 10;
+        assert_eq!(
+            t.mouse_cur(MouseKind::Move, Point::new(1880, 500), Point::new(1850, 500), false),
+            (Verdict::Pass, vec![Action::WarmPeer { target: PEER_B.into() }])
+        );
+    }
+
+    #[test]
+    fn high_polling_park_burst_and_inverted_split_events_do_not_jump_cursor() {
+        let mut t = setup();
+        t.cross_unparked();
+        let e = t.k.epoch;
+        assert_eq!(t.hidden(e, EDGE), vec![Action::SetCursor(PARK)]);
+        // 模拟高回报率鼠标（1000Hz~4000Hz）在停放后连续到达 10 个残留边缘坐标事件：全部吞掉，绝不产生 ±960px 跳变
+        for i in 0..10 {
+            t.t += 1;
+            assert_eq!(
+                t.mouse_cur(MouseKind::Move, Point::new(EDGE.x + (i % 3), EDGE.y), PARK, false),
+                (Verdict::Swallow, vec![])
+            );
+        }
+        // 反向分裂事件（pt 已在中心 PARK，但 cur 仍滞留在 EDGE）：同样吞掉，绝不把 +960px 误判成跨屏或回弹
+        t.t += 1;
+        assert_eq!(
+            t.mouse_cur(MouseKind::Move, Point::new(PARK.x + 2, PARK.y), EDGE, false),
+            (Verdict::Swallow, vec![])
+        );
+        // 第一个 pt 与 cur 同在 PARK 侧的真实事件：照常转发并立刻解除 park_guard
+        t.t += 1;
+        assert_eq!(
+            t.mouse_cur(MouseKind::Move, Point::new(PARK.x + 5, PARK.y), PARK, false),
+            (Verdict::Swallow, vec![move_b(e, 1, 5, 500)])
+        );
+    }
+
+    #[test]
+    fn return_home_swallows_stale_center_park_events_without_teleporting_to_center() {
+        let mut t = setup();
+        t.cross();
+        let e = t.k.epoch;
+        t.rel(5, 0);
+        // 滑回本机：应落在本机右边缘内侧 (1918, 500)
+        let (v, out) = t.rel(-10, 0);
+        assert_eq!(v, Verdict::Swallow);
+        assert_eq!(out, back_actions(e, Point::new(1918, 500)));
+        assert!(!t.k.driving());
+        // 1ms 后队列里残留多个停放点（屏幕中心 PARK，含快速甩动偏移 350px）的旧移动事件（此时 GetCursorPos 已在落点 1918,500）：
+        // 必须全部吞掉，绝不能放行把本机光标瞬移回屏幕正中
+        for dx in [6, 12, 18, -350] {
+            t.t += 1;
+            assert_eq!(
+                t.mouse_cur(MouseKind::Move, Point::new(PARK.x + dx, PARK.y), Point::new(1918, 500), false),
+                (Verdict::Swallow, vec![])
+            );
+        }
+        // 光标真正落回本机边缘 (1918, 500) 附近后，正常移动立即放行并解除保护
+        t.t += 1;
+        assert_eq!(
+            t.mouse_cur(MouseKind::Move, Point::new(1900, 500), Point::new(1918, 500), false),
+            (Verdict::Pass, vec![])
+        );
     }
 }

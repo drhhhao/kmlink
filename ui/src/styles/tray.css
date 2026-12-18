@@ -52,12 +52,12 @@
 }
 
 .tray-status-pill {
-  height: 22px;
-  padding: 0 9px;
+  height: 24px;
+  padding: 0 10px;
   border-radius: 999px;
   background: var(--lime);
   color: var(--ink);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 700;
   display: inline-flex;
   align-items: center;
@@ -85,7 +85,7 @@
 }
 
 .tray-head-sub {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--fg2);
   padding-left: 2px;
@@ -150,17 +150,17 @@
 }
 
 .tray-t {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--fg);
   line-height: 1.25;
 }
 
 .tray-s {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--fg2);
-  margin-top: 1px;
-  line-height: 1.2;
+  margin-top: 2px;
+  line-height: 1.25;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -177,10 +177,10 @@
 }
 
 .tray-audio .arch-seg-btn {
-  min-width: 34px;
-  height: 23px;
-  padding: 0 9px;
-  font-size: 11px;
+  min-width: 36px;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
 }
 
 .tray-upd {
@@ -224,7 +224,7 @@
   padding: 4px 8px;
   margin: 0 -8px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--fg);
   transition: background-color 120ms ease, color 120ms ease;

@@ -89,6 +89,14 @@ pub enum ToDesktop {
     Rename(String),
     /// 对方在空间页请求屏蔽或恢复本机的某块显示器（或一键全部恢复）。
     SetMonitorHidden { key: String, hidden: bool, restore_all: bool },
+    /// 对方请求旋转本机指定显示器（附安全自动还原超时）。
+    SetMonitorOrientation { key: String, orientation: u16, revert_after_ms: u32 },
+    /// 对方确认或立即还原最近一次待确认的本机屏幕旋转。
+    ConfirmMonitorOrientation { keep: bool },
+    /// 收到对端的跨屏位置校准同步消息。
+    Calibrate { from_id: String, from_name: String, msg: Msg },
+    /// 对端请求本机启动「同机多屏位置校准」。
+    CalibrateLocal { axis: String },
     /// 收起正显示的“键盘 <本机名>”提示。
     KbdTipGone,
     /// 检查更新 / 更新的状态变了（update::state()）。
@@ -128,6 +136,8 @@ pub enum Out {
     Broadcast(Msg),
     /// UDP：发往指定 `node_id` 的光标绝对位置。net 线程对每个目标只发最新的一个。
     Move { target: String, epoch: u32, seq: u32, x: i32, y: i32 },
+    /// 鼠标靠近跨屏边界时提前预热对端无线/UDP/TCP 链路，减少长时间闲置后跨屏卡顿。
+    WarmPeer { target: String },
     /// 剪贴板图片 / 大段文字广播流：net 为当前所有已连接对端分别订阅。
     ClipStream { format: u32, raw_len: u32, data: FanoutRx },
     /// 剪贴板已被更新的内容取代：丢掉待发和正在接收的剪贴板流。
@@ -602,10 +612,26 @@ pub struct PeerRuntime {
     pub caps: u32,
     pub monitors: Vec<Rect>,
     pub dpis: Vec<u32>,
+    pub orientations: Vec<u16>,
     pub hidden_monitors: Vec<Rect>,
     pub hidden_dpis: Vec<u32>,
+    pub hidden_orientations: Vec<u16>,
     pub monitors_known: bool,
     pub last_error: String,
+}
+
+/// 待确认的显示器旋转（用于 15 秒安全倒计时确认条，超时自动还原）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PendingRotationInfo {
+    pub node_id: String,
+    pub node_num: u8,
+    pub node_name: String,
+    pub role_label: String,
+    pub orientation: u16,
+    pub prev_orientation: u16,
+    pub expires_at_ms: u64,
+    pub total_ms: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -635,6 +661,8 @@ pub struct Status {
     pub kbd_out_id: Option<String>,
     /// 当前正在把键盘打进本机的对端 `node_id`
     pub kbd_in_id: Option<String>,
+    /// 当前待确认的显示器旋转（本地或由本机发起的远程旋转，15s 倒计时内展示确认条）
+    pub pending_rotation: Option<PendingRotationInfo>,
 }
 
 impl Status {

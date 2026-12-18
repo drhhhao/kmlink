@@ -8,18 +8,30 @@ private final class ConfigBox: @unchecked Sendable {
     private var cfg: KMConfig
     private var desk: Desk
     private var dpis: [UInt32]
+    private var orientations: [UInt16]
     private var hiddenMonitors: [KMRect]
     private var hiddenDpis: [UInt32]
+    private var hiddenOrientations: [UInt16]
     private var paused = false
     private var peerCaps: [String: UInt32] = [:]
     private var peerNames: [String: String] = [:]
 
-    init(cfg: KMConfig, desk: Desk, dpis: [UInt32], hiddenMonitors: [KMRect] = [], hiddenDpis: [UInt32] = []) {
+    init(
+        cfg: KMConfig,
+        desk: Desk,
+        dpis: [UInt32],
+        orientations: [UInt16] = [],
+        hiddenMonitors: [KMRect] = [],
+        hiddenDpis: [UInt32] = [],
+        hiddenOrientations: [UInt16] = []
+    ) {
         self.cfg = cfg
         self.desk = desk
         self.dpis = dpis
+        self.orientations = orientations
         self.hiddenMonitors = hiddenMonitors
         self.hiddenDpis = hiddenDpis
+        self.hiddenOrientations = hiddenOrientations
     }
 
     func getConfig() -> KMConfig { lock.lock(); defer { lock.unlock() }; return cfg }
@@ -28,12 +40,24 @@ private final class ConfigBox: @unchecked Sendable {
     func getHiddenMonitorsAndDPIs() -> ([KMRect], [UInt32]) {
         lock.lock(); defer { lock.unlock() }; return (hiddenMonitors, hiddenDpis)
     }
-    func setDeskAndDPIs(_ d: Desk, _ p: [UInt32], hidden: [KMRect] = [], hiddenDpis hd: [UInt32] = []) {
+    func getOrientations() -> ([UInt16], [UInt16]) {
+        lock.lock(); defer { lock.unlock() }; return (orientations, hiddenOrientations)
+    }
+    func setDeskAndDPIs(
+        _ d: Desk,
+        _ p: [UInt32],
+        orientations o: [UInt16] = [],
+        hidden: [KMRect] = [],
+        hiddenDpis hd: [UInt32] = [],
+        hiddenOrientations ho: [UInt16] = []
+    ) {
         lock.lock()
         desk = d
         dpis = p
+        orientations = o
         hiddenMonitors = hidden
         hiddenDpis = hd
+        hiddenOrientations = ho
         lock.unlock()
     }
     func isPaused() -> Bool { lock.lock(); defer { lock.unlock() }; return paused }
@@ -82,10 +106,14 @@ struct PeerSnapshotRecord: Sendable {
     let supportsMulti: Bool
     let supportsUpd: Bool
     let supportsMonitorShield: Bool
+    let supportsRotate: Bool
+    let supportsCalibrate: Bool
     let monitors: [KMRect]
     let dpis: [UInt32]
+    let orientations: [UInt16]
     let hiddenMonitors: [KMRect]
     let hiddenDpis: [UInt32]
+    let hiddenOrientations: [UInt16]
     let monitorsKnown: Bool
     let pos: NodePos
     let driving: Bool
@@ -93,6 +121,17 @@ struct PeerSnapshotRecord: Sendable {
     let kbdOut: Bool
     let paused: Bool
     let lastError: String
+}
+
+struct PendingRotationRecord: Sendable {
+    let nodeId: String
+    let nodeNum: UInt8
+    let nodeName: String
+    let roleLabel: String
+    let orientation: UInt16
+    let prevOrientation: UInt16
+    let expiresAtMs: UInt64
+    let totalMs: UInt32
 }
 
 struct DisconnectedPeerRecord: Sendable {
@@ -122,8 +161,15 @@ final class KMLinkController {
     var peerDPIs: [UInt32] = [] { didSet { scheduleStateNotify() } }
     var localMonitors: [KMRect] = [] { didSet { scheduleStateNotify() } }
     var localDPIs: [UInt32] = [] { didSet { scheduleStateNotify() } }
+    var localOrientations: [UInt16] = [] { didSet { scheduleStateNotify() } }
     var localHiddenMonitors: [KMRect] = [] { didSet { scheduleStateNotify() } }
     var localHiddenDPIs: [UInt32] = [] { didSet { scheduleStateNotify() } }
+    var localHiddenOrientations: [UInt16] = [] { didSet { scheduleStateNotify() } }
+    var pendingRotation: PendingRotationRecord? { didSet { scheduleStateNotify() } }
+    private var pendingRotTask: Task<Void, Never>?
+    private let calibrateOverlay = MacCalibrateOverlay()
+    private var calibSeq: UInt64 = 0
+    private var currentDisplayMapper: DisplayLayoutMapper = DisplayLayoutMapper.identity(desk: Desk(monitors: [KMRect(l: 0, t: 0, r: 1920, b: 1080)]))
     var localIPs: [String] = [] { didSet { scheduleStateNotify() } }
     var lastError: String = "" { didSet { scheduleStateNotify() } }
     var audioHint: String = "" { didSet { scheduleStateNotify() } }
@@ -208,9 +254,10 @@ final class KMLinkController {
         }
 
         let dispSnap = MacDisplayMonitor.currentSnapshot()
-        let split = KMConfig.splitMonitorsByHidden(
+        let split = KMConfig.splitMonitorsFull(
             monitors: dispSnap.desk.monitors,
             dpis: dispSnap.dpis,
+            orientations: dispSnap.orientations,
             hiddenKeys: cfg.hiddenMonitors
         )
         self.firstRun = isFirst
@@ -218,19 +265,24 @@ final class KMLinkController {
         self.peersCache = PeerCacheStore.load()
         self.localMonitors = split.activeDesk.monitors
         self.localDPIs = split.activeDpis
+        self.localOrientations = split.activeOrientations
         self.localHiddenMonitors = split.hiddenMonitors
         self.localHiddenDPIs = split.hiddenDpis
+        self.localHiddenOrientations = split.hiddenOrientations
         self.localIPs = localIPv4Addresses()
         self.accessibilityGranted = MacInputController.checkAccessibility(prompt: false)
         self.logs = KMLogger.shared.recentEntries()
         self.initialDisplayMapper = dispSnap.mapper
+        self.currentDisplayMapper = dispSnap.mapper
 
         self.box = ConfigBox(
             cfg: cfg,
             desk: split.activeDesk,
             dpis: split.activeDpis,
+            orientations: split.activeOrientations,
             hiddenMonitors: split.hiddenMonitors,
-            hiddenDpis: split.hiddenDpis
+            hiddenDpis: split.hiddenDpis,
+            hiddenOrientations: split.hiddenOrientations
         )
         self.net = NetEngine()
         self.input = MacInputController()
@@ -391,20 +443,58 @@ final class KMLinkController {
         // Displays
         displays.onDisplaysChanged = { [weak self, box, weak input, weak injector, weak net] dispSnap in
             let hiddenKeys = box.getConfig().hiddenMonitors
-            let split = KMConfig.splitMonitorsByHidden(
+            let split = KMConfig.splitMonitorsFull(
                 monitors: dispSnap.desk.monitors,
                 dpis: dispSnap.dpis,
+                orientations: dispSnap.orientations,
                 hiddenKeys: hiddenKeys
             )
-            box.setDeskAndDPIs(split.activeDesk, split.activeDpis, hidden: split.hiddenMonitors, hiddenDpis: split.hiddenDpis)
+            box.setDeskAndDPIs(
+                split.activeDesk,
+                split.activeDpis,
+                orientations: split.activeOrientations,
+                hidden: split.hiddenMonitors,
+                hiddenDpis: split.hiddenDpis,
+                hiddenOrientations: split.hiddenOrientations
+            )
             injector?.setDisplayMapper(dispSnap.mapper)
             input?.updateLocalDesk(split.activeDesk, mapper: dispSnap.mapper)
             net?.sendHelloAndState()
             Task { @MainActor [weak self] in
+                self?.currentDisplayMapper = dispSnap.mapper
                 self?.localMonitors = split.activeDesk.monitors
                 self?.localDPIs = split.activeDpis
+                self?.localOrientations = split.activeOrientations
                 self?.localHiddenMonitors = split.hiddenMonitors
                 self?.localHiddenDPIs = split.hiddenDpis
+                self?.localHiddenOrientations = split.hiddenOrientations
+            }
+        }
+
+        // Cross-screen calibration overlay callbacks
+        calibrateOverlay.onSync = { [weak self] peerId, msg in
+            self?.net.send(to: peerId, msg: msg)
+        }
+        calibrateOverlay.onCancel = { [weak self] peerId, sid in
+            self?.net.send(
+                to: peerId,
+                msg: .calibrate(sessionId: sid, action: "cancel", axis: "", dual: false, side: "", peerA: 0, peerB: 0, peerTouched: false, activeLine: 0)
+            )
+        }
+        calibrateOverlay.onApply = { [weak self] peerId, res, sid in
+            guard let self else { return }
+            self.net.send(
+                to: peerId,
+                msg: .calibrate(sessionId: sid, action: "apply", axis: "", dual: false, side: "", peerA: 0, peerB: 0, peerTouched: false, activeLine: 0)
+            )
+            self.updateCanvasNode(id: peerId, pos: res.peerPos)
+        }
+        calibrateOverlay.onApplyLocalMonitors = { [weak self] newRects in
+            guard let self else { return }
+            if let err = MacDisplayMonitor.setMonitorsPositions(mapper: self.currentDisplayMapper, newWireRects: newRects) {
+                kmlog("写入本机多屏校准排布失败：\(err)")
+            } else {
+                kmlog("本机多屏相对位置校准已写入系统")
             }
         }
 
@@ -800,6 +890,135 @@ final class KMLinkController {
         return nil
     }
 
+    func setMonitorOrientation(nodeId rawNodeId: String, key rawKey: String, orientation rawDeg: UInt16) -> String? {
+        let targetId = rawNodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deg = KMProto.sanitizeOrientation(rawDeg)
+        if targetId.isEmpty || targetId == config.nodeId {
+            return "macOS 仅识别朝向"
+        }
+        guard let peer = connectedPeers[targetId] else {
+            return "未连接对方"
+        }
+        guard (peer.caps & KMProto.capDisplayRotate) != 0 else {
+            return "该设备仅支持自动识别朝向"
+        }
+        let prevDeg = peer.desk.monitors.enumerated()
+            .first(where: { KMConfig.monitorKey($0.element) == key })
+            .flatMap { $0.offset < peer.orientations.count ? peer.orientations[$0.offset] : nil } ?? 0
+        let roleLabel = key.hasPrefix("0,0,") ? "主屏" : "副屏"
+        let (_, _, _, recs) = buildPeerRecords()
+        let peerNum = recs.first(where: { $0.id == targetId })?.num ?? 2
+        let revertMs: UInt32 = 15_000
+        net.send(to: targetId, msg: .setMonitorOrientation(key: key, orientation: deg, revertAfterMs: revertMs))
+        pendingRotation = PendingRotationRecord(
+            nodeId: targetId,
+            nodeNum: peerNum,
+            nodeName: peer.name,
+            roleLabel: roleLabel,
+            orientation: deg,
+            prevOrientation: prevDeg,
+            expiresAtMs: KMConfig.nowMs() &+ UInt64(revertMs),
+            totalMs: revertMs
+        )
+        pendingRotTask?.cancel()
+        pendingRotTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(revertMs + 400) * 1_000_000)
+            guard !Task.isCancelled else { return }
+            self?.pendingRotation = nil
+        }
+        return nil
+    }
+
+    func confirmMonitorOrientation(nodeId rawNodeId: String, keep: Bool) {
+        let targetId = rawNodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effId = targetId.isEmpty ? (pendingRotation?.nodeId ?? "") : targetId
+        pendingRotTask?.cancel()
+        pendingRotTask = nil
+        pendingRotation = nil
+        if !effId.isEmpty && effId != config.nodeId {
+            net.send(to: effId, msg: .confirmMonitorOrientation(keep: keep))
+        }
+    }
+
+    func startCalibration(peerId rawPeerId: String, axis rawAxis: String?, dual: Bool?) -> String? {
+        let pid = rawPeerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let peer = connectedPeers[pid] else { return "目标电脑未在线" }
+        guard (peer.caps & KMProto.capCalibrate) != 0 else { return "对方版本较旧，请升级后再校准" }
+        let localDesk = Desk(monitors: localMonitors)
+        let localPos = config.canvas.nodes[config.nodeId] ?? NodePos()
+        let peerDesk = peer.desk.isEmpty ? Desk(monitors: [KMRect(l: 0, t: 0, r: 1920, b: 1080)]) : peer.desk
+        let peerPos = config.canvas.nodes[pid] ?? CanvasLayout.peerPosFromLayout(
+            mePos: localPos,
+            mine: localDesk,
+            peer: peerDesk,
+            layout: config.layout.layout
+        )
+        let curLayout = CanvasLayout.canvasToLayout(mine: localDesk, myPos: localPos, peer: peerDesk, peerPos: peerPos)
+        let initAxis: CalibrationAxis = rawAxis.map(CalibrationAxis.parse) ?? (curLayout.side.isHorizontal ? .horizontal : .vertical)
+        calibSeq &+= 1
+        let sid = (KMConfig.nowMs() << 12) ^ calibSeq
+        let startMsg = calibrateOverlay.startHost(
+            sessionId: sid,
+            peerId: pid,
+            peerName: peer.name,
+            localDesk: localDesk,
+            localPos: localPos,
+            peerDesk: peerDesk,
+            peerPos: peerPos,
+            mapper: currentDisplayMapper,
+            axis: initAxis,
+            dual: dual ?? false,
+            side: curLayout.side
+        )
+        net.send(to: pid, msg: startMsg)
+        return nil
+    }
+
+    func startLocalCalibration(nodeId rawNodeId: String, axis rawAxis: String?) -> String? {
+        let tid = rawNodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if tid.isEmpty || tid == config.nodeId {
+            let ax = rawAxis.map(CalibrationAxis.parse)
+            return calibrateOverlay.startLocalMulti(
+                localDesk: Desk(monitors: localMonitors),
+                mapper: currentDisplayMapper,
+                axis: ax
+            )
+        }
+        guard let peer = connectedPeers[tid] else { return "目标电脑未在线" }
+        guard (peer.caps & KMProto.capCalibrate) != 0 else { return "对方版本较旧，不支持多屏校准" }
+        guard peer.desk.monitors.count >= 2 else { return "该电脑仅有 1 块活跃屏幕" }
+        net.send(to: tid, msg: .calibrateLocal(axis: rawAxis ?? ""))
+        return nil
+    }
+
+    func cancelCalibration() {
+        calibrateOverlay.cancelAndNotify()
+    }
+
+    fileprivate func handlePeerCalibrateLocal(axis: String) {
+        let ax = axis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : CalibrationAxis.parse(axis)
+        if let err = calibrateOverlay.startLocalMulti(
+            localDesk: Desk(monitors: localMonitors),
+            mapper: currentDisplayMapper,
+            axis: ax
+        ) {
+            kmlog("对端请求启动本机多屏校准失败：\(err)")
+        }
+    }
+
+    fileprivate func handlePeerCalibrate(fromNodeId: String, msg: Msg) {
+        let (localNum, _, _, _) = buildPeerRecords()
+        calibrateOverlay.handleRemote(
+            fromId: fromNodeId,
+            localName: config.name,
+            localNum: localNum,
+            localDesk: Desk(monitors: localMonitors),
+            mapper: currentDisplayMapper,
+            msg: msg
+        )
+    }
+
     fileprivate func handlePeerSetMonitorHidden(fromNodeId: String, key: String, hidden: Bool, restoreAll: Bool) {
         if let err = applyLocalMonitorHidden(key: key, hidden: hidden, restoreAll: restoreAll) {
             kmlog("对端 \(fromNodeId) 请求调整本机屏幕屏蔽被拒绝：\(err)")
@@ -835,16 +1054,27 @@ final class KMLinkController {
         box.setConfig(config)
         try? config.save(to: configURL)
 
-        let split = KMConfig.splitMonitorsByHidden(
+        let split = KMConfig.splitMonitorsFull(
             monitors: allDesk.monitors,
             dpis: allDpis,
+            orientations: dispSnap.orientations,
             hiddenKeys: nextHidden
         )
-        box.setDeskAndDPIs(split.activeDesk, split.activeDpis, hidden: split.hiddenMonitors, hiddenDpis: split.hiddenDpis)
+        box.setDeskAndDPIs(
+            split.activeDesk,
+            split.activeDpis,
+            orientations: split.activeOrientations,
+            hidden: split.hiddenMonitors,
+            hiddenDpis: split.hiddenDpis,
+            hiddenOrientations: split.hiddenOrientations
+        )
+        currentDisplayMapper = dispSnap.mapper
         localMonitors = split.activeDesk.monitors
         localDPIs = split.activeDpis
+        localOrientations = split.activeOrientations
         localHiddenMonitors = split.hiddenMonitors
         localHiddenDPIs = split.hiddenDpis
+        localHiddenOrientations = split.hiddenOrientations
         injector.setDisplayMapper(dispSnap.mapper)
         input.updateConfig(config)
         input.updateLocalDesk(split.activeDesk, mapper: dispSnap.mapper)
@@ -1074,8 +1304,10 @@ final class KMLinkController {
             let caps: UInt32
             let monitors: [KMRect]
             let dpis: [UInt32]
+            let orientations: [UInt16]
             let hiddenMonitors: [KMRect]
             let hiddenDpis: [UInt32]
+            let hiddenOrientations: [UInt16]
             let monitorsKnown: Bool
             let lastError: String
         }
@@ -1108,8 +1340,10 @@ final class KMLinkController {
                     caps: live.caps,
                     monitors: live.desk.monitors,
                     dpis: live.dpis,
+                    orientations: live.orientations,
                     hiddenMonitors: live.hiddenMonitors,
                     hiddenDpis: live.hiddenDpis,
+                    hiddenOrientations: live.hiddenOrientations,
                     monitorsKnown: !live.desk.isEmpty,
                     lastError: ""
                 ))
@@ -1135,8 +1369,10 @@ final class KMLinkController {
                     caps: 0,
                     monitors: mons,
                     dpis: dpis,
+                    orientations: cached?.orientations ?? [],
                     hiddenMonitors: cached?.hiddenMonitors ?? [],
                     hiddenDpis: cached?.hiddenDpis ?? [],
+                    hiddenOrientations: cached?.hiddenOrientations ?? [],
                     monitorsKnown: !mons.isEmpty,
                     lastError: err
                 ))
@@ -1159,8 +1395,10 @@ final class KMLinkController {
                 caps: live.caps,
                 monitors: live.desk.monitors,
                 dpis: live.dpis,
+                orientations: live.orientations,
                 hiddenMonitors: live.hiddenMonitors,
                 hiddenDpis: live.hiddenDpis,
+                hiddenOrientations: live.hiddenOrientations,
                 monitorsKnown: !live.desk.isEmpty,
                 lastError: ""
             ))
@@ -1185,8 +1423,10 @@ final class KMLinkController {
                 caps: KMProto.capMulti,
                 monitors: mons,
                 dpis: dpis,
+                orientations: cached?.orientations ?? [],
                 hiddenMonitors: cached?.hiddenMonitors ?? [],
                 hiddenDpis: cached?.hiddenDpis ?? [],
+                hiddenOrientations: cached?.hiddenOrientations ?? [],
                 monitorsKnown: !mons.isEmpty,
                 lastError: peerErrors[nid] ?? ""
             ))
@@ -1251,10 +1491,14 @@ final class KMLinkController {
                 supportsMulti: (r.caps & KMProto.capMulti) != 0,
                 supportsUpd: (r.caps & KMProto.capUpdate) != 0,
                 supportsMonitorShield: r.connected && (r.caps & KMProto.capMonitorShield) != 0,
+                supportsRotate: r.connected && (r.caps & KMProto.capDisplayRotate) != 0,
+                supportsCalibrate: r.connected && (r.caps & KMProto.capCalibrate) != 0,
                 monitors: r.monitors,
                 dpis: r.dpis,
+                orientations: r.orientations,
                 hiddenMonitors: r.hiddenMonitors,
                 hiddenDpis: r.hiddenDpis,
+                hiddenOrientations: r.hiddenOrientations,
                 monitorsKnown: r.monitorsKnown,
                 pos: pos,
                 driving: drivingTargetId == r.id,
@@ -1404,8 +1648,10 @@ final class KMLinkController {
             name: peer.name,
             monitors: peer.desk.monitors,
             dpis: peer.dpis,
+            orientations: peer.orientations,
             hiddenMonitors: peer.hiddenMonitors,
             hiddenDpis: peer.hiddenDpis,
+            hiddenOrientations: peer.hiddenOrientations,
             lastAddr: "\(peer.peerIP):\(peer.listenPort)"
         )
         peersCache[peer.nodeId] = cached
@@ -1827,6 +2073,7 @@ private final class NetBridge: NetSessionDelegate, @unchecked Sendable {
 
     func localDeskAndDPIs() -> (Desk, [UInt32]) { box.getDeskAndDPIs() }
     func localHiddenMonitorsAndDPIs() -> ([KMRect], [UInt32]) { box.getHiddenMonitorsAndDPIs() }
+    func localOrientations() -> ([UInt16], [UInt16]) { box.getOrientations() }
     func currentConfig() -> KMConfig { box.getConfig() }
 
     func netDidConnect(_ peer: PeerInfo) {
@@ -1961,6 +2208,18 @@ private final class NetBridge: NetSessionDelegate, @unchecked Sendable {
     func netDidReceiveSetMonitorHidden(fromNodeId: String, key: String, hidden: Bool, restoreAll: Bool) {
         Task { @MainActor [weak owner] in
             owner?.handlePeerSetMonitorHidden(fromNodeId: fromNodeId, key: key, hidden: hidden, restoreAll: restoreAll)
+        }
+    }
+
+    func netDidReceiveCalibrate(fromNodeId: String, msg: Msg) {
+        Task { @MainActor [weak owner] in
+            owner?.handlePeerCalibrate(fromNodeId: fromNodeId, msg: msg)
+        }
+    }
+
+    func netDidReceiveCalibrateLocal(fromNodeId _: String, axis: String) {
+        Task { @MainActor [weak owner] in
+            owner?.handlePeerCalibrateLocal(axis: axis)
         }
     }
 

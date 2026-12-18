@@ -11,6 +11,19 @@ export interface MonitorInfo {
   primary: boolean;
   key?: string;
   hidden?: boolean;
+  /** 系统屏幕朝向（0 / 90 / 180 / 270 度） */
+  orientation?: number;
+}
+
+export interface PendingRotationInfo {
+  node_id: string;
+  node_num: number;
+  node_name: string;
+  role_label: string;
+  orientation: number;
+  prev_orientation: number;
+  expires_at_ms: number;
+  total_ms: number;
 }
 
 export interface LayoutState {
@@ -46,6 +59,8 @@ export interface PeerSnapshot {
   supports_multi: boolean;
   supports_upd: boolean;
   supports_monitor_shield?: boolean;
+  supports_rotate?: boolean;
+  supports_calibrate?: boolean;
   monitors: MonitorInfo[];
   hidden_monitors?: MonitorInfo[];
   monitors_known: boolean;
@@ -172,6 +187,8 @@ export interface AppSnapshot {
   disconnected_peers?: DisconnectedPeer[];
   audio_target?: string;
   audio_last_target?: string;
+  supports_local_rotate?: boolean;
+  pending_rotation?: PendingRotationInfo | null;
 }
 
 export type UiCmd =
@@ -201,6 +218,11 @@ export type UiCmd =
   | { cmd: "forget_disconnected_peer"; id: string; addr?: string }
   | { cmd: "set_monitor_hidden"; node_id: string; key: string; hidden: boolean }
   | { cmd: "restore_all_monitors" }
+  | { cmd: "set_monitor_orientation"; node_id: string; key: string; orientation: number }
+  | { cmd: "confirm_monitor_orientation"; node_id: string; keep: boolean }
+  | { cmd: "start_calibration"; peer_id: string; axis?: "horizontal" | "vertical"; dual?: boolean }
+  | { cmd: "start_local_calibration"; node_id: string; axis?: "horizontal" | "vertical" }
+  | { cmd: "cancel_calibration" }
   | { cmd: "set_port"; port: number }
   | { cmd: "set_key"; key: string }
   | { cmd: "rotate_key" }

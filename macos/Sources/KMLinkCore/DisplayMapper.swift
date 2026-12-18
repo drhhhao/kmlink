@@ -39,6 +39,7 @@ public struct MacDisplayDescriptor: Equatable, Sendable {
     public let curPixelW: Int
     public let curPixelH: Int
     public let nativePixels: [(Int, Int)]
+    public let orientation: UInt16
 
     public init(
         quartz: QuartzRect,
@@ -46,7 +47,8 @@ public struct MacDisplayDescriptor: Equatable, Sendable {
         curModeH: Int,
         curPixelW: Int,
         curPixelH: Int,
-        nativePixels: [(Int, Int)] = []
+        nativePixels: [(Int, Int)] = [],
+        orientation: UInt16 = 0
     ) {
         self.quartz = quartz
         self.curModeW = curModeW
@@ -54,6 +56,7 @@ public struct MacDisplayDescriptor: Equatable, Sendable {
         self.curPixelW = curPixelW
         self.curPixelH = curPixelH
         self.nativePixels = nativePixels
+        self.orientation = KMProto.sanitizeOrientation(orientation)
     }
 
     public static func == (lhs: MacDisplayDescriptor, rhs: MacDisplayDescriptor) -> Bool {
@@ -62,6 +65,7 @@ public struct MacDisplayDescriptor: Equatable, Sendable {
               lhs.curModeH == rhs.curModeH,
               lhs.curPixelW == rhs.curPixelW,
               lhs.curPixelH == rhs.curPixelH,
+              lhs.orientation == rhs.orientation,
               lhs.nativePixels.count == rhs.nativePixels.count else {
             return false
         }
@@ -77,13 +81,15 @@ public struct MappedDisplay: Equatable, Sendable {
     public let quartz: QuartzRect
     public let wire: KMRect
     public let dpi: UInt32
+    public let orientation: UInt16
     public let scaleX: Double
     public let scaleY: Double
 
-    public init(quartz: QuartzRect, wire: KMRect, dpi: UInt32) {
+    public init(quartz: QuartzRect, wire: KMRect, dpi: UInt32, orientation: UInt16 = 0) {
         self.quartz = quartz
         self.wire = wire
         self.dpi = dpi
+        self.orientation = KMProto.sanitizeOrientation(orientation)
         self.scaleX = quartz.w > 0 ? Double(wire.w) / quartz.w : 1.0
         self.scaleY = quartz.h > 0 ? Double(wire.h) / quartz.h : 1.0
     }
@@ -100,6 +106,10 @@ public struct DisplayLayoutMapper: Equatable, Sendable {
 
     public var dpis: [UInt32] {
         entries.map(\.dpi)
+    }
+
+    public var orientations: [UInt16] {
+        entries.map(\.orientation)
     }
 
     public init(entries: [MappedDisplay]) {
@@ -195,13 +205,14 @@ public struct DisplayLayoutMapper: Equatable, Sendable {
             let w: Int32
             let h: Int32
             let dpi: UInt32
+            let orientation: UInt16
             var scaleX: Double { Double(w) / quartz.w }
             var scaleY: Double { Double(h) / quartz.h }
         }
 
         let resolved: [Resolved] = valid.map { d in
             let (pw, ph, dpi) = resolvePhysicalSize(d)
-            return Resolved(quartz: d.quartz, w: pw, h: ph, dpi: dpi)
+            return Resolved(quartz: d.quartz, w: pw, h: ph, dpi: dpi, orientation: d.orientation)
         }
 
         // Anchor primary display containing (0, 0), else index 0
@@ -300,7 +311,7 @@ public struct DisplayLayoutMapper: Equatable, Sendable {
         mapped.reserveCapacity(resolved.count)
         for i in 0..<resolved.count {
             guard let wire = placed[i] else { continue }
-            mapped.append(MappedDisplay(quartz: resolved[i].quartz, wire: wire, dpi: resolved[i].dpi))
+            mapped.append(MappedDisplay(quartz: resolved[i].quartz, wire: wire, dpi: resolved[i].dpi, orientation: resolved[i].orientation))
         }
         mapped.sort { a, b in
             if a.wire.l != b.wire.l { return a.wire.l < b.wire.l }

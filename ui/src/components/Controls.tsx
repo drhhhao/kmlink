@@ -93,6 +93,13 @@ export const ArchSlider: React.FC<SliderProps> = ({
   };
 
   useEffect(() => {
+    document.body.classList.toggle("is-grabbing", dragging);
+    return () => {
+      document.body.classList.remove("is-grabbing");
+    };
+  }, [dragging]);
+
+  useEffect(() => {
     if (!dragging) return;
     const onMove = (e: PointerEvent) => {
       const v = valueAtClientX(e.clientX);

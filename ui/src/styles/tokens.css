@@ -48,8 +48,10 @@
   --lime-soft: #ECFDC8;
 
   /* Four Equal-Luminance Pastel Semantic Colors (ALL paired with #151611 ink) */
-  --p-sky: #7FDCF7;       /* Mouse / LAN */
-  --p-coral: #FD8A5F;     /* Keyboard / USB / Hotkey */
+  --p-sky: #7FDCF7;       /* Mouse / LAN / Portrait 90°/270° */
+  --p-sky-soft: #E5F8FE;
+  --p-coral: #FD8A5F;     /* Keyboard / USB / Hotkey / Flipped 180° */
+  --p-coral-soft: #FFEDE6;
   --p-pink: #F0B4ED;      /* Audio / Routing */
   --p-lavender: #C8A0FC;  /* Clipboard / E2E Crypto */
 
@@ -92,6 +94,10 @@
   --btn-bg: transparent;
   --btn-hover: rgba(21, 22, 17, 0.055);
   --btn-active: rgba(21, 22, 17, 0.10);
+
+  --dis-bg: #ECE8DC;
+  --dis-border: rgba(21, 22, 17, 0.14);
+  --dis-fg: #727467;
 
   --input-bg: #F6F3EA;
   --input-border: rgba(21, 22, 17, 0.14);
@@ -161,6 +167,8 @@
   --lime-active: #A6EC2B;
   --lime-seam: #C0FF50;
   --lime-soft: rgba(192, 255, 80, 0.16);
+  --p-sky-soft: rgba(127, 220, 247, 0.16);
+  --p-coral-soft: rgba(253, 138, 95, 0.18);
 
   /* Primary & Semantic Status in Dark */
   --accent: #C0FF50;
@@ -201,6 +209,10 @@
   --btn-bg: transparent;
   --btn-hover: rgba(246, 243, 234, 0.08);
   --btn-active: rgba(246, 243, 234, 0.14);
+
+  --dis-bg: #252620;
+  --dis-border: rgba(246, 243, 234, 0.14);
+  --dis-fg: #7E8073;
 
   --input-bg: #23241E;
   --input-border: rgba(246, 243, 234, 0.16);
@@ -250,6 +262,7 @@ body,
   overscroll-behavior: none;
   user-select: none;
   -webkit-user-select: none;
+  cursor: default;
 }
 
 button {
@@ -271,6 +284,16 @@ input {
   outline: none;
   user-select: text;
   -webkit-user-select: text;
+  cursor: text;
+}
+
+input:disabled {
+  cursor: default;
+}
+
+body.is-grabbing,
+body.is-grabbing * {
+  cursor: grabbing !important;
 }
 
 button:focus-visible,

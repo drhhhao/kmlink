@@ -40,6 +40,21 @@ pub struct MonitorInfo {
     pub key: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    #[serde(default)]
+    pub orientation: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingRotationInfo {
+    pub node_id: String,
+    pub node_num: u8,
+    pub node_name: String,
+    pub role_label: String,
+    pub orientation: u16,
+    pub prev_orientation: u16,
+    pub expires_at_ms: u64,
+    pub total_ms: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -100,6 +115,10 @@ pub struct PeerSnapshot {
     pub monitors_known: bool,
     #[serde(default)]
     pub supports_monitor_shield: bool,
+    #[serde(default)]
+    pub supports_rotate: bool,
+    #[serde(default)]
+    pub supports_calibrate: bool,
     pub pos: NodePos,
     pub driving: bool,
     pub driven_by: bool,
@@ -189,6 +208,10 @@ pub struct AppSnapshot {
     pub audio_last_target: String,
     #[serde(default)]
     pub disconnected_peers: Vec<DisconnectedPeer>,
+    #[serde(default)]
+    pub supports_local_rotate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_rotation: Option<PendingRotationInfo>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +286,31 @@ pub enum UiCmd {
         hidden: bool,
     },
     RestoreAllMonitors,
+    SetMonitorOrientation {
+        #[serde(default)]
+        node_id: String,
+        key: String,
+        orientation: u16,
+    },
+    ConfirmMonitorOrientation {
+        #[serde(default)]
+        node_id: String,
+        keep: bool,
+    },
+    StartCalibration {
+        peer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dual: Option<bool>,
+    },
+    StartLocalCalibration {
+        #[serde(default)]
+        node_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis: Option<String>,
+    },
+    CancelCalibration,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -698,6 +746,7 @@ mod tests {
                 primary: true,
                 key: "0,0,2560,1440".into(),
                 hidden: false,
+                orientation: 0,
             }],
             local_hidden_monitors: Vec::new(),
             peer_monitors: vec![MonitorInfo {
@@ -709,6 +758,7 @@ mod tests {
                 primary: true,
                 key: "0,0,1920,1080".into(),
                 hidden: false,
+                orientation: 0,
             }],
             peer_known: true,
             layout: LayoutState { side: "right".into(), offset: 0, scale: 1.0 },
@@ -759,10 +809,13 @@ mod tests {
                         primary: true,
                         key: "0,0,1920,1080".into(),
                         hidden: false,
+                        orientation: 0,
                     }],
                     hidden_monitors: Vec::new(),
                     monitors_known: true,
                     supports_monitor_shield: true,
+                    supports_rotate: true,
+                    supports_calibrate: true,
                     pos: NodePos { x: 2560, y: 0, scale: 1.0 },
                     driving: false,
                     driven_by: false,
@@ -792,10 +845,13 @@ mod tests {
                         primary: true,
                         key: "0,0,1920,1200".into(),
                         hidden: false,
+                        orientation: 90,
                     }],
                     hidden_monitors: Vec::new(),
                     monitors_known: true,
                     supports_monitor_shield: true,
+                    supports_rotate: true,
+                    supports_calibrate: true,
                     pos: NodePos { x: -1920, y: 120, scale: 1.25 },
                     driving: true,
                     driven_by: false,
@@ -812,6 +868,8 @@ mod tests {
                 addr: "192.168.1.42".into(),
                 source: "inbound".into(),
             }],
+            supports_local_rotate: true,
+            pending_rotation: None,
         }
     }
 
@@ -856,6 +914,8 @@ mod tests {
             "monitors",
             "monitors_known",
             "supports_monitor_shield",
+            "supports_rotate",
+            "supports_calibrate",
             "pos",
             "driving",
             "driven_by",

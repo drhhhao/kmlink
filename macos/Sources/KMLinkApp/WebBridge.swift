@@ -15,6 +15,18 @@ private struct WireMonitorInfo: Encodable {
     let primary: Bool
     let key: String
     let hidden: Bool
+    let orientation: UInt16
+}
+
+private struct WirePendingRotation: Encodable {
+    let node_id: String
+    let node_num: UInt8
+    let node_name: String
+    let role_label: String
+    let orientation: UInt16
+    let prev_orientation: UInt16
+    let expires_at_ms: UInt64
+    let total_ms: UInt32
 }
 
 private struct WireLayoutState: Encodable {
@@ -42,6 +54,8 @@ private struct WirePeerSnapshot: Encodable {
     let supports_multi: Bool
     let supports_upd: Bool
     let supports_monitor_shield: Bool
+    let supports_rotate: Bool
+    let supports_calibrate: Bool
     let monitors: [WireMonitorInfo]
     let hidden_monitors: [WireMonitorInfo]
     let monitors_known: Bool
@@ -167,6 +181,8 @@ private struct WireAppSnapshot: Encodable {
     let disconnected_peers: [WireDisconnectedPeer]
     let audio_target: String
     let audio_last_target: String
+    let supports_local_rotate: Bool
+    let pending_rotation: WirePendingRotation?
 }
 
 private struct WireCmdReply: Encodable {
@@ -751,6 +767,42 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             }
             return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
 
+        case "set_monitor_orientation":
+            let nodeId = (cmd["node_id"] as? String) ?? ""
+            let key = (cmd["key"] as? String) ?? ""
+            let deg = UInt16(max(0, min(360, Self.jsonInt(cmd["orientation"]) ?? 0)))
+            if let err = controller.setMonitorOrientation(nodeId: nodeId, key: key, orientation: deg) {
+                return WireCmdReply(ok: false, error: err, snapshot: nil)
+            }
+            return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
+
+        case "confirm_monitor_orientation":
+            let nodeId = (cmd["node_id"] as? String) ?? ""
+            let keep = Self.jsonBool(cmd["keep"]) ?? false
+            controller.confirmMonitorOrientation(nodeId: nodeId, keep: keep)
+            return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
+
+        case "start_calibration":
+            let peerId = (cmd["peer_id"] as? String) ?? ""
+            let axis = cmd["axis"] as? String
+            let dual = Self.jsonBool(cmd["dual"])
+            if let err = controller.startCalibration(peerId: peerId, axis: axis, dual: dual) {
+                return WireCmdReply(ok: false, error: err, snapshot: nil)
+            }
+            return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
+
+        case "start_local_calibration":
+            let nodeId = (cmd["node_id"] as? String) ?? ""
+            let axis = cmd["axis"] as? String
+            if let err = controller.startLocalCalibration(nodeId: nodeId, axis: axis) {
+                return WireCmdReply(ok: false, error: err, snapshot: nil)
+            }
+            return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
+
+        case "cancel_calibration":
+            controller.cancelCalibration()
+            return WireCmdReply(ok: true, error: nil, snapshot: buildSnapshot())
+
         case "set_port":
             guard let p = Self.jsonInt(cmd["port"]), p >= 1, p <= 65535 else {
                 return WireCmdReply(ok: false, error: "端口须为 1～65535", snapshot: nil)
@@ -840,22 +892,26 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let localPrimaryIdx = rawLocalMons.firstIndex(where: { $0.l == 0 && $0.t == 0 }) ?? 0
         let localMons = rawLocalMons.enumerated().map { idx, m in
             let dpi: UInt32? = (idx < controller.localDPIs.count && controller.localDPIs[idx] > 0) ? controller.localDPIs[idx] : nil
+            let orient: UInt16 = idx < controller.localOrientations.count ? controller.localOrientations[idx] : 0
             return WireMonitorInfo(
                 l: m.l, t: m.t, r: m.r, b: m.b,
                 dpi: dpi,
                 primary: idx == localPrimaryIdx,
                 key: KMConfig.monitorKey(m),
-                hidden: false
+                hidden: false,
+                orientation: orient
             )
         }
         let localHiddenMons = controller.localHiddenMonitors.enumerated().map { idx, m in
             let dpi: UInt32? = (idx < controller.localHiddenDPIs.count && controller.localHiddenDPIs[idx] > 0) ? controller.localHiddenDPIs[idx] : nil
+            let orient: UInt16 = idx < controller.localHiddenOrientations.count ? controller.localHiddenOrientations[idx] : 0
             return WireMonitorInfo(
                 l: m.l, t: m.t, r: m.r, b: m.b,
                 dpi: dpi,
                 primary: false,
                 key: KMConfig.monitorKey(m),
-                hidden: true
+                hidden: true,
+                orientation: orient
             )
         }
 
@@ -864,22 +920,26 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             let pPrimaryIdx = rawMons.firstIndex(where: { $0.l == 0 && $0.t == 0 }) ?? 0
             let wMons = rawMons.enumerated().map { idx, m in
                 let dpi: UInt32? = (idx < rec.dpis.count && rec.dpis[idx] > 0) ? rec.dpis[idx] : nil
+                let orient: UInt16 = idx < rec.orientations.count ? rec.orientations[idx] : 0
                 return WireMonitorInfo(
                     l: m.l, t: m.t, r: m.r, b: m.b,
                     dpi: dpi,
                     primary: idx == pPrimaryIdx,
                     key: KMConfig.monitorKey(m),
-                    hidden: false
+                    hidden: false,
+                    orientation: orient
                 )
             }
             let wHiddenMons = rec.hiddenMonitors.enumerated().map { idx, m in
                 let dpi: UInt32? = (idx < rec.hiddenDpis.count && rec.hiddenDpis[idx] > 0) ? rec.hiddenDpis[idx] : nil
+                let orient: UInt16 = idx < rec.hiddenOrientations.count ? rec.hiddenOrientations[idx] : 0
                 return WireMonitorInfo(
                     l: m.l, t: m.t, r: m.r, b: m.b,
                     dpi: dpi,
                     primary: false,
                     key: KMConfig.monitorKey(m),
-                    hidden: true
+                    hidden: true,
+                    orientation: orient
                 )
             }
             return WirePeerSnapshot(
@@ -896,6 +956,8 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                 supports_multi: rec.supportsMulti,
                 supports_upd: rec.supportsUpd,
                 supports_monitor_shield: rec.supportsMonitorShield,
+                supports_rotate: rec.supportsRotate,
+                supports_calibrate: rec.supportsCalibrate,
                 monitors: wMons,
                 hidden_monitors: wHiddenMons,
                 monitors_known: rec.monitorsKnown,
@@ -915,7 +977,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let primaryWire = wirePeers.first(where: \.connected) ?? wirePeers.first
         let peerKnown = primaryWire?.monitors_known ?? !controller.peerMonitors.isEmpty
         let peerMons: [WireMonitorInfo] = primaryWire?.monitors ?? [
-            WireMonitorInfo(l: 0, t: 0, r: 1920, b: 1080, dpi: nil, primary: true, key: "0,0,1920,1080", hidden: false)
+            WireMonitorInfo(l: 0, t: 0, r: 1920, b: 1080, dpi: nil, primary: true, key: "0,0,1920,1080", hidden: false, orientation: 0)
         ]
 
         // Audio target & legacy slot alignment
@@ -1037,7 +1099,20 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             peers: wirePeers,
             disconnected_peers: wireDisconnectedPeers,
             audio_target: audioTarget,
-            audio_last_target: audioLastTarget
+            audio_last_target: audioLastTarget,
+            supports_local_rotate: false,
+            pending_rotation: controller.pendingRotation.map {
+                WirePendingRotation(
+                    node_id: $0.nodeId,
+                    node_num: $0.nodeNum,
+                    node_name: $0.nodeName,
+                    role_label: $0.roleLabel,
+                    orientation: $0.orientation,
+                    prev_orientation: $0.prevOrientation,
+                    expires_at_ms: $0.expiresAtMs,
+                    total_ms: $0.totalMs
+                )
+            }
         )
     }
 

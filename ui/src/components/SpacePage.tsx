@@ -29,17 +29,23 @@ import {
 } from "../lib/geom";
 import {
   AudioIcon,
+  CalibrateIcon,
+  CheckIcon,
   ChevronDownIcon,
   ClipIcon,
   CrossArrowsIcon,
   EyeOffIcon,
   KbdIcon,
+  LockIcon,
   MinusIcon,
   MouseIcon,
+  OrientRectIcon,
   PauseIcon,
   PencilIcon,
   PlusIcon,
   RefreshIcon,
+  RotateIcon,
+  UndoIcon,
   UsbIcon,
 } from "../lib/icons";
 
@@ -57,6 +63,8 @@ interface SpaceNode {
   monitors: MonitorInfo[];
   hiddenMonitors: MonitorInfo[];
   canShieldMonitors: boolean;
+  canRotateMonitors: boolean;
+  canCalibrate: boolean;
   monitorsKnown: boolean;
   connected: boolean;
   paused: boolean;
@@ -64,6 +72,27 @@ interface SpaceNode {
   driving: boolean;
   drivenBy: boolean;
   pos: NodePos;
+}
+
+interface RotMenuState {
+  nodeId: string;
+  nodeNum: number;
+  monKey: string;
+  canRotate: boolean;
+  orientation: number;
+  left: number;
+  top: number;
+}
+
+const ORIENT_OPTIONS: Array<{ deg: number; label: string }> = [
+  { deg: 0, label: "横向" },
+  { deg: 90, label: "纵向" },
+  { deg: 180, label: "横向翻转" },
+  { deg: 270, label: "纵向翻转" },
+];
+
+function cleanOrient(deg?: number): number {
+  return deg === 90 || deg === 180 || deg === 270 ? deg : 0;
 }
 
 interface HiddenMonitorEntry {
@@ -92,6 +121,7 @@ interface DragState {
 const NODE_INSET = 3;
 
 export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd }) => {
+  const stageBoxRef = useRef<HTMLElement>(null);
   const arenaRef = useRef<HTMLDivElement>(null);
   const [arenaSize, setArenaSize] = useState({ w: 564, h: 226 });
   const [drag, setDrag] = useState<DragState | null>(null);
@@ -112,6 +142,16 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
   const [hiddenExpanded, setHiddenExpanded] = useState(false);
   const hiddenWrapRef = useRef<HTMLDivElement>(null);
 
+  // 屏幕朝向旋转弹出菜单 & 15s 安全倒计时
+  const [rotMenu, setRotMenu] = useState<RotMenuState | null>(null);
+  const rotMenuRef = useRef<HTMLDivElement>(null);
+  const [rotNowMs, setRotNowMs] = useState(() => Date.now());
+
+  // 位置校准多机目标选择弹窗
+  const [calibPickerOpen, setCalibPickerOpen] = useState(false);
+  const calibWrapRef = useRef<HTMLDivElement>(null);
+  const [actionErr, setActionErr] = useState<string | null>(null);
+
   const localId = getLocalId(snap);
   const rawLocalPos = getLocalPos(snap);
   const pauseSummary = getPauseSummary(snap);
@@ -125,9 +165,74 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
     setEditErr(false);
     setHoverHideKey(null);
     setHiddenExpanded(false);
+    setRotMenu(null);
+    setCalibPickerOpen(false);
+    setActionErr(null);
     dragRef.current = null;
     setDrag(null);
   }, [resetSeq]);
+
+  useEffect(() => {
+    if (!actionErr) return;
+    const t = window.setTimeout(() => setActionErr(null), 3200);
+    return () => window.clearTimeout(t);
+  }, [actionErr]);
+
+  const pendingRot = snap.pending_rotation ?? null;
+  useEffect(() => {
+    if (!pendingRot) return;
+    setRotNowMs(Date.now());
+    const id = window.setInterval(() => setRotNowMs(Date.now()), 200);
+    return () => window.clearInterval(id);
+  }, [pendingRot]);
+
+  useEffect(() => {
+    if (!pendingRot) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        void onCmd({ cmd: "confirm_monitor_orientation", node_id: pendingRot.node_id, keep: false });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingRot, onCmd]);
+
+  useEffect(() => {
+    if (!rotMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (rotMenuRef.current && !rotMenuRef.current.contains(e.target as Node)) {
+        setRotMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setRotMenu(null);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [rotMenu]);
+
+  useEffect(() => {
+    if (!calibPickerOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (calibWrapRef.current && !calibWrapRef.current.contains(e.target as Node)) {
+        setCalibPickerOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCalibPickerOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [calibPickerOpen]);
 
   // 清理已收到新名字或断开的乐观改名条目
   useEffect(() => {
@@ -185,6 +290,8 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
   }, [editTargetId, localId, snap]);
 
   // 统一构造本机 + 所有对等方的画布节点列表
+  const localCanRotate =
+    snap.supports_local_rotate !== undefined ? Boolean(snap.supports_local_rotate) : snap.platform !== "macos";
   const nodes: SpaceNode[] = [
     {
       id: localId,
@@ -194,6 +301,8 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
       monitors: snap.local_monitors,
       hiddenMonitors: snap.local_hidden_monitors ?? [],
       canShieldMonitors: true,
+      canRotateMonitors: localCanRotate,
+      canCalibrate: false,
       monitorsKnown: true,
       connected: true,
       paused: Boolean(snap.paused),
@@ -210,6 +319,8 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
       monitors: p.monitors.length > 0 ? p.monitors : [{ l: 0, t: 0, r: 1920, b: 1080, dpi: null, primary: true }],
       hiddenMonitors: p.hidden_monitors ?? [],
       canShieldMonitors: Boolean(p.connected && p.supports_monitor_shield),
+      canRotateMonitors: Boolean(p.connected && p.supports_rotate),
+      canCalibrate: Boolean(p.connected && (p.supports_calibrate ?? true)),
       monitorsKnown: p.monitors_known,
       connected: p.connected,
       paused: p.connected && Boolean(snap.paused || p.paused),
@@ -318,11 +429,14 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
     if (!supportsMulti && rawPeers.length <= 1) {
       const peer = rawPeers[0];
       const peerPos = peer ? nextMap[peer.id] ?? peer.pos : { x: 0, y: 0, scale: snap.layout.scale };
+      const localPos = nextMap[localId] ?? rawLocalPos;
       const localNode = nodes[0];
       const meB = deskBounds(localNode.monitors);
       const pbB = deskBounds(peer ? peer.monitors : snap.peer_monitors);
       const sc = sanitizeScale(peerPos.scale);
-      const snapped = snapPeer(meB, pbB.w * sc, pbB.h * sc, peerPos.x, peerPos.y);
+      const relPeerX = peerPos.x - localPos.x + meB.l;
+      const relPeerY = peerPos.y - localPos.y + meB.t;
+      const snapped = snapPeer(meB, pbB.w * sc, pbB.h * sc, relPeerX, relPeerY);
       cmd = { cmd: "set_layout", side: snapped.side, offset: snapped.offset, scale: sc };
     } else if (singleId && nextMap[singleId]) {
       const p = nextMap[singleId];
@@ -341,10 +455,13 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
   const dragCtxRef = useRef({ nodes, restCanvasNodes, commitNodesUpdate });
   dragCtxRef.current = { nodes, restCanvasNodes, commitNodesUpdate };
 
-  const onPeerPointerDown = (node: SpaceNode, e: React.PointerEvent<HTMLDivElement>) => {
+  const canDragCanvas = nodes.length >= 2;
+
+  const onNodePointerDown = (node: SpaceNode, e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest("button, input")) return;
     setSelectedId(node.id);
+    if (!canDragCanvas) return;
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -369,6 +486,14 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
     dragRef.current = nextDrag;
     setDrag(nextDrag);
   };
+
+  const isDraggingActive = Boolean(drag?.active);
+  useEffect(() => {
+    document.body.classList.toggle("is-grabbing", isDraggingActive);
+    return () => {
+      document.body.classList.remove("is-grabbing");
+    };
+  }, [isDraggingActive]);
 
   const dragPointerId = drag?.pointerId ?? null;
   useEffect(() => {
@@ -531,6 +656,104 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
     maybeReflowCanvasAfterMonitorChange(updates);
   };
 
+  const openRotMenu = (
+    node: SpaceNode,
+    mon: MonitorInfo,
+    box: { left: number; top: number; width: number; height: number }
+  ) => {
+    const monKey = monitorKey(mon);
+    const orient = cleanOrient(mon.orientation);
+    const menuW = 192;
+    const menuH = node.canRotateMonitors ? 176 : 208;
+    const stageEl = stageBoxRef.current;
+    const arenaEl = arenaRef.current;
+    let offX = 16;
+    let offY = 38;
+    let stageW = arenaSize.w + 32;
+    let stageH = arenaSize.h + 90;
+    if (stageEl && arenaEl) {
+      const sr = stageEl.getBoundingClientRect();
+      const ar = arenaEl.getBoundingClientRect();
+      offX = ar.left - sr.left;
+      offY = ar.top - sr.top;
+      stageW = sr.width;
+      stageH = sr.height;
+    }
+    const anchorRight = offX + box.left + box.width;
+    const left = Math.min(Math.max(8, anchorRight - menuW), Math.max(8, stageW - menuW - 8));
+    const preferTop = offY + box.top + 32;
+    const top =
+      preferTop + menuH <= stageH - 8
+        ? preferTop
+        : Math.max(8, Math.min(stageH - menuH - 8, offY + box.top - menuH + 8));
+    setRotMenu((cur) =>
+      cur && cur.nodeId === node.id && cur.monKey === monKey
+        ? null
+        : {
+            nodeId: node.id,
+            nodeNum: node.num,
+            monKey,
+            canRotate: node.canRotateMonitors,
+            orientation: orient,
+            left,
+            top,
+          }
+    );
+  };
+
+  const handleSelectOrientation = async (deg: number) => {
+    if (!rotMenu || !rotMenu.canRotate) return;
+    const target = rotMenu;
+    setRotMenu(null);
+    if (deg === target.orientation) return;
+    const r = await onCmd({ cmd: "set_monitor_orientation", node_id: target.nodeId, key: target.monKey, orientation: deg });
+    if (!r.ok && r.error) {
+      setActionErr(r.error);
+    }
+  };
+
+  const handleConfirmRotation = async (keep: boolean) => {
+    if (!pendingRot) return;
+    const r = await onCmd({ cmd: "confirm_monitor_orientation", node_id: pendingRot.node_id, keep });
+    if (!r.ok && r.error) {
+      setActionErr(r.error);
+    }
+  };
+
+  const onlinePeers = nodes.filter((n) => !n.isLocal && n.connected);
+  const multiMonitorNodes = nodes.filter((n) => (n.isLocal || n.connected) && n.monitors.length >= 2);
+  const totalCalibTargets = onlinePeers.length + multiMonitorNodes.length;
+  const canStartCalib = totalCalibTargets > 0;
+
+  const launchCalibration = async (peerId: string) => {
+    setCalibPickerOpen(false);
+    const r = await onCmd({ cmd: "start_calibration", peer_id: peerId });
+    if (!r.ok && r.error) {
+      setActionErr(r.error);
+    }
+  };
+
+  const launchLocalCalibration = async (nodeId: string) => {
+    setCalibPickerOpen(false);
+    const r = await onCmd({ cmd: "start_local_calibration", node_id: nodeId });
+    if (!r.ok && r.error) {
+      setActionErr(r.error);
+    }
+  };
+
+  const handleCalibButtonClick = () => {
+    if (!canStartCalib) return;
+    if (totalCalibTargets === 1) {
+      if (onlinePeers.length === 1) {
+        void launchCalibration(onlinePeers[0].id);
+      } else if (multiMonitorNodes.length === 1) {
+        void launchLocalCalibration(multiMonitorNodes[0].id);
+      }
+      return;
+    }
+    setCalibPickerOpen((v) => !v);
+  };
+
   const beginEdit = (node: SpaceNode) => {
     if (!node.isLocal && !node.connected) return;
     setSelectedId(node.id);
@@ -642,11 +865,19 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
 
   return (
     <div className="page-body">
-      <section className="stage-box">
+      <section className="stage-box" ref={stageBoxRef}>
         <div className="stage-top">
           <span className="stage-top-l">{isMultiCanvas ? "多屏空间排布" : "双屏空间排布"}</span>
           <span className="stage-top-r">
-            {editTargetId ? "回车保存 · Esc 取消" : isMultiCanvas ? "拖动摆放 · 点击选中" : "拖动摆放 · 点击改名"}
+            {actionErr
+              ? actionErr
+              : editTargetId
+                ? "回车保存 · Esc 取消"
+                : !anyConnected
+                  ? "连接后可跨屏与校准"
+                  : isMultiCanvas
+                    ? "拖动摆放 · 点击选中"
+                    : "拖动摆放 · 点击改名"}
           </span>
         </div>
 
@@ -740,10 +971,31 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
               const isHidePreview = hoverHideKey === monHoverId;
               const compact = box.width < 126 || box.height < 70;
               const micro = box.width < 88 || box.height < 52;
+              const orient = cleanOrient(mon.orientation);
+              const showRotBtn =
+                !micro && (node.canRotateMonitors || (orient !== 0 && (node.isLocal || node.connected)));
+              const isRotOpen = Boolean(rotMenu && rotMenu.nodeId === node.id && rotMenu.monKey === monKey);
+              const rotBtnCls = [
+                "mon-rot-btn",
+                !node.canRotateMonitors ? "readonly" : "",
+                orient === 90 || orient === 270 ? "angled-sky" : orient === 180 ? "angled-coral" : "",
+                orient === 0 && node.canRotateMonitors ? "icon-only" : "",
+                isRotOpen ? "open" : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+              const rotLabel =
+                orient === 0
+                  ? ""
+                  : !node.canRotateMonitors && !compact && (orient === 90 || orient === 270)
+                    ? `${orient}° 竖屏`
+                    : `${orient}°`;
 
               const cls = [
                 "mon",
                 node.isLocal ? "local" : "peer",
+                canDragCanvas ? "draggable" : "",
+                orient !== 0 ? `orient-${orient}` : "",
                 isSelected ? "selected" : "",
                 !node.isLocal && node.paused && !isDraggingThis
                   ? "paused"
@@ -766,18 +1018,17 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                   key={`${node.id}-${monKey}`}
                   className={cls}
                   style={{ left: box.left, top: box.top, width: box.width, height: box.height }}
-                  onClick={node.isLocal ? () => setSelectedId(node.id) : undefined}
-                  onPointerDown={!node.isLocal ? (e) => onPeerPointerDown(node, e) : undefined}
+                  onPointerDown={(e) => onNodePointerDown(node, e)}
                 >
                   {showMeta ? (
                     <>
                       <div className="mon-top">
                         <span className="mon-num">{numStr}</span>
                         <div className="mon-top-r">
-                          {node.isLocal ? (
-                            <span className="mon-badge">本机</span>
-                          ) : isDraggingThis ? (
+                          {isDraggingThis ? (
                             <span className="mon-badge on">拖动中</span>
+                          ) : node.isLocal ? (
+                            <span className="mon-badge">本机</span>
                           ) : !node.connected ? (
                             <span className="mon-badge off">离线</span>
                           ) : node.paused ? (
@@ -797,7 +1048,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                             </span>
                           ) : node.viaUsb ? (
                             <span className="mon-badge usb">
-                              <UsbIcon size={11} />
+                              <UsbIcon size={12} />
                               <span>{compact ? "USB" : "USB 直连"}</span>
                             </span>
                           ) : (
@@ -805,6 +1056,25 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                               <span className="dot ink-dot" />
                               <span>{compact ? "在线" : "已连接"}</span>
                             </span>
+                          )}
+                          {showRotBtn && (
+                            <button
+                              type="button"
+                              className={rotBtnCls}
+                              title={node.canRotateMonitors ? "设置屏幕朝向" : "自动识别朝向（只读）"}
+                              aria-label={`${node.name} 屏幕朝向 ${orient}°`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openRotMenu(node, mon, box);
+                              }}
+                            >
+                              {!node.canRotateMonitors ? (
+                                <LockIcon size={11} />
+                              ) : !compact || orient === 0 ? (
+                                <RotateIcon size={12} />
+                              ) : null}
+                              {rotLabel && <span>{rotLabel}</span>}
+                            </button>
                           )}
                           {showShieldBtn && (
                             <button
@@ -820,7 +1090,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                                 void handleToggleMonitorHidden(node, mon, true);
                               }}
                             >
-                              <EyeOffIcon size={10} />
+                              <EyeOffIcon size={12} />
                             </button>
                           )}
                         </div>
@@ -861,7 +1131,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                             <span className="mon-name">{node.name}</span>
                             {!micro && (
                               <span className="mon-pencil">
-                                <PencilIcon size={11} />
+                                <PencilIcon size={12} />
                               </span>
                             )}
                           </button>
@@ -887,24 +1157,45 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                             <span>{subLabel}</span>
                           </span>
                         )}
-                        {showShieldBtn && (
-                          <button
-                            type="button"
-                            className={`mon-hide-btn ${compact ? "icon-only" : ""}`}
-                            title="屏蔽此屏"
-                            aria-label={`屏蔽 ${node.name} ${subLabel}`}
-                            onMouseEnter={() => setHoverHideKey(monHoverId)}
-                            onMouseLeave={() => setHoverHideKey((cur) => (cur === monHoverId ? null : cur))}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setHoverHideKey(null);
-                              void handleToggleMonitorHidden(node, mon, true);
-                            }}
-                          >
-                            <EyeOffIcon size={10} />
-                            {!compact && <span>屏蔽</span>}
-                          </button>
-                        )}
+                        <div className="mon-top-r">
+                          {showRotBtn && (
+                            <button
+                              type="button"
+                              className={rotBtnCls}
+                              title={node.canRotateMonitors ? "设置屏幕朝向" : "自动识别朝向（只读）"}
+                              aria-label={`${node.name} ${subLabel}朝向 ${orient}°`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openRotMenu(node, mon, box);
+                              }}
+                            >
+                              {!node.canRotateMonitors ? (
+                                <LockIcon size={11} />
+                              ) : !compact || orient === 0 ? (
+                                <RotateIcon size={12} />
+                              ) : null}
+                              {rotLabel && <span>{rotLabel}</span>}
+                            </button>
+                          )}
+                          {showShieldBtn && (
+                            <button
+                              type="button"
+                              className={`mon-hide-btn ${compact || showRotBtn ? "icon-only" : ""}`}
+                              title="屏蔽此屏"
+                              aria-label={`屏蔽 ${node.name} ${subLabel}`}
+                              onMouseEnter={() => setHoverHideKey(monHoverId)}
+                              onMouseLeave={() => setHoverHideKey((cur) => (cur === monHoverId ? null : cur))}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setHoverHideKey(null);
+                                void handleToggleMonitorHidden(node, mon, true);
+                              }}
+                            >
+                              <EyeOffIcon size={12} />
+                              {!compact && !showRotBtn && <span>屏蔽</span>}
+                            </button>
+                          )}
+                        </div>
                       </div>
                       {!micro && (
                         <div className="mon-bot" style={{ marginTop: "auto" }}>
@@ -920,6 +1211,92 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
             });
           })}
         </div>
+
+        {/* 4 方向旋转弹出菜单（挂在 .stage-box 层，脱离 .stage-arena 的 overflow: hidden 避免矮窗或带屏蔽条时被裁剪） */}
+        {rotMenu && (
+          <div
+            ref={rotMenuRef}
+            className="rot-popover"
+            style={{ left: rotMenu.left, top: rotMenu.top }}
+            role="menu"
+            aria-label="屏幕朝向设置"
+          >
+            <div className="rot-pop-head">
+              <span>{padNodeNum(rotMenu.nodeNum)} · 屏幕朝向</span>
+              <span className="rot-pop-plat">{rotMenu.canRotate ? "Windows" : "仅识别"}</span>
+            </div>
+            {ORIENT_OPTIONS.map((opt) => {
+              const isCur = opt.deg === rotMenu.orientation;
+              return (
+                <button
+                  key={opt.deg}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={isCur}
+                  disabled={!rotMenu.canRotate}
+                  className={`rot-pop-item ${isCur ? "active" : ""} ${!rotMenu.canRotate ? "readonly-item" : ""}`}
+                  onClick={() => void handleSelectOrientation(opt.deg)}
+                >
+                  <span className="rot-pop-item-l">
+                    <OrientRectIcon deg={opt.deg} size={14} />
+                    <span>{opt.label}</span>
+                  </span>
+                  <span className="rot-pop-deg">{opt.deg}°</span>
+                </button>
+              );
+            })}
+            {!rotMenu.canRotate && (
+              <div className="rot-pop-note">
+                <LockIcon size={11} />
+                <span>macOS 仅识别朝向</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Windows 15s 屏幕旋转安全确认条（复用画布底沿收纳位） */}
+        {pendingRot && (() => {
+          const remainMs = Math.max(0, pendingRot.expires_at_ms - rotNowMs);
+          const totalMs = Math.max(1000, pendingRot.total_ms || 15_000);
+          const sec = Math.max(1, Math.ceil(remainMs / 1000));
+          const pct = Math.max(0, Math.min(100, (remainMs / totalMs) * 100));
+          return (
+            <div className="hidden-bar-wrap">
+              <div className="rot-confirm-bar" role="status" aria-live="polite">
+                <div className="rot-confirm-l">
+                  <span className="rot-confirm-cd">
+                    <RotateIcon size={12} />
+                    <span>{sec}s</span>
+                  </span>
+                  <span className="rot-confirm-text">
+                    {padNodeNum(pendingRot.node_num)} {pendingRot.role_label} 已旋至 {pendingRot.orientation}°
+                  </span>
+                </div>
+                <div className="rot-confirm-r">
+                  <button
+                    type="button"
+                    className="rot-revert-btn"
+                    onClick={() => void handleConfirmRotation(false)}
+                  >
+                    <UndoIcon size={12} />
+                    <span>立即还原</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="rot-keep-btn"
+                    onClick={() => void handleConfirmRotation(true)}
+                  >
+                    <CheckIcon size={12} />
+                    <span>保留朝向</span>
+                  </button>
+                </div>
+                <div className="rot-progress-track">
+                  <div className="rot-progress-fill" style={{ width: `${pct}%` }} />
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* 舞台底沿「已屏蔽」虚线轻收纳条（方案 A：0 屏蔽不占位，1 块一步恢复，≥2 块向上弹清单） */}
         {hiddenEntries.length > 0 && (
@@ -942,7 +1319,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                       disabled={!item.node.canShieldMonitors}
                       onClick={() => void handleToggleMonitorHidden(item.node, item.mon, false)}
                     >
-                      <RefreshIcon size={10} />
+                      <RefreshIcon size={12} />
                       <span>恢复</span>
                     </button>
                   </div>
@@ -972,7 +1349,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                       disabled={!hiddenEntries[0].node.canShieldMonitors}
                       onClick={() => void handleToggleMonitorHidden(hiddenEntries[0].node, hiddenEntries[0].mon, false)}
                     >
-                      <RefreshIcon size={10} />
+                      <RefreshIcon size={12} />
                       <span>恢复</span>
                     </button>
                   </div>
@@ -995,14 +1372,14 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                       onClick={() => setHiddenExpanded((v) => !v)}
                     >
                       <span>{hiddenExpanded ? "收起" : "展开"}</span>
-                      <ChevronDownIcon size={10} />
+                      <ChevronDownIcon size={12} />
                     </button>
                     <button
                       type="button"
                       className="ed-btn restore-btn"
                       onClick={() => void handleRestoreAllMonitors()}
                     >
-                      <RefreshIcon size={10} />
+                      <RefreshIcon size={12} />
                       <span>全部恢复</span>
                     </button>
                   </div>
@@ -1033,34 +1410,110 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
             </span>
           </div>
 
-          <div className="stepper-wrap">
-            <span className="stepper-lbl">尺寸比例</span>
-            <div className="stepper">
+          <div className="stage-foot-r">
+            <div className="calib-trigger-wrap" ref={calibWrapRef}>
+              {calibPickerOpen && totalCalibTargets >= 2 && (
+                <div className="calib-popover" role="menu" aria-label="选择校准方式">
+                  {onlinePeers.length > 0 && (
+                    <>
+                      <div className="calib-pop-title">跨电脑校准</div>
+                      {onlinePeers.map((p) => {
+                        const adj = describeNodeAdjacency(p.id, seamNodes, localId, seams);
+                        const sideWord = adj.includes("左")
+                          ? "左侧"
+                          : adj.includes("右")
+                            ? "右侧"
+                            : adj.includes("上")
+                              ? "上方"
+                              : adj.includes("下")
+                                ? "下方"
+                                : "在线";
+                        return (
+                          <button
+                            key={`cross-${p.id}`}
+                            type="button"
+                            role="menuitem"
+                            className="calib-pop-row"
+                            onClick={() => void launchCalibration(p.id)}
+                          >
+                            <span className="calib-pop-l">
+                              <span className="calib-pop-num">{padNodeNum(p.num)}</span>
+                              <span className="calib-pop-name">{p.name}</span>
+                            </span>
+                            <span className="calib-pop-side">{sideWord}</span>
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+                  {multiMonitorNodes.length > 0 && (
+                    <>
+                      <div className={`calib-pop-title ${onlinePeers.length > 0 ? "sub" : ""}`}>单机多屏校准</div>
+                      {multiMonitorNodes.map((n) => (
+                        <button
+                          key={`local-${n.id}`}
+                          type="button"
+                          role="menuitem"
+                          className="calib-pop-row"
+                          onClick={() => void launchLocalCalibration(n.id)}
+                        >
+                          <span className="calib-pop-l">
+                            <span className="calib-pop-num">{padNodeNum(n.num)}</span>
+                            <span className="calib-pop-name">{n.isLocal ? "本机多屏" : n.name}</span>
+                          </span>
+                          <span className="calib-pop-side">{n.monitors.length} 块屏</span>
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </div>
+              )}
               <button
                 type="button"
-                className="step-btn"
-                aria-label="减小比例"
-                disabled={!canScaleSelected || selectedScale <= SCALE_MIN + 1e-6}
-                onClick={() => handleScaleStep(-1)}
+                className={`calib-btn ${calibPickerOpen ? "open" : ""}`}
+                disabled={!canStartCalib}
+                title={canStartCalib ? "启动位置校准标尺" : "连接设备或接入多屏后可校准"}
+                onClick={handleCalibButtonClick}
               >
-                <MinusIcon size={11} />
+                <CalibrateIcon size={14} />
+                <span>位置校准</span>
               </button>
-              <span
-                className={`step-val ${!canScaleSelected ? "disabled" : ""}`}
-                title={canScaleSelected ? "双击重置为 1.00" : "本机为基准比例"}
-                onDoubleClick={handleScaleReset}
-              >
-                {formatScale(selectedScale)}
+            </div>
+
+            <span className="stage-foot-sep" />
+
+            <div className="stepper-wrap">
+              <span className="stepper-lbl">
+                <span className="stepper-lbl-full">尺寸比例</span>
+                <span className="stepper-lbl-short">比例</span>
               </span>
-              <button
-                type="button"
-                className="step-btn"
-                aria-label="增大比例"
-                disabled={!canScaleSelected || selectedScale >= SCALE_MAX - 1e-6}
-                onClick={() => handleScaleStep(1)}
-              >
-                <PlusIcon size={11} />
-              </button>
+              <div className="stepper">
+                <button
+                  type="button"
+                  className="step-btn"
+                  aria-label="减小比例"
+                  disabled={!canScaleSelected || selectedScale <= SCALE_MIN + 1e-6}
+                  onClick={() => handleScaleStep(-1)}
+                >
+                  <MinusIcon size={12} />
+                </button>
+                <span
+                  className={`step-val ${!canScaleSelected ? "disabled" : ""}`}
+                  title={canScaleSelected ? "双击重置为 1.00" : "本机为基准比例"}
+                  onDoubleClick={handleScaleReset}
+                >
+                  {formatScale(selectedScale)}
+                </span>
+                <button
+                  type="button"
+                  className="step-btn"
+                  aria-label="增大比例"
+                  disabled={!canScaleSelected || selectedScale >= SCALE_MAX - 1e-6}
+                  onClick={() => handleScaleStep(1)}
+                >
+                  <PlusIcon size={12} />
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -1080,7 +1533,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ snap, resetSeq = 0, onCmd 
                 <span className={`pastel-badge ${cell.on ? cell.badgeCls : "off"}`}>{cell.icon}</span>
                 <span className={`dot ${dotCls}`} />
               </div>
-              <div>
+              <div className="q-meta">
                 <div className="q-title">{cell.title}</div>
                 <div className="q-sub">{cell.sub}</div>
               </div>

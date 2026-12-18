@@ -11,6 +11,232 @@ use std::collections::{BTreeMap, HashMap};
 
 /// 画布拼接缝容差（画布单位）：容忍 `w * scale` 浮点取整误差。
 pub const SEAM_TOL: f64 = 2.0;
+/// 双线校准时两条平行线的最小间距（物理像素），避免除零或微小误差放大。
+pub const CALIB_MIN_DUAL_GAP: i32 = 64;
+
+/// 屏幕位置校准的摆放轴向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CalibrationAxis {
+    /// 两台电脑左右水平摆放：屏幕上绘制贯穿横线，校准垂直错位（与可选缩放）。
+    Horizontal,
+    /// 两台电脑上下垂直摆放：屏幕上绘制贯穿竖线，校准水平错位（与可选缩放）。
+    Vertical,
+}
+
+impl CalibrationAxis {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CalibrationAxis::Horizontal => "horizontal",
+            CalibrationAxis::Vertical => "vertical",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("vertical") {
+            CalibrationAxis::Vertical
+        } else {
+            CalibrationAxis::Horizontal
+        }
+    }
+    pub fn matches_side(self, side: Side) -> bool {
+        match self {
+            CalibrationAxis::Horizontal => side.horizontal(),
+            CalibrationAxis::Vertical => !side.horizontal(),
+        }
+    }
+    pub fn normalize_side(self, current: Side) -> Side {
+        if self.matches_side(current) {
+            current
+        } else {
+            match self {
+                CalibrationAxis::Horizontal => Side::Right,
+                CalibrationAxis::Vertical => Side::Bottom,
+            }
+        }
+    }
+}
+
+/// 跨屏校准求解结果：同时给出画布坐标 `peer_pos` 与 2-PC 视角 `layout`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CalibrationResult {
+    pub peer_pos: NodePos,
+    pub layout: Layout,
+    /// 相对本机的错位偏移（本机像素；Horizontal 为纵向偏移，Vertical 为横向偏移）。
+    pub offset: i32,
+    /// 对端相对本机的缩放比例（`peer_pos.scale / my_pos.scale`）。
+    pub rel_scale: f64,
+    /// 是否由双线反算出了精确缩放比例。
+    pub dual_solved: bool,
+}
+
+/// 在多显示器桌面中，找出朝向 `side` 接缝一侧最外缘的那块显示器索引（供跨屏校准自动锁定贴缝屏）。
+pub fn facing_monitor_index(desk: &Desk, side: Side) -> usize {
+    if desk.monitors.len() <= 1 {
+        return 0;
+    }
+    let primary_idx = desk.monitors.iter().position(|m| m.contains(Point::new(0, 0))).unwrap_or(0);
+    let b = desk.bounds();
+    let mut best: Option<(i64, usize)> = None;
+    for (i, m) in desk.monitors.iter().enumerate() {
+        let touches = match side {
+            Side::Right => m.r == b.r,
+            Side::Left => m.l == b.l,
+            Side::Bottom => m.b == b.b,
+            Side::Top => m.t == b.t,
+        };
+        if !touches {
+            continue;
+        }
+        // 同侧有多块贴缝屏时，优先面积大者（其次主屏优先）
+        let area = (m.w() as i64).saturating_mul(m.h() as i64) + if i == primary_idx { 1 } else { 0 };
+        if best.is_none_or(|(ba, _)| area > ba) {
+            best = Some((area, i));
+        }
+    }
+    best.map(|(_, i)| i).unwrap_or(primary_idx)
+}
+
+/// 同一台电脑多块显示器之间的相对位置校准结果：每块需要移动的显示器新左上角 `(index, new_x, new_y)` 及偏移量。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalMonitorsCalibResult {
+    /// 与输入 `monitors` 一一对应的新矩形列表（保持 OS 主屏左上角严格位于 `(0, 0)`）。
+    pub rects: Vec<Rect>,
+    /// 相对锚点屏计算出的沿轴偏移量（物理像素）。
+    pub offset: i32,
+    pub side: Side,
+}
+
+/// 根据同一台电脑两块显示器 `idx_a`（参照屏）与 `idx_b`（被对齐屏）上的校准线坐标（虚拟桌面物理像素），
+/// 反算两块屏幕的新坐标：
+/// - `axis = Horizontal`：`idx_b` 紧贴 `idx_a` 的左/右侧，使 `line_a` 与 `line_b` 在垂直方向齐平；
+/// - `axis = Vertical`：`idx_b` 紧贴 `idx_a` 的上/下方，使 `line_a` 与 `line_b` 在水平方向铅垂对齐；
+/// - 始终保证包含原点的主屏（`l == 0 && t == 0`）仍固定在 `(0, 0)`（必要时整体平移），满足 Windows/macOS 系统约束。
+pub fn solve_local_monitors_calibration(
+    monitors: &[Rect],
+    idx_a: usize,
+    idx_b: usize,
+    axis: CalibrationAxis,
+    side: Side,
+    line_a: i32,
+    line_b: i32,
+) -> Option<LocalMonitorsCalibResult> {
+    if monitors.len() < 2 || idx_a >= monitors.len() || idx_b >= monitors.len() || idx_a == idx_b {
+        return None;
+    }
+    let side = axis.normalize_side(side);
+    let ma = monitors[idx_a];
+    let mb = monitors[idx_b];
+    let (new_bx, new_by, offset) = match axis {
+        CalibrationAxis::Horizontal => {
+            let rel_b = line_b - mb.t;
+            let by = line_a - rel_b;
+            let bx = match side {
+                Side::Left => ma.l - mb.w(),
+                _ => ma.r,
+            };
+            (bx, by, by - ma.t)
+        }
+        CalibrationAxis::Vertical => {
+            let rel_b = line_b - mb.l;
+            let bx = line_a - rel_b;
+            let by = match side {
+                Side::Top => ma.t - mb.h(),
+                _ => ma.b,
+            };
+            (bx, by, bx - ma.l)
+        }
+    };
+    let mut rects = monitors.to_vec();
+    rects[idx_b] = Rect::new(new_bx, new_by, new_bx + mb.w(), new_by + mb.h());
+    // 保持系统主屏（原位于 0,0 的那块）左上角严格处于 (0,0)
+    if let Some(p_idx) = monitors.iter().position(|m| m.l == 0 && m.t == 0) {
+        let dx = rects[p_idx].l;
+        let dy = rects[p_idx].t;
+        if dx != 0 || dy != 0 {
+            for r in &mut rects {
+                *r = Rect::new(r.l - dx, r.t - dy, r.r - dx, r.b - dy);
+            }
+        }
+    }
+    Some(LocalMonitorsCalibResult { rects, offset, side })
+}
+
+/// 根据本机与对端的标尺线物理像素坐标，反算对端的新画布位置与缩放比例。
+/// - `axis = Horizontal`：`local_a/b` 与 `peer_a/b` 均为 Y 坐标（物理像素），贴合 `side`（Left/Right）；
+/// - `axis = Vertical`：`local_a/b` 与 `peer_a/b` 均为 X 坐标（物理像素），贴合 `side`（Top/Bottom）；
+/// - `dual = Some((local_b, peer_b))` 且两边线距均 `>= CALIB_MIN_DUAL_GAP` 时，同步反算精确缩放；否则保留 `peer_pos.scale`。
+pub fn solve_calibration(
+    mine: &Desk,
+    my_pos: NodePos,
+    peer: &Desk,
+    peer_pos: NodePos,
+    axis: CalibrationAxis,
+    side: Side,
+    local_a: i32,
+    peer_a: i32,
+    dual: Option<(i32, i32)>,
+) -> CalibrationResult {
+    let side = axis.normalize_side(side);
+    let mb = mine.bounds();
+    let pb = peer.bounds();
+    let ms = my_pos.clean_scale();
+    let mut ps = peer_pos.clean_scale();
+    let mut dual_solved = false;
+
+    let (ml, mt, mr, m_bot) = my_pos.canvas_rect(mine);
+
+    let (local_anchor, peer_anchor) = if let Some((local_b, peer_b)) = dual {
+        let dm = (local_b as i64 - local_a as i64) as f64;
+        let dp = (peer_b as i64 - peer_a as i64) as f64;
+        if dm.abs() >= CALIB_MIN_DUAL_GAP as f64 && dp.abs() >= CALIB_MIN_DUAL_GAP as f64 {
+            let ratio = (dm / dp).abs();
+            if ratio.is_finite() && ratio > 0.01 {
+                ps = (ms * ratio).clamp(0.25, 4.0);
+                dual_solved = true;
+            }
+            ((local_a as f64 + local_b as f64) * 0.5, (peer_a as f64 + peer_b as f64) * 0.5)
+        } else {
+            (local_a as f64, peer_a as f64)
+        }
+    } else {
+        (local_a as f64, peer_a as f64)
+    };
+
+    // 精确到两位小数，和空间页步进器及设置显示保持整洁一致
+    let rel_scale = ((ps / ms).clamp(0.25, 4.0) * 100.0).round() / 100.0;
+    let ps_clean = (ms * rel_scale).clamp(0.25, 4.0);
+    let pw = pb.w() as f64 * ps_clean;
+    let ph = pb.h() as f64 * ps_clean;
+
+    let (new_x, new_y, offset) = match axis {
+        CalibrationAxis::Horizontal => {
+            let canvas_anchor = mt + (local_anchor - mb.t as f64) * ms;
+            let raw_y = canvas_anchor - (peer_anchor - pb.t as f64) * ps_clean;
+            let x = match side {
+                Side::Right => mr,
+                Side::Left => ml - pw,
+                _ => mr,
+            };
+            let off = ((raw_y - mt) / ms).round() as i32;
+            (x.round() as i32, raw_y.round() as i32, off)
+        }
+        CalibrationAxis::Vertical => {
+            let canvas_anchor = ml + (local_anchor - mb.l as f64) * ms;
+            let raw_x = canvas_anchor - (peer_anchor - pb.l as f64) * ps_clean;
+            let y = match side {
+                Side::Bottom => m_bot,
+                Side::Top => mt - ph,
+                _ => m_bot,
+            };
+            let off = ((raw_x - ml) / ms).round() as i32;
+            (raw_x.round() as i32, y.round() as i32, off)
+        }
+    };
+
+    let new_pos = NodePos { x: new_x, y: new_y, scale: ps_clean };
+    let layout = Layout { side, offset, scale: rel_scale };
+    CalibrationResult { peer_pos: new_pos, layout, offset, rel_scale, dual_solved }
+}
 
 /// 一台电脑在共享 2D 画布上的位置与缩放：
 /// `(x, y)` 是该电脑桌面外接矩形左上角在画布中的坐标；
@@ -848,5 +1074,90 @@ mod tests {
             vc.step(1, 0, 0.5, &l, &a, &b);
         }
         assert_eq!(vc.pos, Point::new(102, 100));
+    }
+
+    #[test]
+    fn calibrate_single_line_horizontal_and_vertical() {
+        let mine = one(2560, 1440);
+        let peer = one(2560, 1600);
+        let my_pos = NodePos { x: 0, y: 0, scale: 1.0 };
+        let peer_pos = NodePos { x: 2560, y: 0, scale: 1.0 };
+        // 水平单线：本机 y=540 与对方 y=398 物理齐平 → 对方顶边应下移 540 - 398 = +142
+        let r = solve_calibration(&mine, my_pos, &peer, peer_pos, CalibrationAxis::Horizontal, Side::Right, 540, 398, None);
+        assert_eq!(r.offset, 142);
+        assert_eq!(r.peer_pos.x, 2560);
+        assert_eq!(r.peer_pos.y, 142);
+        assert!((r.rel_scale - 1.0).abs() < 1e-6);
+        assert!(!r.dual_solved);
+
+        // 垂直单线：对方在上方，本机 x=920 与对方 x=1180 铅垂对齐 → 对方左边应左移 920 - 1180 = -260
+        let peer4k = one(3840, 2160);
+        let rv = solve_calibration(&mine, my_pos, &peer4k, peer_pos, CalibrationAxis::Vertical, Side::Top, 920, 1180, None);
+        assert_eq!(rv.offset, -260);
+        assert_eq!(rv.peer_pos.x, -260);
+        assert_eq!(rv.peer_pos.y, -2160);
+        assert_eq!(rv.layout.side, Side::Top);
+    }
+
+    #[test]
+    fn calibrate_dual_line_solves_scale_and_offset() {
+        let mine = one(2560, 1440);
+        let peer = one(2560, 1600);
+        let my_pos = NodePos { x: 0, y: 0, scale: 1.0 };
+        let peer_pos = NodePos { x: 2560, y: 0, scale: 1.0 };
+        // 本机线 A=320, B=940 (Δ=620)；对方线 A=178, B=703 (Δ=525) → 比例 620/525 ≈ 1.18
+        let r = solve_calibration(
+            &mine,
+            my_pos,
+            &peer,
+            peer_pos,
+            CalibrationAxis::Horizontal,
+            Side::Right,
+            320,
+            178,
+            Some((940, 703)),
+        );
+        assert!(r.dual_solved);
+        assert!((r.rel_scale - 1.18).abs() < 1e-6);
+        // 中点校验：本机中点 630，对方中点 440.5 * 1.18 = 519.79 → 偏移 ≈ +110
+        assert!((r.offset - 110).abs() <= 1);
+        // 间距过小（< 64px）回退单线不除零
+        let tiny = solve_calibration(
+            &mine,
+            my_pos,
+            &peer,
+            peer_pos,
+            CalibrationAxis::Horizontal,
+            Side::Right,
+            500,
+            400,
+            Some((520, 410)),
+        );
+        assert!(!tiny.dual_solved);
+        assert!((tiny.rel_scale - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn facing_monitor_and_local_multi_calibration() {
+        // L 形双屏：左主屏 2560x1440，右副屏 1920x1080 偏下
+        let mons = vec![Rect::new(0, 0, 2560, 1440), Rect::new(2560, 360, 4480, 1440)];
+        let d = Desk::new(mons.clone());
+        assert_eq!(facing_monitor_index(&d, Side::Right), 1);
+        assert_eq!(facing_monitor_index(&d, Side::Left), 0);
+
+        // 同机双屏水平校准：左主屏 y=720 与右副屏 y=900（距副屏顶边 540px）物理齐平
+        // → 副屏顶边应移到 720 - 540 = 180，紧贴主屏右缘 x=2560
+        let res = solve_local_monitors_calibration(&mons, 0, 1, CalibrationAxis::Horizontal, Side::Right, 720, 900)
+            .unwrap();
+        assert_eq!(res.rects[0], Rect::new(0, 0, 2560, 1440));
+        assert_eq!(res.rects[1], Rect::new(2560, 180, 4480, 1260));
+        assert_eq!(res.offset, 180);
+
+        // 若被移动的是主屏（idx_b=0），整体平移确保主屏仍固定在 (0,0)
+        let res2 = solve_local_monitors_calibration(&mons, 1, 0, CalibrationAxis::Horizontal, Side::Left, 900, 720)
+            .unwrap();
+        assert_eq!(res2.rects[0].l, 0);
+        assert_eq!(res2.rects[0].t, 0);
+        assert_eq!(res2.rects[1], Rect::new(2560, 180, 4480, 1260));
     }
 }

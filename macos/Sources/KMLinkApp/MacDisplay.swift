@@ -7,6 +7,7 @@ import KMLinkCore
 struct MacDisplaySnapshot: Sendable {
     let desk: Desk
     let dpis: [UInt32]
+    let orientations: [UInt16]
     let mapper: DisplayLayoutMapper
 }
 
@@ -24,14 +25,14 @@ final class MacDisplayMonitor: @unchecked Sendable {
         var displayCount: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
             let fallback = DisplayLayoutMapper.identity(desk: Desk(monitors: [KMRect(l: 0, t: 0, r: 1920, b: 1080)]))
-            return MacDisplaySnapshot(desk: fallback.desk, dpis: fallback.dpis, mapper: fallback)
+            return MacDisplaySnapshot(desk: fallback.desk, dpis: fallback.dpis, orientations: fallback.orientations, mapper: fallback)
         }
         let maxCount = min(Int(displayCount), KMProto.maxMonitors)
         var displays = [CGDirectDisplayID](repeating: 0, count: maxCount)
         var actual: UInt32 = 0
         guard CGGetActiveDisplayList(UInt32(maxCount), &displays, &actual) == .success, actual > 0 else {
             let fallback = DisplayLayoutMapper.identity(desk: Desk(monitors: [KMRect(l: 0, t: 0, r: 1920, b: 1080)]))
-            return MacDisplaySnapshot(desk: fallback.desk, dpis: fallback.dpis, mapper: fallback)
+            return MacDisplaySnapshot(desk: fallback.desk, dpis: fallback.dpis, orientations: fallback.orientations, mapper: fallback)
         }
 
         let modeOpts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
@@ -63,23 +64,69 @@ final class MacDisplayMonitor: @unchecked Sendable {
                 }
             }
 
+            let rawRot = Int(CGDisplayRotation(id).rounded())
+            let normRot = ((rawRot % 360) + 360) % 360
+            let orientation = KMProto.sanitizeOrientation(UInt16(normRot))
+
             descriptors.append(MacDisplayDescriptor(
                 quartz: qRect,
                 curModeW: curModeW,
                 curModeH: curModeH,
                 curPixelW: curPixelW,
                 curPixelH: curPixelH,
-                nativePixels: nativePixels
+                nativePixels: nativePixels,
+                orientation: orientation
             ))
         }
 
         let mapper = DisplayLayoutMapper.build(displays: descriptors)
-        return MacDisplaySnapshot(desk: mapper.desk, dpis: mapper.dpis, mapper: mapper)
+        return MacDisplaySnapshot(desk: mapper.desk, dpis: mapper.dpis, orientations: mapper.orientations, mapper: mapper)
     }
 
     static func currentDeskAndDPIs() -> (Desk, [UInt32]) {
         let snap = currentSnapshot()
         return (snap.desk, snap.dpis)
+    }
+
+    /// Updates macOS display positions permanently via CoreGraphics for single-PC multi-monitor calibration.
+    static func setMonitorsPositions(mapper: DisplayLayoutMapper, newWireRects: [KMRect]) -> String? {
+        var displayCount: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 1 else {
+            return "本机未检测到多块显示器"
+        }
+        let maxCount = min(Int(displayCount), KMProto.maxMonitors)
+        var displays = [CGDirectDisplayID](repeating: 0, count: maxCount)
+        var actual: UInt32 = 0
+        guard CGGetActiveDisplayList(UInt32(maxCount), &displays, &actual) == .success, actual > 1 else {
+            return "无法枚举显示器"
+        }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else {
+            return "系统拒绝开启显示配置"
+        }
+        for (i, entry) in mapper.entries.enumerated() where i < newWireRects.count {
+            let nw = newWireRects[i]
+            let dxWire = Double(nw.l - entry.wire.l)
+            let dyWire = Double(nw.t - entry.wire.t)
+            if abs(dxWire) < 0.5 && abs(dyWire) < 0.5 { continue }
+            let newQX = Int32((entry.quartz.l + dxWire / max(entry.scaleX, 0.1)).rounded())
+            let newQY = Int32((entry.quartz.t + dyWire / max(entry.scaleY, 0.1)).rounded())
+            // Match CGDirectDisplayID by Quartz bounds origin
+            for j in 0..<Int(actual) {
+                let id = displays[j]
+                let b = CGDisplayBounds(id)
+                if abs(Double(b.origin.x) - entry.quartz.l) <= 2.0 && abs(Double(b.origin.y) - entry.quartz.t) <= 2.0 {
+                    CGConfigureDisplayOrigin(cfg, id, newQX, newQY)
+                    break
+                }
+            }
+        }
+        let err = CGCompleteDisplayConfiguration(cfg, .permanently)
+        if err != .success {
+            CGCancelDisplayConfiguration(cfg)
+            return "应用多屏排布失败（\(err.rawValue)）"
+        }
+        return nil
     }
 
     func startObserving() {

@@ -3,7 +3,7 @@ import zlib
 
 public enum KMProto {
     public static let protoVersion: UInt32 = 2
-    public static let appVersion: String = "0.2.5-mac"
+    public static let appVersion: String = "0.2.6-mac"
 
     public static let capKbd: UInt32 = 1
     public static let capAudio: UInt32 = 2
@@ -13,8 +13,11 @@ public enum KMProto {
     public static let capMulti: UInt32 = 32
     public static let capPeerPause: UInt32 = 64
     public static let capMonitorShield: UInt32 = 128
-    /// macOS client capabilities: keyboard follow, audio sync, mouse/kbd switches, file copy/paste, multi-PC mesh, per-peer pause, monitor shielding.
-    public static let caps: UInt32 = capKbd | capAudio | capShare | capFiles | capMulti | capPeerPause | capMonitorShield
+    public static let capDisplayOrient: UInt32 = 256
+    public static let capDisplayRotate: UInt32 = 512
+    public static let capCalibrate: UInt32 = 1024
+    /// macOS client capabilities: reports display orientations & supports interactive calibration overlay (rotation is read-only on macOS).
+    public static let caps: UInt32 = capKbd | capAudio | capShare | capFiles | capMulti | capPeerPause | capMonitorShield | capDisplayOrient | capCalibrate
     public static let maxPeers: Int = 8
 
     public static let magic = Data("KML2".utf8)
@@ -47,12 +50,24 @@ public enum KMProto {
         return UInt64(littleEndian: v) | 1
     }()
 
-    public static func sanitizeDesk(monitors: [KMRect], dpis: [UInt32]) -> ([KMRect], [UInt32]) {
+    public static func sanitizeOrientation(_ deg: UInt16) -> UInt16 {
+        switch deg {
+        case 90, 180, 270: return deg
+        default: return 0
+        }
+    }
+
+    public static func sanitizeDeskOrient(
+        monitors: [KMRect],
+        dpis: [UInt32],
+        orientations: [UInt16]
+    ) -> ([KMRect], [UInt32], [UInt16]) {
         func clampCoord(_ x: Int32) -> Int32 {
             min(max(x, -maxCoord), maxCoord)
         }
         var ms: [KMRect] = []
         var ds: [UInt32] = []
+        var os: [UInt16] = []
         for (i, r) in monitors.enumerated() {
             let sr = KMRect(l: clampCoord(r.l), t: clampCoord(r.t), r: clampCoord(r.r), b: clampCoord(r.b))
             if sr.r <= sr.l || sr.b <= sr.t { continue }
@@ -61,7 +76,15 @@ public enum KMProto {
             if i < dpis.count && ds.count + 1 == ms.count {
                 ds.append(min(max(dpis[i], minDPI), maxDPI))
             }
+            if i < orientations.count && os.count + 1 == ms.count {
+                os.append(sanitizeOrientation(orientations[i]))
+            }
         }
+        return (ms, ds, os)
+    }
+
+    public static func sanitizeDesk(monitors: [KMRect], dpis: [UInt32]) -> ([KMRect], [UInt32]) {
+        let (ms, ds, _) = sanitizeDeskOrient(monitors: monitors, dpis: dpis, orientations: [])
         return (ms, ds)
     }
 
@@ -113,7 +136,9 @@ public enum Msg: Equatable, Sendable {
         listenPort: UInt16 = 0,
         lanIps: [String] = [],
         hiddenMonitors: [KMRect] = [],
-        hiddenDpis: [UInt32] = []
+        hiddenDpis: [UInt32] = [],
+        orientations: [UInt16] = [],
+        hiddenOrientations: [UInt16] = []
     )
     case layout(side: Side, offset: Int32, scale: Double, rev: UInt64)
     case enter(epoch: UInt32, x: Int32, y: Int32, prev: UInt32)
@@ -147,6 +172,20 @@ public enum Msg: Equatable, Sendable {
     case audioRoute(target: String, rev: UInt64)
     case peerPause(paused: Bool, rev: UInt64)
     case setMonitorHidden(key: String, hidden: Bool, restoreAll: Bool)
+    case setMonitorOrientation(key: String, orientation: UInt16, revertAfterMs: UInt32)
+    case confirmMonitorOrientation(keep: Bool)
+    case calibrate(
+        sessionId: UInt64,
+        action: String,
+        axis: String,
+        dual: Bool,
+        side: String,
+        peerA: Int32,
+        peerB: Int32,
+        peerTouched: Bool,
+        activeLine: UInt8
+    )
+    case calibrateLocal(axis: String)
     case unknown(String)
 }
 
@@ -156,6 +195,10 @@ extension Msg: Codable {
         case ver, name, monitors, udpPort = "udp_port", id, dpis, caps, num, app
         case nodeId = "node_id", listenPort = "listen_port", lanIps = "lan_ips"
         case hiddenMonitors = "hidden_monitors", hiddenDpis = "hidden_dpis"
+        case orientations, hiddenOrientations = "hidden_orientations"
+        case orientation, revertAfterMs = "revert_after_ms", keep
+        case sessionId = "session_id", action, axis, dual
+        case peerA = "peer_a", peerB = "peer_b", peerTouched = "peer_touched", activeLine = "active_line"
         case side, offset, scale, rev
         case epoch, x, y, prev
         case button, down
@@ -194,7 +237,9 @@ extension Msg: Codable {
                 listenPort: try c.decodeIfPresent(UInt16.self, forKey: .listenPort) ?? 0,
                 lanIps: try c.decodeIfPresent([String].self, forKey: .lanIps) ?? [],
                 hiddenMonitors: try c.decodeIfPresent([KMRect].self, forKey: .hiddenMonitors) ?? [],
-                hiddenDpis: try c.decodeIfPresent([UInt32].self, forKey: .hiddenDpis) ?? []
+                hiddenDpis: try c.decodeIfPresent([UInt32].self, forKey: .hiddenDpis) ?? [],
+                orientations: try c.decodeIfPresent([UInt16].self, forKey: .orientations) ?? [],
+                hiddenOrientations: try c.decodeIfPresent([UInt16].self, forKey: .hiddenOrientations) ?? []
             )
         case "Layout":
             self = .layout(
@@ -329,6 +374,32 @@ extension Msg: Codable {
                 hidden: try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false,
                 restoreAll: try c.decodeIfPresent(Bool.self, forKey: .restoreAll) ?? false
             )
+        case "SetMonitorOrientation":
+            self = .setMonitorOrientation(
+                key: try c.decodeIfPresent(String.self, forKey: .key) ?? "",
+                orientation: try c.decodeIfPresent(UInt16.self, forKey: .orientation) ?? 0,
+                revertAfterMs: try c.decodeIfPresent(UInt32.self, forKey: .revertAfterMs) ?? 15_000
+            )
+        case "ConfirmMonitorOrientation":
+            self = .confirmMonitorOrientation(
+                keep: try c.decodeIfPresent(Bool.self, forKey: .keep) ?? false
+            )
+        case "Calibrate":
+            self = .calibrate(
+                sessionId: try c.decodeIfPresent(UInt64.self, forKey: .sessionId) ?? 0,
+                action: try c.decodeIfPresent(String.self, forKey: .action) ?? "",
+                axis: try c.decodeIfPresent(String.self, forKey: .axis) ?? "horizontal",
+                dual: try c.decodeIfPresent(Bool.self, forKey: .dual) ?? false,
+                side: try c.decodeIfPresent(String.self, forKey: .side) ?? "right",
+                peerA: try c.decodeIfPresent(Int32.self, forKey: .peerA) ?? 0,
+                peerB: try c.decodeIfPresent(Int32.self, forKey: .peerB) ?? 0,
+                peerTouched: try c.decodeIfPresent(Bool.self, forKey: .peerTouched) ?? false,
+                activeLine: try c.decodeIfPresent(UInt8.self, forKey: .activeLine) ?? 0
+            )
+        case "CalibrateLocal":
+            self = .calibrateLocal(
+                axis: try c.decodeIfPresent(String.self, forKey: .axis) ?? ""
+            )
         default:
             self = .unknown(type)
         }
@@ -337,7 +408,7 @@ extension Msg: Codable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case let .hello(ver, name, monitors, udpPort, id, dpis, caps, num, app, nodeId, listenPort, lanIps, hiddenMonitors, hiddenDpis):
+        case let .hello(ver, name, monitors, udpPort, id, dpis, caps, num, app, nodeId, listenPort, lanIps, hiddenMonitors, hiddenDpis, orientations, hiddenOrientations):
             try c.encode("Hello", forKey: .type)
             try c.encode(ver, forKey: .ver)
             try c.encode(name, forKey: .name)
@@ -356,6 +427,12 @@ extension Msg: Codable {
             }
             if !hiddenDpis.isEmpty {
                 try c.encode(hiddenDpis, forKey: .hiddenDpis)
+            }
+            if !orientations.isEmpty {
+                try c.encode(orientations, forKey: .orientations)
+            }
+            if !hiddenOrientations.isEmpty {
+                try c.encode(hiddenOrientations, forKey: .hiddenOrientations)
             }
         case let .layout(side, offset, scale, rev):
             try c.encode("Layout", forKey: .type)
@@ -486,6 +563,28 @@ extension Msg: Codable {
             try c.encode(key, forKey: .key)
             try c.encode(hidden, forKey: .hidden)
             try c.encode(restoreAll, forKey: .restoreAll)
+        case let .setMonitorOrientation(key, orientation, revertAfterMs):
+            try c.encode("SetMonitorOrientation", forKey: .type)
+            try c.encode(key, forKey: .key)
+            try c.encode(orientation, forKey: .orientation)
+            try c.encode(revertAfterMs, forKey: .revertAfterMs)
+        case let .confirmMonitorOrientation(keep):
+            try c.encode("ConfirmMonitorOrientation", forKey: .type)
+            try c.encode(keep, forKey: .keep)
+        case let .calibrate(sessionId, action, axis, dual, side, peerA, peerB, peerTouched, activeLine):
+            try c.encode("Calibrate", forKey: .type)
+            try c.encode(sessionId, forKey: .sessionId)
+            try c.encode(action, forKey: .action)
+            try c.encode(axis, forKey: .axis)
+            try c.encode(dual, forKey: .dual)
+            try c.encode(side, forKey: .side)
+            try c.encode(peerA, forKey: .peerA)
+            try c.encode(peerB, forKey: .peerB)
+            try c.encode(peerTouched, forKey: .peerTouched)
+            try c.encode(activeLine, forKey: .activeLine)
+        case let .calibrateLocal(axis):
+            try c.encode("CalibrateLocal", forKey: .type)
+            try c.encode(axis, forKey: .axis)
         case let .unknown(name):
             try c.encode(name, forKey: .type)
         }
